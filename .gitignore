@@ -1,0 +1,19 @@
+.DS_Store
+
+# Local assistant / brainstorm runtime artifacts
+.superpowers/
+
+# Local workbench runtime state
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Build outputs and dependencies
+target/
+node_modules/
+dist/
+
+# Local worktrees
+.worktrees/
+worktrees/
