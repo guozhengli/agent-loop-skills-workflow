@@ -1,0 +1,221 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--color-bg);
+  color: var(--color-text);
+}
+
+button {
+  font: inherit;
+}
+
+.app-shell {
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr) 320px;
+  min-height: 100vh;
+}
+
+.project-sidebar,
+.inspector-panel {
+  background: var(--color-surface);
+  border-color: var(--color-border);
+  padding: 16px;
+}
+
+.project-sidebar {
+  border-right: 1px solid var(--color-border);
+}
+
+.inspector-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  border-left: 1px solid var(--color-border);
+}
+
+.sidebar-title,
+.panel-heading,
+.task-card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sidebar-title {
+  justify-content: flex-start;
+  font-weight: 700;
+}
+
+.icon-button,
+.primary-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  color: var(--color-text);
+  background: var(--color-surface-strong);
+}
+
+.icon-button {
+  width: 32px;
+  height: 32px;
+  margin-top: 18px;
+}
+
+.primary-action {
+  min-height: 36px;
+  padding: 0 12px;
+  border-color: color-mix(in srgb, var(--color-accent), var(--color-border) 45%);
+}
+
+.project-empty,
+.panel-copy,
+.demand-composer p {
+  color: var(--color-muted);
+}
+
+.project-empty {
+  margin-top: 18px;
+  font-size: 14px;
+}
+
+.workspace {
+  min-width: 0;
+  padding: 20px;
+}
+
+.workspace-header,
+.story-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.workspace h1,
+.workspace h2,
+.panel-heading h2 {
+  margin: 0;
+}
+
+.workspace h1 {
+  font-size: 22px;
+  line-height: 1.25;
+}
+
+.workspace h2,
+.panel-heading h2 {
+  font-size: 15px;
+}
+
+.eyebrow {
+  margin: 0 0 6px;
+  color: var(--color-muted);
+  font-size: 12px;
+  text-transform: uppercase;
+}
+
+.demand-composer,
+.story-card {
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-surface);
+  box-shadow: var(--shadow-panel);
+}
+
+.demand-composer {
+  display: flex;
+  gap: 12px;
+  margin-top: 20px;
+  padding: 16px;
+}
+
+.demand-composer p {
+  margin: 8px 0 0;
+  font-size: 14px;
+}
+
+.engineering-board {
+  margin-top: 20px;
+}
+
+.story-card {
+  padding: 16px;
+}
+
+.status-pill {
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  padding: 4px 10px;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.task-card {
+  margin-top: 16px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-surface-strong);
+  padding: 12px;
+}
+
+.progress-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.progress-step {
+  display: inline-flex;
+  min-height: 30px;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border);
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.progress-step.passed {
+  border-color: color-mix(in srgb, var(--color-green), var(--color-border) 40%);
+  color: var(--color-green);
+}
+
+.progress-step.running {
+  border-color: color-mix(in srgb, var(--color-green), var(--color-border) 40%);
+  color: var(--color-green);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.progress-step.pending {
+  color: var(--color-gray);
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@media (max-width: 980px) {
+  .app-shell {
+    grid-template-columns: 1fr;
+  }
+
+  .project-sidebar,
+  .inspector-panel {
+    border: 0;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .progress-strip {
+    grid-template-columns: 1fr;
+  }
+}

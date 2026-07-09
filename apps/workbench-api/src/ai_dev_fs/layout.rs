@@ -1,0 +1,38 @@
+use std::path::{Path, PathBuf};
+
+const SOURCE_OF_TRUTH_FILES: [&str; 6] = [
+    "PROJECT_SOURCE_OF_TRUTH.md",
+    "PRD.md",
+    "ARCHITECTURE.md",
+    "UI_SPEC.md",
+    "TEST_PLAN.md",
+    "ACCEPTANCE.md",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiDevLayout {
+    project_root: PathBuf,
+}
+
+impl AiDevLayout {
+    pub fn new(project_root: &Path) -> Self {
+        Self {
+            project_root: project_root.to_path_buf(),
+        }
+    }
+
+    pub fn ai_dev_dir(&self) -> PathBuf {
+        self.project_root.join(".ai-dev")
+    }
+
+    pub fn source_of_truth_dir(&self) -> PathBuf {
+        self.ai_dev_dir().join("source-of-truth")
+    }
+
+    pub fn source_of_truth_files(&self) -> Vec<PathBuf> {
+        SOURCE_OF_TRUTH_FILES
+            .iter()
+            .map(|file_name| self.source_of_truth_dir().join(file_name))
+            .collect()
+    }
+}
