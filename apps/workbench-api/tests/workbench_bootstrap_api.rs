@@ -50,6 +50,17 @@ async fn bootstrap_api_creates_a_guarded_discovery_workbench_snapshot() {
             .as_ref()
     );
 
+    let acknowledgement_status = fixture
+        .json_request(
+            Method::GET,
+            &format!("/api/projects/{project_id}/policy-acknowledgements"),
+            None,
+            false,
+        )
+        .await;
+    assert_eq!(acknowledgement_status.status, StatusCode::OK);
+    assert_eq!(acknowledgement_status.body["acknowledged"], false);
+
     let acknowledgement = fixture
         .json_request(
             Method::POST,
@@ -69,6 +80,20 @@ async fn bootstrap_api_creates_a_guarded_discovery_workbench_snapshot() {
         acknowledgement.body
     );
 
+    let acknowledgement_status = fixture
+        .json_request(
+            Method::GET,
+            &format!("/api/projects/{project_id}/policy-acknowledgements"),
+            None,
+            false,
+        )
+        .await;
+    assert_eq!(acknowledgement_status.body["acknowledged"], true);
+    assert_eq!(
+        acknowledgement_status.body["acknowledgement"]["id"],
+        acknowledgement.body["id"]
+    );
+
     let demand = fixture
         .json_request(
             Method::POST,
@@ -83,6 +108,18 @@ async fn bootstrap_api_creates_a_guarded_discovery_workbench_snapshot() {
     assert_eq!(demand.status, StatusCode::CREATED, "{}", demand.body);
     assert_eq!(demand.body["status"], "draft");
     let demand_id = demand.body["id"].as_str().unwrap();
+
+    let demands = fixture
+        .json_request(
+            Method::GET,
+            &format!("/api/projects/{project_id}/demands"),
+            None,
+            false,
+        )
+        .await;
+    assert_eq!(demands.status, StatusCode::OK);
+    assert_eq!(demands.body.as_array().unwrap().len(), 1);
+    assert_eq!(demands.body[0]["id"], demand_id);
 
     let session = fixture
         .json_request(
@@ -99,6 +136,17 @@ async fn bootstrap_api_creates_a_guarded_discovery_workbench_snapshot() {
     assert_eq!(session.status, StatusCode::CREATED, "{}", session.body);
     assert_eq!(session.body["status"], "created");
     let session_id = session.body["id"].as_str().unwrap();
+
+    let latest_session = fixture
+        .json_request(
+            Method::GET,
+            &format!("/api/demands/{demand_id}/discovery-sessions/latest"),
+            None,
+            false,
+        )
+        .await;
+    assert_eq!(latest_session.status, StatusCode::OK);
+    assert_eq!(latest_session.body["session"]["id"], session_id);
 
     let snapshot = fixture
         .json_request(

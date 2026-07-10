@@ -55,7 +55,7 @@ impl DemandRepository {
         self.db.with_connection(|connection| {
             let mut statement = connection.prepare(
                 "SELECT id, project_id, title, raw_text, status, is_current
-                 FROM demands WHERE project_id = ?1 ORDER BY created_at, id",
+                 FROM demands WHERE project_id = ?1 ORDER BY created_at, rowid",
             )?;
             let rows = statement.query_map(params![project_id.as_str()], map_demand)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)

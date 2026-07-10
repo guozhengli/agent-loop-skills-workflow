@@ -2,9 +2,9 @@ use std::path::PathBuf;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
 use crate::db::repositories::{
@@ -22,7 +22,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/projects", get(list_projects).post(create_project))
         .route(
             "/api/projects/:project_id/policy-acknowledgements",
-            post(acknowledge_policy),
+            get(policy_acknowledgement_status).post(acknowledge_policy),
         )
 }
 
@@ -76,6 +76,38 @@ async fn acknowledge_policy(
         .acknowledge(&project_id, &reference)
         .map_err(|_| AppError::Internal)?;
     Ok((StatusCode::CREATED, Json(acknowledgement)))
+}
+
+#[derive(Debug, Serialize)]
+struct PolicyAcknowledgementStatus {
+    acknowledged: bool,
+    policy: PolicyReference,
+    acknowledgement: Option<PolicyAcknowledgement>,
+}
+
+async fn policy_acknowledgement_status(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<Json<PolicyAcknowledgementStatus>, AppError> {
+    let project_id = ProjectId::new(project_id);
+    if ProjectRepository::new(state.db.clone())
+        .find(&project_id)
+        .map_err(|_| AppError::Internal)?
+        .is_none()
+    {
+        return Err(AppError::NotFound);
+    }
+    let policy = bundled_policy()
+        .map_err(|_| AppError::Internal)?
+        .reference();
+    let acknowledgement = PolicyAcknowledgementRepository::new(state.db)
+        .find(&project_id, &policy)
+        .map_err(|_| AppError::Internal)?;
+    Ok(Json(PolicyAcknowledgementStatus {
+        acknowledged: acknowledgement.is_some(),
+        policy,
+        acknowledgement,
+    }))
 }
 
 fn map_project_error(error: ServiceError) -> AppError {

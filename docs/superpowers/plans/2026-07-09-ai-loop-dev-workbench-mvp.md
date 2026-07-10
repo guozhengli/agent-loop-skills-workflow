@@ -1198,10 +1198,12 @@ Phase 1 should not create:
 - Create project and demand feature components under `apps/workbench-web/src/features/`.
 - Modify API client modules under `apps/workbench-web/src/api/`.
 
-- [ ] Step 1: Add project create/select flow.
-- [ ] Step 2: Add vague demand composer.
-- [ ] Step 3: Show selected demand, executing demand, fixed policy domains, readiness, and blockers separately.
-- [ ] Step 4: Confirm run controls are absent before task/contract exist.
+- [x] Step 1: Add project create/select flow.
+- [x] Step 2: Add vague demand composer.
+- [x] Step 3: Show selected demand, executing demand, fixed policy domains, readiness, and blockers separately.
+- [x] Step 4: Confirm run controls are absent before task/contract exist.
+
+Task 10 stops at the guarded Discovery bootstrap and read-only engineering board. Interactive clarification, Source of Truth review/freeze, delivery-plan confirmation, and Loop Contract review remain in the following tasks.
 
 ### Task 11: Source of Truth and Contract UI
 

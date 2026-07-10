@@ -153,33 +153,46 @@ impl DiscoverySessionRepository {
         &self,
         session_id: &DiscoverySessionId,
     ) -> Result<Option<DiscoverySession>, DbError> {
+        self.find_by("id = ?1", session_id.as_str())
+    }
+
+    pub fn find_latest_for_demand(
+        &self,
+        demand_id: &DemandId,
+    ) -> Result<Option<DiscoverySession>, DbError> {
+        self.find_by(
+            "demand_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            demand_id.as_str(),
+        )
+    }
+
+    fn find_by(&self, predicate: &str, value: &str) -> Result<Option<DiscoverySession>, DbError> {
         self.db.with_connection(|connection| {
+            let sql = format!(
+                "SELECT id, project_id, demand_id, policy_id, policy_version,
+                        policy_hash, acknowledgement_id, status, resume_status,
+                        no_progress_count
+                 FROM discovery_sessions WHERE {predicate}"
+            );
             connection
-                .query_row(
-                    "SELECT id, project_id, demand_id, policy_id, policy_version,
-                            policy_hash, acknowledgement_id, status, resume_status,
-                            no_progress_count
-                     FROM discovery_sessions WHERE id = ?1",
-                    params![session_id.as_str()],
-                    |row| {
-                        let resume_status: Option<String> = row.get("resume_status")?;
-                        Ok(DiscoverySession {
-                            id: DiscoverySessionId::new(row.get::<_, String>("id")?),
-                            project_id: ProjectId::new(row.get::<_, String>("project_id")?),
-                            demand_id: DemandId::new(row.get::<_, String>("demand_id")?),
-                            policy_id: row.get("policy_id")?,
-                            policy_version: row.get("policy_version")?,
-                            policy_hash: row.get("policy_hash")?,
-                            acknowledgement_id: PolicyAcknowledgementId::new(
-                                row.get::<_, String>("acknowledgement_id")?,
-                            ),
-                            status: DiscoverySessionStatus::parse(&row.get::<_, String>("status")?),
-                            resume_status: resume_status
-                                .map(|status| DiscoverySessionStatus::parse(&status)),
-                            no_progress_count: row.get("no_progress_count")?,
-                        })
-                    },
-                )
+                .query_row(&sql, params![value], |row| {
+                    let resume_status: Option<String> = row.get("resume_status")?;
+                    Ok(DiscoverySession {
+                        id: DiscoverySessionId::new(row.get::<_, String>("id")?),
+                        project_id: ProjectId::new(row.get::<_, String>("project_id")?),
+                        demand_id: DemandId::new(row.get::<_, String>("demand_id")?),
+                        policy_id: row.get("policy_id")?,
+                        policy_version: row.get("policy_version")?,
+                        policy_hash: row.get("policy_hash")?,
+                        acknowledgement_id: PolicyAcknowledgementId::new(
+                            row.get::<_, String>("acknowledgement_id")?,
+                        ),
+                        status: DiscoverySessionStatus::parse(&row.get::<_, String>("status")?),
+                        resume_status: resume_status
+                            .map(|status| DiscoverySessionStatus::parse(&status)),
+                        no_progress_count: row.get("no_progress_count")?,
+                    })
+                })
                 .optional()
                 .map_err(DbError::from)
         })

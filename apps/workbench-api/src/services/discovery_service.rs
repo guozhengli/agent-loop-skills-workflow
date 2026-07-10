@@ -81,6 +81,15 @@ impl DiscoveryService {
             .ok_or(DiscoveryServiceError::Database(DbError::NotFound))
     }
 
+    pub fn find_latest_session_for_demand(
+        &self,
+        demand_id: &DemandId,
+    ) -> Result<DiscoverySession, DiscoveryServiceError> {
+        self.sessions
+            .find_latest_for_demand(demand_id)?
+            .ok_or(DiscoveryServiceError::Database(DbError::NotFound))
+    }
+
     pub fn domain_states(
         &self,
         session_id: &DiscoverySessionId,

@@ -1,6 +1,6 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::post;
+use axum::routing::get;
 use axum::{Json, Router};
 use serde::Deserialize;
 
@@ -11,7 +11,10 @@ use crate::domain::ids::ProjectId;
 use crate::error::AppError;
 
 pub fn router() -> Router<AppState> {
-    Router::new().route("/api/projects/:project_id/demands", post(create_demand))
+    Router::new().route(
+        "/api/projects/:project_id/demands",
+        get(list_demands).post(create_demand),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -42,4 +45,22 @@ async fn create_demand(
         .create(&project_id, request.title.trim(), request.raw_text.trim())
         .map_err(|_| AppError::Internal)?;
     Ok((StatusCode::CREATED, Json(demand)))
+}
+
+async fn list_demands(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<Json<Vec<Demand>>, AppError> {
+    let project_id = ProjectId::new(project_id);
+    if ProjectRepository::new(state.db.clone())
+        .find(&project_id)
+        .map_err(|_| AppError::Internal)?
+        .is_none()
+    {
+        return Err(AppError::NotFound);
+    }
+    DemandRepository::new(state.db)
+        .list_for_project(&project_id)
+        .map(Json)
+        .map_err(|_| AppError::Internal)
 }

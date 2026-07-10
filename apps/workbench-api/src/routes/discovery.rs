@@ -24,6 +24,10 @@ pub fn router() -> Router<AppState> {
             post(create_session),
         )
         .route("/api/discovery-sessions/:session_id", get(get_session))
+        .route(
+            "/api/demands/:demand_id/discovery-sessions/latest",
+            get(get_latest_session),
+        )
 }
 
 async fn create_session(
@@ -62,6 +66,25 @@ async fn get_session(
     let session = service
         .find_session(&session_id)
         .map_err(map_discovery_error)?;
+    build_snapshot(&service, session).map(Json)
+}
+
+async fn get_latest_session(
+    State(state): State<AppState>,
+    Path(demand_id): Path<String>,
+) -> Result<Json<DiscoveryWorkbenchSnapshot>, AppError> {
+    let service = DiscoveryService::new(state.db);
+    let session = service
+        .find_latest_session_for_demand(&DemandId::new(demand_id))
+        .map_err(map_discovery_error)?;
+    build_snapshot(&service, session).map(Json)
+}
+
+fn build_snapshot(
+    service: &DiscoveryService,
+    session: DiscoverySession,
+) -> Result<DiscoveryWorkbenchSnapshot, AppError> {
+    let session_id = session.id.clone();
     let demand = service
         .find_demand(&session.demand_id)
         .map_err(map_discovery_error)?;
@@ -80,7 +103,7 @@ async fn get_session(
                 .map_err(map_discovery_error)?,
         );
     }
-    Ok(Json(DiscoveryWorkbenchSnapshot {
+    Ok(DiscoveryWorkbenchSnapshot {
         domains: service
             .domain_states(&session_id)
             .map_err(map_discovery_error)?,
@@ -94,7 +117,7 @@ async fn get_session(
         demand,
         confirmations,
         execution_allowed: false,
-    }))
+    })
 }
 
 fn map_discovery_error(error: DiscoveryServiceError) -> AppError {

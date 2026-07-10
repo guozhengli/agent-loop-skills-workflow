@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  createProject,
   captureWorkbenchToken,
   fetchHealth,
+  getLatestDiscovery,
+  listProjects,
   workbenchFetch,
   WORKBENCH_TOKEN_STORAGE_KEY
 } from "./client";
@@ -40,5 +43,48 @@ describe("fetchHealth", () => {
     const readHeaders = new Headers(fetchMock.mock.calls[1][1].headers);
     expect(writeHeaders.get("X-Workbench-Token")).toBe("session-token");
     expect(readHeaders.has("X-Workbench-Token")).toBe(false);
+  });
+
+  it("loads projects through the typed JSON client", async () => {
+    const projects = [{
+      id: "project_1",
+      name: "Demo",
+      root_path: "/workspace/demo",
+      ai_dev_path: "/workspace/demo/.ai-dev",
+      status: "active"
+    }];
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => projects
+    });
+
+    await expect(listProjects(fetchMock)).resolves.toEqual(projects);
+    expect(fetchMock).toHaveBeenCalledWith("/api/projects", { method: "GET" });
+  });
+
+  it("serializes project creation and uses the authenticated client", async () => {
+    window.sessionStorage.setItem(WORKBENCH_TOKEN_STORAGE_KEY, "session-token");
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "project_1" })
+    });
+
+    await createProject({ name: "Demo", root_path: "/workspace/demo" }, fetchMock);
+
+    const [uri, init] = fetchMock.mock.calls[0];
+    expect(uri).toBe("/api/projects");
+    expect(init.method).toBe("POST");
+    expect(new Headers(init.headers).get("X-Workbench-Token")).toBe("session-token");
+    expect(JSON.parse(init.body)).toEqual({ name: "Demo", root_path: "/workspace/demo" });
+  });
+
+  it("treats a missing latest discovery session as an empty state", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 404,
+      json: async () => ({ error: "resource not found" })
+    });
+
+    await expect(getLatestDiscovery("demand_1", fetchMock)).resolves.toBeNull();
   });
 });

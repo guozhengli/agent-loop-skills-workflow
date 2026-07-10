@@ -3,7 +3,94 @@ export interface HealthResponse {
   service: "workbench-api";
 }
 
+export interface Project {
+  id: string;
+  name: string;
+  root_path: string;
+  ai_dev_path: string;
+  status: "active" | "archived";
+}
+
+export interface PolicyReference {
+  policy_id: string;
+  version: string;
+  content_hash: string;
+}
+
+export interface SystemLoopPolicy extends PolicyReference {
+  contract_path: string;
+  allow_project_execution: boolean;
+}
+
+export interface PolicyAcknowledgement {
+  id: string;
+  project_id: string;
+  policy: PolicyReference;
+}
+
+export interface PolicyAcknowledgementStatus {
+  acknowledged: boolean;
+  policy: PolicyReference;
+  acknowledgement: PolicyAcknowledgement | null;
+}
+
+export interface Demand {
+  id: string;
+  project_id: string;
+  title: string;
+  raw_text: string;
+  status: string;
+  is_current: boolean;
+}
+
+export interface DiscoverySession {
+  id: string;
+  project_id: string;
+  demand_id: string;
+  policy_id: string;
+  policy_version: string;
+  policy_hash: string;
+  acknowledgement_id: string;
+  status: string;
+  resume_status: string | null;
+  no_progress_count: number;
+}
+
+export interface DiscoveryDomainState {
+  session_id: string;
+  domain: string;
+  status: string;
+  reason: string | null;
+  focused_attempts: number;
+}
+
+export interface DiscoveryReadinessGateState {
+  session_id: string;
+  gate: string;
+  passed: boolean;
+  evidence_summary: string | null;
+}
+
+export interface DiscoveryWorkbenchSnapshot {
+  session: DiscoverySession;
+  demand: Demand;
+  domains: DiscoveryDomainState[];
+  readiness_gates: DiscoveryReadinessGateState[];
+  confirmations: Record<string, boolean>;
+  open_decision_count: number;
+  execution_allowed: false;
+}
+
 type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+export class WorkbenchApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
 
 export const WORKBENCH_TOKEN_STORAGE_KEY = "workbench.write-token";
 
@@ -43,6 +130,35 @@ export function workbenchFetch(
   return fetcher(input, { ...init, headers });
 }
 
+async function jsonRequest<T>(
+  input: RequestInfo | URL,
+  init: RequestInit,
+  fetcher: FetchLike = fetch
+): Promise<T> {
+  const response = await workbenchFetch(input, init, fetcher);
+  if (!response.ok) {
+    let message = `Workbench request failed: ${response.status}`;
+    try {
+      const payload = (await response.json()) as { error?: string };
+      if (payload.error) {
+        message = payload.error;
+      }
+    } catch {
+      // Keep the status-based fallback for non-JSON failures.
+    }
+    throw new WorkbenchApiError(response.status, message);
+  }
+  return response.json() as Promise<T>;
+}
+
+function jsonBody(body: unknown): RequestInit {
+  return {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  };
+}
+
 export async function fetchHealth(fetcher: FetchLike = fetch): Promise<HealthResponse> {
   const response = await fetcher("/api/health");
 
@@ -51,4 +167,96 @@ export async function fetchHealth(fetcher: FetchLike = fetch): Promise<HealthRes
   }
 
   return response.json() as Promise<HealthResponse>;
+}
+
+export function listProjects(fetcher: FetchLike = fetch) {
+  return jsonRequest<Project[]>("/api/projects", { method: "GET" }, fetcher);
+}
+
+export function createProject(
+  request: { name: string; root_path: string },
+  fetcher: FetchLike = fetch
+) {
+  return jsonRequest<Project>("/api/projects", jsonBody(request), fetcher);
+}
+
+export function getDiscoveryPolicy(fetcher: FetchLike = fetch) {
+  return jsonRequest<SystemLoopPolicy>(
+    "/api/system-loop-policies/system.demand-discovery/versions/1.0.0",
+    { method: "GET" },
+    fetcher
+  );
+}
+
+export function getPolicyAcknowledgementStatus(
+  projectId: string,
+  fetcher: FetchLike = fetch
+) {
+  return jsonRequest<PolicyAcknowledgementStatus>(
+    `/api/projects/${projectId}/policy-acknowledgements`,
+    { method: "GET" },
+    fetcher
+  );
+}
+
+export function acknowledgeDiscoveryPolicy(
+  projectId: string,
+  policy: PolicyReference,
+  fetcher: FetchLike = fetch
+) {
+  return jsonRequest<PolicyAcknowledgement>(
+    `/api/projects/${projectId}/policy-acknowledgements`,
+    jsonBody(policy),
+    fetcher
+  );
+}
+
+export function listDemands(projectId: string, fetcher: FetchLike = fetch) {
+  return jsonRequest<Demand[]>(
+    `/api/projects/${projectId}/demands`,
+    { method: "GET" },
+    fetcher
+  );
+}
+
+export function createDemand(
+  projectId: string,
+  request: { title: string; raw_text: string },
+  fetcher: FetchLike = fetch
+) {
+  return jsonRequest<Demand>(
+    `/api/projects/${projectId}/demands`,
+    jsonBody(request),
+    fetcher
+  );
+}
+
+export function createDiscoverySession(
+  demandId: string,
+  policy: PolicyReference,
+  fetcher: FetchLike = fetch
+) {
+  return jsonRequest<DiscoverySession>(
+    `/api/demands/${demandId}/discovery-sessions`,
+    jsonBody(policy),
+    fetcher
+  );
+}
+
+export async function getLatestDiscovery(
+  demandId: string,
+  fetcher: FetchLike = fetch
+) {
+  try {
+    return await jsonRequest<DiscoveryWorkbenchSnapshot>(
+      `/api/demands/${demandId}/discovery-sessions/latest`,
+      { method: "GET" },
+      fetcher
+    );
+  } catch (error) {
+    if (error instanceof WorkbenchApiError && error.status === 404) {
+      return null;
+    }
+    throw error;
+  }
 }
