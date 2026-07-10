@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::agent::adapter::{AgentAdapter, AgentAdapterError, AgentProposal, IterationResult};
+use crate::agent::adapter::{
+    AdapterAvailabilityStatus, AgentAdapter, AgentAdapterError, AgentEventSink, AgentProposal,
+    IterationResult,
+};
+use crate::agent::events::AgentEvent;
 use crate::agent::task_context::{IterationContext, ReviewContext, SourceOfTruthDocument};
 use crate::ai_dev_fs::layout::SOURCE_OF_TRUTH_FILES;
 use crate::ai_dev_fs::path_security::{read_file_within_root, PathAccessError};
@@ -32,6 +36,37 @@ pub struct LoopCoordinator {
     tasks: InternalTaskRepository,
     guard: TaskGuard,
     fail_after_iteration_persist: Arc<AtomicBool>,
+}
+
+struct SqliteRunEventSink {
+    db: Database,
+    run_id: RunId,
+}
+
+impl AgentEventSink for SqliteRunEventSink {
+    fn emit(&self, event: AgentEvent) -> Result<(), AgentAdapterError> {
+        let event = event.redacted();
+        self.db
+            .with_connection(|connection| {
+                let next_seq = connection.query_row(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?1",
+                    params![self.run_id.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                connection.execute(
+                    "INSERT INTO run_events (run_id, seq, event_type, payload_json)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        self.run_id.as_str(),
+                        next_seq,
+                        event.event_type,
+                        serde_json::to_string(&event.payload)?,
+                    ],
+                )?;
+                Ok(())
+            })
+            .map_err(|error| AgentAdapterError::Runtime(error.to_string()))
+    }
 }
 
 impl LoopCoordinator {
@@ -84,13 +119,22 @@ impl LoopCoordinator {
                 return Err(error.into());
             }
         };
-        let run = match active_run {
-            Some(run) => {
-                if run.adapter_kind != adapter.kind() {
-                    return Err(CoordinatorError::AdapterKindMismatch);
-                }
-                run
+        if let Some(run) = &active_run {
+            if run.adapter_kind != adapter.kind() {
+                return Err(CoordinatorError::AdapterKindMismatch);
             }
+        }
+        let availability = adapter.check_available()?;
+        if availability.status != AdapterAvailabilityStatus::Available {
+            return Err(CoordinatorError::AdapterUnavailable {
+                kind: availability.kind,
+                reason: availability
+                    .reason
+                    .unwrap_or_else(|| "required adapter capabilities are unavailable".to_string()),
+            });
+        }
+        let run = match active_run {
+            Some(run) => run,
             None => self.runs.start_execution(task_id, adapter.kind())?,
         };
         let guarded = match self.guard.validate_task(task_id, Some(&run.id)) {
@@ -124,7 +168,11 @@ impl LoopCoordinator {
             previous_state_hash: history.last_state_hash.clone(),
             previous_failure_class: history.last_failure_class.clone(),
         };
-        let proposal = match adapter.propose(&context) {
+        let event_sink: Arc<dyn AgentEventSink> = Arc::new(SqliteRunEventSink {
+            db: self.db.clone(),
+            run_id: run.id.clone(),
+        });
+        let proposal = match adapter.propose_streaming(&context, event_sink.clone()) {
             Ok(proposal) => proposal,
             Err(error) => {
                 self.fail_run_before_execution(&initial_guarded, &run, &error.to_string())?;
@@ -137,139 +185,145 @@ impl LoopCoordinator {
             return Err(error);
         }
 
-        let (result, verification, review, progress, disposition, post_guard_reason) = if guard
-            .status
-            == GuardStatus::Authorized
-        {
-            let before = match WorkspaceSnapshot::capture(&guarded.project.root_path) {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    self.block_interrupted_iteration(task_id, &run.id, sequence)?;
-                    return Err(error.into());
-                }
-            };
-            let mut result = match adapter.execute(&context, &proposal, &guard.authorized_actions) {
-                Ok(result) => result,
-                Err(error) => {
-                    self.block_interrupted_iteration(task_id, &run.id, sequence)?;
-                    return Err(error.into());
-                }
-            };
-            let after = match WorkspaceSnapshot::capture(&guarded.project.root_path) {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    self.block_interrupted_iteration(task_id, &run.id, sequence)?;
-                    return Err(error.into());
-                }
-            };
-            let actual_changed_files = before.changed_files(&after);
-            let adapter_state_hash = result.observed_state_hash.clone();
-            let adapter_changed_files = result.changed_files.clone();
-            result.observed_state_hash = after.state_hash();
-            result.changed_files = actual_changed_files.clone();
-            result.metadata = json!({
-                "adapter_observed_state_hash": adapter_state_hash,
-                "adapter_reported_changed_files": adapter_changed_files,
-                "workspace_observed_changed_files": actual_changed_files,
-            });
-            let post_guard =
-                self.guard
-                    .inspect_result(&guarded, &run.id, &guard, &result.changed_files);
-            if let Err(error) = post_guard {
-                let reason = error.to_string();
-                (
-                    result,
-                    VerificationResult::not_run(
-                        "verification was not run because post-execution guard failed",
-                    ),
-                    ReviewerResult::blocked(
-                        "review was not run because post-execution guard failed",
-                    ),
-                    ProgressEvaluation {
-                        status: ProgressStatus::NoProgress,
-                        signals: Vec::new(),
-                        no_progress_class: Some("post_execution_guard".to_string()),
-                    },
-                    CoordinatorDisposition::Escalated,
-                    Some(reason),
-                )
-            } else {
-                let verification = match verifier.verify(&context, &result) {
-                    Ok(verification) => verification,
+        let (result, verification, review, progress, disposition, post_guard_reason) =
+            if guard.status == GuardStatus::Authorized {
+                let before = match WorkspaceSnapshot::capture(&guarded.project.root_path) {
+                    Ok(snapshot) => snapshot,
                     Err(error) => {
                         self.block_interrupted_iteration(task_id, &run.id, sequence)?;
                         return Err(error.into());
                     }
                 };
-                let review_context = match self.review_context(&guarded, &context) {
-                    Ok(context) => context,
-                    Err(error) => {
-                        self.block_interrupted_iteration(task_id, &run.id, sequence)?;
-                        return Err(error);
-                    }
-                };
-                let review = match reviewer.review(&review_context, &result, &verification) {
-                    Ok(review) => review,
+                let mut result = match adapter.execute_streaming(
+                    &context,
+                    &proposal,
+                    &guard.authorized_actions,
+                    event_sink,
+                ) {
+                    Ok(result) => result,
                     Err(error) => {
                         self.block_interrupted_iteration(task_id, &run.id, sequence)?;
                         return Err(error.into());
                     }
                 };
-                let progress = evaluate_progress(
-                    history.last_state_hash.as_deref(),
-                    history.last_failure_class.as_deref(),
-                    &result,
-                    &verification,
-                    &review,
-                );
-                match self.guard.validate_task(task_id, Some(&run.id)) {
-                    Ok(_) => {
-                        let disposition = decide(
-                            &guarded,
-                            history.usage,
-                            history.consecutive_no_progress,
-                            &result,
-                            &verification,
-                            &review,
-                            &progress,
-                        );
-                        (result, verification, review, progress, disposition, None)
+                let after = match WorkspaceSnapshot::capture(&guarded.project.root_path) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        self.block_interrupted_iteration(task_id, &run.id, sequence)?;
+                        return Err(error.into());
                     }
-                    Err(error) => (
+                };
+                let actual_changed_files = before.changed_files(&after);
+                let adapter_state_hash = result.observed_state_hash.clone();
+                let adapter_changed_files = result.changed_files.clone();
+                let adapter_runtime = result.metadata.clone();
+                result.observed_state_hash = after.state_hash();
+                result.changed_files = actual_changed_files.clone();
+                result.metadata = json!({
+                    "adapter_runtime": adapter_runtime,
+                    "adapter_observed_state_hash": adapter_state_hash,
+                    "adapter_reported_changed_files": adapter_changed_files,
+                    "workspace_observed_changed_files": actual_changed_files,
+                });
+                let post_guard =
+                    self.guard
+                        .inspect_result(&guarded, &run.id, &guard, &result.changed_files);
+                if let Err(error) = post_guard {
+                    let reason = error.to_string();
+                    (
                         result,
-                        verification,
-                        review,
-                        progress,
+                        VerificationResult::not_run(
+                            "verification was not run because post-execution guard failed",
+                        ),
+                        ReviewerResult::blocked(
+                            "review was not run because post-execution guard failed",
+                        ),
+                        ProgressEvaluation {
+                            status: ProgressStatus::NoProgress,
+                            signals: Vec::new(),
+                            no_progress_class: Some("post_execution_guard".to_string()),
+                        },
                         CoordinatorDisposition::Escalated,
-                        Some(error.to_string()),
-                    ),
+                        Some(reason),
+                    )
+                } else {
+                    let verification = match verifier.verify(&context, &result) {
+                        Ok(verification) => verification,
+                        Err(error) => {
+                            self.block_interrupted_iteration(task_id, &run.id, sequence)?;
+                            return Err(error.into());
+                        }
+                    };
+                    let review_context = match self.review_context(&guarded, &context) {
+                        Ok(context) => context,
+                        Err(error) => {
+                            self.block_interrupted_iteration(task_id, &run.id, sequence)?;
+                            return Err(error);
+                        }
+                    };
+                    let review = match reviewer.review(&review_context, &result, &verification) {
+                        Ok(review) => review,
+                        Err(error) => {
+                            self.block_interrupted_iteration(task_id, &run.id, sequence)?;
+                            return Err(error.into());
+                        }
+                    };
+                    let progress = evaluate_progress(
+                        history.last_state_hash.as_deref(),
+                        history.last_failure_class.as_deref(),
+                        &result,
+                        &verification,
+                        &review,
+                    );
+                    match self.guard.validate_task(task_id, Some(&run.id)) {
+                        Ok(_) => {
+                            let disposition = decide(
+                                &guarded,
+                                history.usage,
+                                history.consecutive_no_progress,
+                                &result,
+                                &verification,
+                                &review,
+                                &progress,
+                            );
+                            (result, verification, review, progress, disposition, None)
+                        }
+                        Err(error) => (
+                            result,
+                            verification,
+                            review,
+                            progress,
+                            CoordinatorDisposition::Escalated,
+                            Some(error.to_string()),
+                        ),
+                    }
                 }
-            }
-        } else {
-            let result = IterationResult::no_change(
-                history
-                    .last_state_hash
-                    .clone()
-                    .unwrap_or_else(|| guarded.task.task_context_hash.clone()),
-            )
-            .with_summary("Task Guard rejected the proposal before execution");
-            let verification = VerificationResult::not_run(
-                "verification was not run because execution was not authorized",
-            );
-            let review =
-                ReviewerResult::blocked("review was not run because execution was not authorized");
-            let progress = ProgressEvaluation {
-                status: ProgressStatus::NoProgress,
-                signals: Vec::new(),
-                no_progress_class: Some("guard_rejection".to_string()),
+            } else {
+                let result = IterationResult::no_change(
+                    history
+                        .last_state_hash
+                        .clone()
+                        .unwrap_or_else(|| guarded.task.task_context_hash.clone()),
+                )
+                .with_summary("Task Guard rejected the proposal before execution");
+                let verification = VerificationResult::not_run(
+                    "verification was not run because execution was not authorized",
+                );
+                let review = ReviewerResult::blocked(
+                    "review was not run because execution was not authorized",
+                );
+                let progress = ProgressEvaluation {
+                    status: ProgressStatus::NoProgress,
+                    signals: Vec::new(),
+                    no_progress_class: Some("guard_rejection".to_string()),
+                };
+                let disposition = match guard.status {
+                    GuardStatus::ApprovalRequired => CoordinatorDisposition::Paused,
+                    GuardStatus::Forbidden => CoordinatorDisposition::Escalated,
+                    GuardStatus::Authorized => unreachable!(),
+                };
+                (result, verification, review, progress, disposition, None)
             };
-            let disposition = match guard.status {
-                GuardStatus::ApprovalRequired => CoordinatorDisposition::Paused,
-                GuardStatus::Forbidden => CoordinatorDisposition::Escalated,
-                GuardStatus::Authorized => unreachable!(),
-            };
-            (result, verification, review, progress, disposition, None)
-        };
 
         self.finish_iteration(PersistIteration {
             guarded: &guarded,
@@ -330,6 +384,49 @@ impl LoopCoordinator {
                     )
                     .optional()
                     .map_err(DbError::from)
+            })
+            .map_err(CoordinatorError::from)
+    }
+
+    pub fn run_events(&self, run_id: &RunId) -> Result<Vec<RunEventRecord>, CoordinatorError> {
+        self.db
+            .with_connection(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT seq, event_type, payload_json
+                     FROM run_events WHERE run_id = ?1 ORDER BY seq, id",
+                )?;
+                let rows = statement.query_map(params![run_id.as_str()], |row| {
+                    let payload: String = row.get(2)?;
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, payload))
+                })?;
+                rows.map(|row| {
+                    let (seq, event_type, payload) = row?;
+                    Ok(RunEventRecord {
+                        seq,
+                        event_type,
+                        payload: serde_json::from_str(&payload)?,
+                    })
+                })
+                .collect()
+            })
+            .map_err(CoordinatorError::from)
+    }
+
+    pub fn iteration_result_metadata(
+        &self,
+        run_id: &RunId,
+        sequence: i64,
+    ) -> Result<serde_json::Value, CoordinatorError> {
+        self.db
+            .with_connection(|connection| {
+                let metadata = connection.query_row(
+                    "SELECT r.metadata_json FROM iteration_results r
+                     JOIN run_iterations i ON i.id = r.iteration_id
+                     WHERE i.run_id = ?1 AND i.sequence = ?2",
+                    params![run_id.as_str(), sequence],
+                    |row| row.get::<_, String>(0),
+                )?;
+                Ok(serde_json::from_str(&metadata)?)
             })
             .map_err(CoordinatorError::from)
     }
@@ -937,18 +1034,6 @@ impl LoopCoordinator {
                     }))?,
                 ],
             )?;
-            for (offset, event) in record.result.events.iter().enumerate() {
-                transaction.execute(
-                    "INSERT INTO run_events (run_id, seq, event_type, payload_json)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        record.run.id.as_str(),
-                        next_event_seq + offset as i64 + 1,
-                        event.event_type,
-                        json_text(&event.payload)?,
-                    ],
-                )?;
-            }
             if matches!(
                 record.disposition,
                 CoordinatorDisposition::Paused | CoordinatorDisposition::Escalated
@@ -1338,6 +1423,13 @@ pub struct IterationAudit {
     pub disposition: CoordinatorDisposition,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunEventRecord {
+    pub seq: i64,
+    pub event_type: String,
+    pub payload: serde_json::Value,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CoordinatorError {
     #[error(transparent)]
@@ -1352,6 +1444,8 @@ pub enum CoordinatorError {
     Json(#[from] serde_json::Error),
     #[error("the active run uses a different adapter kind")]
     AdapterKindMismatch,
+    #[error("adapter '{kind}' is unavailable: {reason}")]
+    AdapterUnavailable { kind: String, reason: String },
     #[error(transparent)]
     PathAccess(#[from] PathAccessError),
     #[error("invalid Source of Truth snapshot path: {0}")]

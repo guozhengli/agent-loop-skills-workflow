@@ -1,10 +1,14 @@
 use serde_json::json;
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
 use tempfile::TempDir;
 
 use workbench_api::agent::adapter::{
-    ActionClass, ActionRequest, AgentAdapter, AgentAdapterError, AgentProposal, DecisionClass,
-    IterationResult, MaterialAgentDecision,
+    ActionClass, ActionRequest, AdapterAvailability, AgentAdapter, AgentAdapterError,
+    AgentProposal, DecisionClass, IterationResult, MaterialAgentDecision,
 };
+use workbench_api::agent::codex_cli::{CodexCliAdapter, CodexCliConfig};
+use workbench_api::agent::events::AgentEvent;
 use workbench_api::agent::fake::{
     FakeIteration, ScriptedFakeAdapter, ScriptedReviewer, ScriptedVerificationRunner,
 };
@@ -115,6 +119,126 @@ fn coordinator_repairs_a_routine_verification_failure_without_user_input() {
             && iteration.disposition_persisted
             && iteration.material_decisions_persisted > 0
     }));
+}
+
+#[test]
+fn unavailable_adapter_is_rejected_before_a_run_is_created() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = UnavailableAdapter;
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let error = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap_err();
+
+    assert!(error
+        .to_string()
+        .contains("Codex CLI fixture is unavailable"));
+    assert_eq!(fixture.coordinator.run_count_for_task(&task_id).unwrap(), 0);
+}
+
+#[test]
+fn planning_and_execution_events_are_persisted_in_run_order() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut proposal = AgentProposal::new(
+        "Implement the bounded change",
+        vec![ActionRequest::new(
+            ActionClass::ModifyProjectFiles,
+            "src/feature.rs",
+        )],
+    );
+    proposal.runtime_events.push(AgentEvent::new(
+        "codex_jsonl",
+        json!({ "phase": "planning" }),
+    ));
+    let mut result = IterationResult::changed("workspace-v1", vec!["src/feature.rs"]);
+    result.events.push(AgentEvent::new(
+        "codex_stderr",
+        json!({
+            "phase": "execution",
+            "text": "OPENAI_API_KEY=sk-fixture-secret",
+            "access_token": "fixture-token"
+        }),
+    ));
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(proposal, result)]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::failed(
+        "test_failure",
+        "one deterministic test failed",
+    )]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::changes_requested(vec![
+        "repair the failing check",
+    ])]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+    let events = fixture.coordinator.run_events(&outcome.run.id).unwrap();
+
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "codex_jsonl",
+            "iteration_prepared",
+            "codex_stderr",
+            "iteration_persisted",
+        ]
+    );
+    assert!(events.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+    let persisted = serde_json::to_string(&events).unwrap();
+    assert!(!persisted.contains("sk-fixture-secret"));
+    assert!(!persisted.contains("fixture-token"));
+    assert!(persisted.contains("[REDACTED]"));
+}
+
+#[test]
+fn codex_cli_fixture_satisfies_the_coordinator_iteration_contract() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = fixture.codex_adapter();
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::passed(
+        "all deterministic checks passed",
+    )]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::approved(
+        "the bounded change satisfies the frozen Source of Truth",
+    )]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Passed);
+    assert_eq!(
+        std::fs::read_to_string(fixture.project_root.join("src/feature.rs")).unwrap(),
+        "codex fixture change\n"
+    );
+    let events = fixture.coordinator.run_events(&outcome.run.id).unwrap();
+    assert!(events.iter().any(|event| event.event_type == "codex_jsonl"));
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "codex_stderr"));
+    let metadata = fixture
+        .coordinator
+        .iteration_result_metadata(&outcome.run.id, 1)
+        .unwrap();
+    assert_eq!(metadata["adapter_runtime"]["adapter"], "codex_cli");
+    assert_eq!(
+        metadata["adapter_runtime"]["workspace_mode"],
+        "sanitized_isolated_mirror"
+    );
+    assert_eq!(metadata["adapter_runtime"]["exit_code"], 0);
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Passed
+    );
 }
 
 #[test]
@@ -1247,6 +1371,34 @@ struct FailingAfterMutationAdapter {
     execution_count: usize,
 }
 
+struct UnavailableAdapter;
+
+impl AgentAdapter for UnavailableAdapter {
+    fn kind(&self) -> &str {
+        "codex_cli"
+    }
+
+    fn check_available(&self) -> Result<AdapterAvailability, AgentAdapterError> {
+        Ok(AdapterAvailability::unavailable(
+            self.kind(),
+            "Codex CLI fixture is unavailable",
+        ))
+    }
+
+    fn propose(&mut self, _context: &IterationContext) -> Result<AgentProposal, AgentAdapterError> {
+        panic!("an unavailable adapter must not be asked to propose")
+    }
+
+    fn execute(
+        &mut self,
+        _context: &IterationContext,
+        _proposal: &AgentProposal,
+        _authorized_actions: &[ActionRequest],
+    ) -> Result<IterationResult, AgentAdapterError> {
+        panic!("an unavailable adapter must not be asked to execute")
+    }
+}
+
 impl AgentAdapter for FailingAfterMutationAdapter {
     fn kind(&self) -> &str {
         "fake"
@@ -1406,6 +1558,63 @@ impl LoopFixture {
             .unwrap()
             .task_id
     }
+
+    fn codex_adapter(&self) -> CodexCliAdapter {
+        let executable = self._temp.path().join("fake-codex");
+        std::fs::write(&executable, coordinator_codex_script()).unwrap();
+        let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&executable, permissions).unwrap();
+        CodexCliAdapter::new(CodexCliConfig {
+            executable,
+            availability_timeout: Duration::from_secs(1),
+            planning_timeout: Duration::from_secs(3),
+            execution_timeout: Duration::from_secs(3),
+            max_output_bytes: 64 * 1024,
+        })
+    }
+}
+
+fn coordinator_codex_script() -> &'static str {
+    r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then
+  printf 'codex-cli 0.144.1\n'
+  exit 0
+fi
+if [ "${1:-}" = "exec" ] && [ "${2:-}" = "--help" ]; then
+  printf '%s\n' '--json --output-schema --ephemeral --sandbox read-only workspace-write'
+  exit 0
+fi
+
+out=''
+sandbox=''
+previous=''
+for arg in "$@"; do
+  if [ "$previous" = '-o' ]; then out="$arg"; fi
+  if [ "$previous" = '--sandbox' ]; then sandbox="$arg"; fi
+  previous="$arg"
+done
+cat >/dev/null
+
+if [ "$sandbox" = 'read-only' ]; then
+  cat > "$out" <<'JSON'
+{"goal":"Implement the bounded vertical slice","current_understanding":{"scope":"src/feature.rs only"},"planned_steps":["Create the confirmed file"],"expected_files":["src/feature.rs"],"requested_actions":[{"class":"modify_project_files","target":"src/feature.rs"}],"verification_intent":{"command":"cargo test"},"known_uncertainty":{},"contract_clauses":["Modify product and test files required by this task"],"material_decisions":[]}
+JSON
+  printf '%s\n' '{"type":"turn.started"}'
+  printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":7}}'
+  exit 0
+fi
+
+mkdir -p src
+printf 'codex fixture change\n' > src/feature.rs
+cat > "$out" <<'JSON'
+{"summary":"Implemented the bounded vertical slice","change_summary":"Created src/feature.rs within the authorized target","completion_recommended":true}
+JSON
+printf '%s\n' '{"type":"turn.started"}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":8,"output_tokens":9}}'
+printf 'execution fixture warning\n' >&2
+"#
 }
 
 fn complete_discovery(service: &DiscoveryService, session_id: &DiscoverySessionId) {

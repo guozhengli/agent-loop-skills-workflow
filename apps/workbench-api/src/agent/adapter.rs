@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 use super::events::AgentEvent;
 use super::task_context::IterationContext;
@@ -84,6 +85,8 @@ pub struct AgentProposal {
     pub known_uncertainty: Value,
     pub contract_clauses: Vec<String>,
     pub material_decisions: Vec<MaterialAgentDecision>,
+    #[serde(default, skip_serializing)]
+    pub runtime_events: Vec<AgentEvent>,
 }
 
 impl AgentProposal {
@@ -98,6 +101,7 @@ impl AgentProposal {
             known_uncertainty: json!({}),
             contract_clauses: Vec::new(),
             material_decisions: Vec::new(),
+            runtime_events: Vec::new(),
         }
     }
 
@@ -202,7 +206,27 @@ impl IterationResult {
 pub trait AgentAdapter {
     fn kind(&self) -> &str;
 
+    fn check_available(&self) -> Result<AdapterAvailability, AgentAdapterError> {
+        Ok(AdapterAvailability::available(
+            self.kind(),
+            None,
+            AdapterCapabilities::default(),
+        ))
+    }
+
     fn propose(&mut self, context: &IterationContext) -> Result<AgentProposal, AgentAdapterError>;
+
+    fn propose_streaming(
+        &mut self,
+        context: &IterationContext,
+        event_sink: Arc<dyn AgentEventSink>,
+    ) -> Result<AgentProposal, AgentAdapterError> {
+        let proposal = self.propose(context)?;
+        for event in &proposal.runtime_events {
+            event_sink.emit(event.clone())?;
+        }
+        Ok(proposal)
+    }
 
     fn execute(
         &mut self,
@@ -210,6 +234,116 @@ pub trait AgentAdapter {
         proposal: &AgentProposal,
         authorized_actions: &[ActionRequest],
     ) -> Result<IterationResult, AgentAdapterError>;
+
+    fn execute_streaming(
+        &mut self,
+        context: &IterationContext,
+        proposal: &AgentProposal,
+        authorized_actions: &[ActionRequest],
+        event_sink: Arc<dyn AgentEventSink>,
+    ) -> Result<IterationResult, AgentAdapterError> {
+        let result = self.execute(context, proposal, authorized_actions)?;
+        for event in &result.events {
+            event_sink.emit(event.clone())?;
+        }
+        Ok(result)
+    }
+
+    fn cancel(
+        &self,
+        _run_id: &crate::domain::ids::RunId,
+    ) -> Result<AdapterCancelStatus, AgentAdapterError> {
+        Ok(AdapterCancelStatus::NotRunning)
+    }
+}
+
+pub trait AgentEventSink: Send + Sync {
+    fn emit(&self, event: AgentEvent) -> Result<(), AgentAdapterError>;
+}
+
+#[derive(Default)]
+pub struct NoopAgentEventSink;
+
+impl AgentEventSink for NoopAgentEventSink {
+    fn emit(&self, _event: AgentEvent) -> Result<(), AgentAdapterError> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterAvailabilityStatus {
+    Available,
+    Unavailable,
+    Incompatible,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterCapabilities {
+    pub structured_output: bool,
+    pub json_events: bool,
+    pub ephemeral_sessions: bool,
+    pub read_only_planning: bool,
+    pub workspace_write_execution: bool,
+    pub process_group_cancellation: bool,
+    pub orphan_reconciliation: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterAvailability {
+    pub kind: String,
+    pub status: AdapterAvailabilityStatus,
+    pub version: Option<String>,
+    pub capabilities: AdapterCapabilities,
+    pub reason: Option<String>,
+}
+
+impl AdapterAvailability {
+    pub fn available(
+        kind: impl Into<String>,
+        version: Option<String>,
+        capabilities: AdapterCapabilities,
+    ) -> Self {
+        Self {
+            kind: kind.into(),
+            status: AdapterAvailabilityStatus::Available,
+            version,
+            capabilities,
+            reason: None,
+        }
+    }
+
+    pub fn unavailable(kind: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            status: AdapterAvailabilityStatus::Unavailable,
+            version: None,
+            capabilities: AdapterCapabilities::default(),
+            reason: Some(reason.into()),
+        }
+    }
+
+    pub fn incompatible(
+        kind: impl Into<String>,
+        version: Option<String>,
+        capabilities: AdapterCapabilities,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: kind.into(),
+            status: AdapterAvailabilityStatus::Incompatible,
+            version,
+            capabilities,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterCancelStatus {
+    CancellationRequested,
+    NotRunning,
 }
 
 #[derive(Debug, thiserror::Error)]

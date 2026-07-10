@@ -48,6 +48,14 @@ Startup token handoff:
 - redact likely secrets from persisted logs and UI events;
 - never include secret values in task context, evidence, or change summaries.
 
+Codex CLI MVP boundary:
+
+- task planning and execution run against a Workbench-created sanitized project mirror that omits known project secret paths;
+- model-generated commands inherit no ambient environment variables, while the parent Codex process receives only the minimum allowlist needed for authentication and transport;
+- the current non-interactive CLI sandbox is verified for read-only/workspace-write behavior and network denial, but it does not expose a verified host-wide read allowlist through `codex exec`;
+- therefore the Codex CLI MVP is intended only for the confirmed personal-local trust model and must not claim complete isolation from unrelated host files;
+- stronger host-secret isolation requires a separately verified permission-profile/app-server or external sandbox design before expanding the threat model, enabling explicit secret access, or shipping a runnable release beyond personal local use.
+
 ## Git and User Changes
 
 - record git status and a file baseline before project execution;

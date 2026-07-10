@@ -1258,13 +1258,17 @@ Task 12 now provides a durable fake-backed agentic loop rather than an in-memory
 
 - Create: `apps/workbench-api/src/agent/codex_cli.rs`
 
-- [ ] Step 1: Check Codex CLI availability.
-- [ ] Step 2: Determine and test whether Codex CLI can reliably produce a structured read-only proposal before mutation.
-- [ ] Step 3: Build one-call or two-call planning/execution invocation according to that capability result.
-- [ ] Step 4: Stream stdout/stderr and structured adapter events into the coordinator iteration.
-- [ ] Step 5: Support process-group cancellation and orphan reconciliation.
-- [ ] Step 6: Collect runtime summary, usage, action results, and changed-file summary without declaring task completion.
-- [ ] Step 7: Run the same coordinator contract tests against Codex adapter test doubles/fixtures.
+- [x] Step 1: Check Codex CLI availability.
+- [x] Step 2: Determine and test whether Codex CLI can reliably produce a structured read-only proposal before mutation.
+- [x] Step 3: Build one-call or two-call planning/execution invocation according to that capability result.
+- [x] Step 4: Stream stdout/stderr and structured adapter events into the coordinator iteration.
+- [x] Step 5: Support process-group cancellation and orphan reconciliation.
+- [x] Step 6: Collect runtime summary, usage, action results, and changed-file summary without declaring task completion.
+- [x] Step 7: Run the same coordinator contract tests against Codex adapter test doubles/fixtures.
+
+Task 13 now provides a two-call Codex CLI bridge: a structured read-only planning call followed only after Task Guard authorization by a workspace-write execution call. Both calls run with ephemeral sessions, strict non-interactive configuration, disabled network access, allowlisted environment variables, bounded output, explicit timeouts, and process-group ownership. The adapter operates on a sanitized isolated mirror that omits project secrets and generated artifacts, detects concurrent source changes, validates every changed path against authorized actions, prepares all file writes before applying any, and never lets Codex decide task completion. JSONL stdout and stderr are redacted and appended to durable `run_events` while the process is still active; exit status, token usage, timing, output limits, changed files, and isolation metadata remain available to the coordinator. Cancellation, orphan lease reconciliation, child-process cleanup, early pipe failure, and duplex I/O are covered by process-level tests. A real `CodexCliAdapter` backed by a fake executable passes the same coordinator guard, persistence, verification, reviewer, and completion contract as the scripted adapter.
+
+Known MVP boundary: `codex exec` does not currently expose a verified host-wide read allowlist. The adapter therefore enforces the personal-local threat model with a sanitized project mirror, no inherited shell environment, network denial for generated commands, and redacted event persistence, but it does not claim complete isolation from unrelated host files. Stronger permission-profile/app-server or external sandbox isolation remains a hardening gate before the threat model expands beyond personal local use.
 
 ## Chunk 6: Verification, Evidence, Acceptance
 
