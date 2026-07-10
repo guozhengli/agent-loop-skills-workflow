@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS discovery_sessions (
   policy_hash TEXT NOT NULL,
   acknowledgement_id TEXT NOT NULL REFERENCES project_policy_acknowledgements(id) ON DELETE RESTRICT,
   status TEXT NOT NULL,
+  resume_status TEXT,
   no_progress_count INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   completed_at TEXT,
@@ -69,6 +70,57 @@ CREATE TABLE IF NOT EXISTS discovery_sessions (
     REFERENCES system_loop_policies(policy_id, version, content_hash)
     ON DELETE RESTRICT
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_discovery_session_per_demand
+ON discovery_sessions(demand_id)
+WHERE status NOT IN ('completed', 'cancelled', 'policy_violation');
+
+CREATE TABLE IF NOT EXISTS discovery_domain_statuses (
+  session_id TEXT NOT NULL REFERENCES discovery_sessions(id) ON DELETE CASCADE,
+  domain TEXT NOT NULL,
+  status TEXT NOT NULL,
+  reason TEXT,
+  focused_attempts INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (session_id, domain)
+);
+
+CREATE TABLE IF NOT EXISTS discovery_readiness_gates (
+  session_id TEXT NOT NULL REFERENCES discovery_sessions(id) ON DELETE CASCADE,
+  gate TEXT NOT NULL,
+  passed INTEGER NOT NULL DEFAULT 0,
+  evidence_summary TEXT,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (session_id, gate)
+);
+
+CREATE TABLE IF NOT EXISTS discovery_interactions (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES discovery_sessions(id) ON DELETE CASCADE,
+  sequence INTEGER NOT NULL,
+  interaction_type TEXT NOT NULL,
+  domain TEXT,
+  body_json TEXT NOT NULL,
+  made_progress INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (session_id, sequence)
+);
+
+CREATE TABLE IF NOT EXISTS confirmation_records (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  demand_id TEXT NOT NULL REFERENCES demands(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES discovery_sessions(id) ON DELETE CASCADE,
+  checkpoint TEXT NOT NULL,
+  subject_type TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  subject_hash TEXT NOT NULL,
+  confirmed_by TEXT NOT NULL,
+  confirmed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS confirmation_records_by_session_checkpoint
+ON confirmation_records(session_id, checkpoint, confirmed_at);
 
 CREATE TABLE IF NOT EXISTS source_of_truth_snapshots (
   id TEXT PRIMARY KEY,
@@ -89,6 +141,7 @@ CREATE TABLE IF NOT EXISTS source_of_truth_snapshots (
   test_plan_path TEXT NOT NULL,
   acceptance_path TEXT NOT NULL,
   decision_boundary_path TEXT NOT NULL DEFAULT '',
+  confirmation_id TEXT REFERENCES confirmation_records(id) ON DELETE RESTRICT,
   summary TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   confirmed_at TEXT
@@ -98,9 +151,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_current_snapshot_per_demand
 ON source_of_truth_snapshots(demand_id)
 WHERE status = 'current';
 
+CREATE TABLE IF NOT EXISTS delivery_plans (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL UNIQUE REFERENCES discovery_sessions(id) ON DELETE CASCADE,
+  demand_id TEXT NOT NULL REFERENCES demands(id) ON DELETE CASCADE,
+  source_snapshot_id TEXT NOT NULL REFERENCES source_of_truth_snapshots(id) ON DELETE RESTRICT,
+  content_hash TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'draft',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS user_stories (
   id TEXT PRIMARY KEY,
   demand_id TEXT NOT NULL REFERENCES demands(id) ON DELETE CASCADE,
+  delivery_plan_id TEXT REFERENCES delivery_plans(id) ON DELETE CASCADE,
   source_snapshot_id TEXT NOT NULL REFERENCES source_of_truth_snapshots(id) ON DELETE RESTRICT,
   title TEXT NOT NULL,
   body TEXT NOT NULL,
@@ -116,6 +180,7 @@ CREATE TABLE IF NOT EXISTS internal_tasks (
   story_id TEXT NOT NULL REFERENCES user_stories(id) ON DELETE CASCADE,
   demand_id TEXT NOT NULL REFERENCES demands(id) ON DELETE CASCADE,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  delivery_plan_id TEXT REFERENCES delivery_plans(id) ON DELETE CASCADE,
   source_snapshot_id TEXT NOT NULL REFERENCES source_of_truth_snapshots(id) ON DELETE RESTRICT,
   loop_contract_id TEXT,
   title TEXT NOT NULL,
@@ -123,6 +188,7 @@ CREATE TABLE IF NOT EXISTS internal_tasks (
   status TEXT NOT NULL,
   task_context_path TEXT,
   task_context_hash TEXT NOT NULL,
+  planned_contract_goal TEXT,
   sort_order INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -189,6 +255,15 @@ CREATE TABLE IF NOT EXISTS run_events (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS discovery_evidence (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES discovery_sessions(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS evidence_items (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -209,6 +284,7 @@ CREATE TABLE IF NOT EXISTS decisions (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   demand_id TEXT NOT NULL REFERENCES demands(id) ON DELETE CASCADE,
+  discovery_session_id TEXT REFERENCES discovery_sessions(id) ON DELETE CASCADE,
   task_id TEXT,
   run_id TEXT,
   status TEXT NOT NULL,

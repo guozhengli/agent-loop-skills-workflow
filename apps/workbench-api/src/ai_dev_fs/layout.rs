@@ -10,6 +10,15 @@ pub const SOURCE_OF_TRUTH_FILES: [&str; 7] = [
     "DECISION_BOUNDARY.md",
 ];
 
+pub const DEMAND_DISCOVERY_FILES: [&str; 6] = [
+    "policy-reference.md",
+    "demand.md",
+    "discovery.md",
+    "assumptions.md",
+    "decisions.md",
+    "readiness.md",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiDevLayout {
     project_root: PathBuf,
@@ -43,6 +52,13 @@ impl AiDevLayout {
 
     pub fn demand_source_of_truth_draft_dir(&self, demand_id: &str) -> PathBuf {
         self.demand_dir(demand_id).join("source-of-truth-draft")
+    }
+
+    pub fn demand_discovery_files(&self, demand_id: &str) -> Vec<PathBuf> {
+        DEMAND_DISCOVERY_FILES
+            .iter()
+            .map(|file_name| self.demand_dir(demand_id).join(file_name))
+            .collect()
     }
 
     pub fn demand_snapshot_dir(&self, demand_id: &str, snapshot_id: &str) -> PathBuf {

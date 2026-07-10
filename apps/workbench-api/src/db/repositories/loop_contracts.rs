@@ -17,39 +17,8 @@ impl LoopContractRepository {
     }
 
     pub fn create_draft(&self, draft: NewLoopContract) -> Result<LoopContract, DbError> {
-        let contract = LoopContract {
-            id: LoopContractId::generate(),
-            project_id: draft.project_id,
-            demand_id: draft.demand_id,
-            task_id: draft.task_id,
-            source_snapshot_id: draft.source_snapshot_id,
-            source_snapshot_hash: draft.source_snapshot_hash,
-            task_context_hash: draft.task_context_hash,
-            status: LoopContractStatus::Draft,
-            goal: draft.goal,
-        };
-
-        self.db.with_connection(|connection| {
-            connection.execute(
-                "INSERT INTO loop_contracts
-                 (id, project_id, demand_id, task_id, source_snapshot_id,
-                  source_snapshot_hash, task_context_hash, version, status, loop_type, goal)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 'draft', 'task_development', ?8)",
-                params![
-                    contract.id.as_str(),
-                    contract.project_id.as_str(),
-                    contract.demand_id.as_str(),
-                    contract.task_id.as_str(),
-                    contract.source_snapshot_id.as_str(),
-                    contract.source_snapshot_hash,
-                    contract.task_context_hash,
-                    contract.goal
-                ],
-            )?;
-            Ok(())
-        })?;
-
-        Ok(contract)
+        self.db
+            .with_connection(|connection| insert_draft(connection, draft))
     }
 
     pub fn set_status(
@@ -90,6 +59,56 @@ impl LoopContractRepository {
             )?;
             if !exists {
                 return Err(DbError::NotFound);
+            }
+
+            let discovery_is_complete = transaction.query_row(
+                "SELECT CASE
+                   WHEN t.delivery_plan_id IS NULL THEN 1
+                   ELSE EXISTS(
+                     SELECT 1 FROM delivery_plans p
+                     JOIN discovery_sessions ds ON ds.id = p.session_id
+                     WHERE p.id = t.delivery_plan_id AND ds.status = 'completed'
+                   )
+                 END
+                 FROM loop_contracts c
+                 JOIN internal_tasks t ON t.id = c.task_id
+                 WHERE c.id = ?1",
+                params![contract_id.as_str()],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !discovery_is_complete {
+                return Err(DbError::DiscoveryGateNotSatisfied);
+            }
+
+            let contract_is_ready = transaction.query_row(
+                "SELECT goal <> ''
+                        AND json_array_length(inputs_json) > 0
+                        AND json_array_length(allowed_actions_json) > 0
+                        AND json_array_length(forbidden_actions_json) > 0
+                        AND json_array_length(success_criteria_json) > 0
+                        AND json_array_length(stop_conditions_json) > 0
+                        AND json_array_length(violation_conditions_json) > 0
+                        AND json_type(retry_policy_json) = 'object'
+                        AND retry_policy_json <> '{}'
+                        AND json_array_length(human_decision_points_json) > 0
+                        AND json_array_length(evidence_required_json) > 0
+                        AND json_array_length(downstream_effects_json) > 0
+                        AND json_extract(decision_boundary_json, '$.allows_execution') = 1
+                        AND json_array_length(decision_boundary_json, '$.autonomous_decisions') > 0
+                        AND json_array_length(decision_boundary_json, '$.requires_human') > 0
+                        AND json_array_length(decision_boundary_json, '$.forbidden_actions') > 0
+                        AND max_attempts > 0
+                        AND max_wall_clock_seconds > 0
+                        AND no_progress_attempts > 0
+                        AND command_timeout_seconds > 0
+                        AND max_output_bytes > 0
+                        AND max_agent_turns > 0
+                 FROM loop_contracts WHERE id = ?1",
+                params![contract_id.as_str()],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !contract_is_ready {
+                return Err(DbError::ContractNotReady);
             }
 
             let binding_is_current = transaction.query_row(
@@ -154,6 +173,67 @@ impl LoopContractRepository {
                 .transpose()
         })
     }
+}
+
+pub(super) fn insert_draft(
+    connection: &rusqlite::Connection,
+    draft: NewLoopContract,
+) -> Result<LoopContract, DbError> {
+    let contract = LoopContract {
+        id: LoopContractId::generate(),
+        project_id: draft.project_id,
+        demand_id: draft.demand_id,
+        task_id: draft.task_id,
+        source_snapshot_id: draft.source_snapshot_id,
+        source_snapshot_hash: draft.source_snapshot_hash,
+        task_context_hash: draft.task_context_hash,
+        status: LoopContractStatus::Draft,
+        goal: draft.goal,
+    };
+
+    connection.execute(
+        "INSERT INTO loop_contracts
+         (id, project_id, demand_id, task_id, source_snapshot_id,
+          source_snapshot_hash, task_context_hash, version, status, loop_type, goal,
+          inputs_json, allowed_actions_json, forbidden_actions_json,
+          success_criteria_json, stop_conditions_json, violation_conditions_json,
+          retry_policy_json, human_decision_points_json, evidence_required_json,
+          downstream_effects_json, decision_boundary_json, max_attempts,
+          max_wall_clock_seconds, no_progress_attempts, command_timeout_seconds,
+          max_output_bytes, max_agent_turns)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 'draft', ?8, ?9, ?10,
+                 ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+                 ?22, ?23, ?24, ?25, ?26)",
+        params![
+            contract.id.as_str(),
+            contract.project_id.as_str(),
+            contract.demand_id.as_str(),
+            contract.task_id.as_str(),
+            contract.source_snapshot_id.as_str(),
+            contract.source_snapshot_hash,
+            contract.task_context_hash,
+            draft.loop_type,
+            contract.goal,
+            serde_json::to_string(&draft.inputs)?,
+            serde_json::to_string(&draft.allowed_actions)?,
+            serde_json::to_string(&draft.forbidden_actions)?,
+            serde_json::to_string(&draft.success_criteria)?,
+            serde_json::to_string(&draft.stop_conditions)?,
+            serde_json::to_string(&draft.violation_conditions)?,
+            serde_json::to_string(&draft.retry_policy)?,
+            serde_json::to_string(&draft.human_decision_points)?,
+            serde_json::to_string(&draft.evidence_required)?,
+            serde_json::to_string(&draft.downstream_effects)?,
+            serde_json::to_string(&draft.decision_boundary)?,
+            draft.budgets.max_attempts,
+            draft.budgets.max_wall_clock_seconds,
+            draft.budgets.no_progress_attempts,
+            draft.budgets.command_timeout_seconds,
+            draft.budgets.max_output_bytes,
+            draft.budgets.max_agent_turns
+        ],
+    )?;
+    Ok(contract)
 }
 
 fn parse_status(status: &str) -> LoopContractStatus {

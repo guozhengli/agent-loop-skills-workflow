@@ -1100,8 +1100,8 @@ Phase 1 should not create:
 - [x] Step 2: Add initial statuses for demand, contract, task, run, evidence, and decision.
 - [x] Step 3: Add initial contract readiness and decision boundary structs.
 - [x] Step 4: Add serialization tests for public API shapes.
-- [ ] Step 5: Replace initial statuses with the normative state machines and add transition tests.
-- [ ] Step 6: Add System Loop Policy, acknowledgement, discovery session, domain status, and confirmation domain types.
+- [x] Step 5: Replace initial statuses with the normative state machines and add transition tests.
+- [x] Step 6: Add System Loop Policy, acknowledgement, discovery session, domain status, and confirmation domain types.
 
 ### Task 6: Add SQLite Migrations and Repositories
 
@@ -1114,7 +1114,7 @@ Phase 1 should not create:
 - [x] Step 1: Create initial schema foundation.
 - [x] Step 2: Add project repository.
 - [x] Step 3: Replace the initial `active` demand model with separate `is_current` and single-`executing` constraints.
-- [ ] Step 4: Add System Loop Policy, acknowledgement, discovery session, domain status, and confirmation repositories.
+- [x] Step 4: Add System Loop Policy, acknowledgement, discovery session, domain status, and confirmation repositories.
 - [x] Step 5: Extend snapshot, story, task, contract, and run repositories with immutable snapshot/hash bindings.
 - [x] Step 6: Add initial database invariant tests.
 - [x] Step 7: Add migration and invariant tests for the revised policy/snapshot model.
@@ -1131,9 +1131,9 @@ Phase 1 should not create:
 - Create: `apps/workbench-api/src/services/demand_service.rs`
 
 - [x] Step 1: Initialize the initial `.ai-dev` Source of Truth projection in a registered project.
-- [ ] Step 2: Write the fixed discovery demand files and Source of Truth drafts under the demand directory.
+- [x] Step 2: Write the fixed discovery demand files and Source of Truth drafts under the demand directory.
 - [x] Step 3: Freeze an immutable snapshot with manifest and SHA-256 content hash.
-- [ ] Step 4: Add tests that SQLite bindings, manifest hashes, immutable files, and current projection agree.
+- [x] Step 4: Add tests that SQLite bindings, manifest hashes, immutable files, and current projection agree.
 
 ### Task 8: Implement Fixed Demand Discovery Contract Engine
 
@@ -1149,13 +1149,13 @@ Phase 1 should not create:
 
 - [x] Step 1: Load and canonicalize the packaged JSON policy, compute its content hash, and expose its id/version/hash.
 - [x] Step 2: Require a matching project acknowledgement before creating a discovery session.
-- [ ] Step 3: Enforce the normative discovery state machine and reject invalid transitions.
-- [ ] Step 4: Require every fixed domain to resolve to confirmed, not-applicable-with-reason, or blocked.
-- [ ] Step 5: Enforce the three-attempt critical-domain and three-interaction no-progress limits.
-- [ ] Step 6: Require explicit scope, design, freeze, and delivery-plan confirmation records.
-- [ ] Step 7: Enforce planning-only authority and reject project execution operations.
-- [ ] Step 8: Complete discovery only when every required artifact, readiness gate, checkpoint, snapshot binding, and evidence record passes.
-- [ ] Step 9: Add negative tests for skipped domains, inferred confirmations, unauthorized operations, stale policy acknowledgement, and missing artifacts.
+- [x] Step 3: Enforce the normative discovery state machine and reject invalid transitions.
+- [x] Step 4: Require every fixed domain to resolve to confirmed, not-applicable-with-reason, or blocked.
+- [x] Step 5: Enforce the three-attempt critical-domain and three-interaction no-progress limits.
+- [x] Step 6: Require explicit scope, design, freeze, and delivery-plan confirmation records.
+- [x] Step 7: Enforce planning-only authority and reject project execution operations.
+- [x] Step 8: Complete discovery only when every required artifact, readiness gate, checkpoint, snapshot binding, and evidence record passes.
+- [x] Step 9: Add negative tests for skipped domains, inferred confirmations, unauthorized operations, stale policy acknowledgement, and missing artifacts.
 
 ### Task 9: Enforce Task Loop Contract Before Runs
 
@@ -1166,7 +1166,7 @@ Phase 1 should not create:
 - Create: `apps/workbench-api/src/services/run_service.rs`
 
 - [x] Step 1: Create Loop Contract draft from a task.
-- [ ] Step 2: Confirm Loop Contract only after all required fields exist.
+- [x] Step 2: Confirm Loop Contract only after all required fields exist.
 - [x] Step 3: Reject run creation if contract is missing, draft, rejected, or stale.
 - [x] Step 4: Add tests for the no-contract-no-run rule.
 

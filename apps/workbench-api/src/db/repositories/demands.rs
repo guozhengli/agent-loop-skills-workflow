@@ -3,6 +3,9 @@ use rusqlite::{params, OptionalExtension};
 use crate::db::{Database, DbError};
 use crate::domain::demand::{Demand, DemandStatus};
 use crate::domain::ids::{DemandId, ProjectId};
+use crate::domain::project::{Project, ProjectStatus};
+
+use std::path::PathBuf;
 
 use super::text;
 
@@ -90,6 +93,20 @@ impl DemandRepository {
         })
     }
 
+    pub fn set_status(&self, demand_id: &DemandId, status: DemandStatus) -> Result<(), DbError> {
+        self.db.with_connection(|connection| {
+            let changed = connection.execute(
+                "UPDATE demands
+                 SET status = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
+                params![status.as_str(), demand_id.as_str()],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound);
+            }
+            Ok(())
+        })
+    }
+
     pub fn set_current(&self, project_id: &ProjectId, demand_id: &DemandId) -> Result<(), DbError> {
         self.db.with_connection(|connection| {
             let transaction = connection.unchecked_transaction()?;
@@ -126,6 +143,29 @@ impl DemandRepository {
                      FROM demands WHERE id = ?1",
                     params![demand_id.as_str()],
                     map_demand,
+                )
+                .optional()
+                .map_err(DbError::from)
+        })
+    }
+
+    pub fn project_for_demand(&self, demand_id: &DemandId) -> Result<Option<Project>, DbError> {
+        self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT p.id, p.name, p.root_path, p.ai_dev_path
+                     FROM projects p JOIN demands d ON d.project_id = p.id
+                     WHERE d.id = ?1",
+                    params![demand_id.as_str()],
+                    |row| {
+                        Ok(Project {
+                            id: ProjectId::new(row.get::<_, String>("id")?),
+                            name: row.get("name")?,
+                            root_path: PathBuf::from(row.get::<_, String>("root_path")?),
+                            ai_dev_path: PathBuf::from(row.get::<_, String>("ai_dev_path")?),
+                            status: ProjectStatus::Active,
+                        })
+                    },
                 )
                 .optional()
                 .map_err(DbError::from)

@@ -1,3 +1,5 @@
+pub mod discovery;
+pub mod execution_context;
 pub mod layout;
 pub mod markdown;
 pub mod snapshot;

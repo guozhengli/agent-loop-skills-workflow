@@ -50,6 +50,38 @@ fn unconfirmed_contract_rejects_run_creation() {
 }
 
 #[test]
+fn incomplete_contract_cannot_be_confirmed() {
+    let fixture = Fixture::new();
+    let snapshot = fixture
+        .snapshots
+        .create_current(&fixture.demand.id, "snapshot_hash_1")
+        .unwrap();
+    let story = fixture
+        .stories
+        .create(&fixture.demand.id, &snapshot.id, "Story", "Body")
+        .unwrap();
+    let task = fixture
+        .tasks
+        .create(NewInternalTask::new(
+            &fixture.project.id,
+            &fixture.demand.id,
+            &story.id,
+            &snapshot.id,
+            "task_context_hash_1",
+            "Task",
+            "Body",
+        ))
+        .unwrap();
+    let mut incomplete = NewLoopContract::for_task(&task, &snapshot, "Only a goal");
+    incomplete.inputs.clear();
+    let contract = fixture.contracts.create_draft(incomplete).unwrap();
+
+    let error = fixture.contracts.confirm(&contract.id).unwrap_err();
+
+    assert!(error.is_contract_not_ready());
+}
+
+#[test]
 fn stale_snapshot_rejects_contract_confirmation() {
     let fixture = Fixture::new();
     let first_snapshot = fixture

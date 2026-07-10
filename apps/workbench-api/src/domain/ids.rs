@@ -42,3 +42,7 @@ typed_id!(DecisionId, "decision");
 typed_id!(KnowledgeCandidateId, "knowledge");
 typed_id!(PolicyAcknowledgementId, "policy_ack");
 typed_id!(DiscoverySessionId, "discovery");
+typed_id!(DiscoveryInteractionId, "discovery_interaction");
+typed_id!(ConfirmationRecordId, "confirmation");
+typed_id!(DeliveryPlanId, "delivery_plan");
+typed_id!(DiscoveryEvidenceId, "discovery_evidence");

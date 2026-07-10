@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use rusqlite::{params, OptionalExtension};
 
 use crate::db::{Database, DbError};
-use crate::domain::ids::{DemandId, SourceOfTruthSnapshotId};
+use crate::domain::ids::{
+    ConfirmationRecordId, DemandId, DiscoverySessionId, SourceOfTruthSnapshotId,
+};
+use crate::domain::policy::PolicyReference;
 use crate::domain::source_of_truth::{SourceOfTruthSnapshot, SourceOfTruthStatus};
 
 #[derive(Clone)]
@@ -71,6 +74,70 @@ impl SourceOfTruthRepository {
         self.find(&snapshot_id)?.ok_or(DbError::NotFound)
     }
 
+    pub fn persist_frozen_current(
+        &self,
+        snapshot: &SourceOfTruthSnapshot,
+        confirmation_id: &ConfirmationRecordId,
+    ) -> Result<SourceOfTruthSnapshot, DbError> {
+        let session_id = snapshot
+            .discovery_session_id
+            .as_ref()
+            .ok_or(DbError::ContextMismatch)?;
+        let policy = snapshot.policy.as_ref().ok_or(DbError::ContextMismatch)?;
+        let version = self.db.with_connection(|connection| {
+            let transaction = connection.unchecked_transaction()?;
+            let version = transaction.query_row(
+                "SELECT COALESCE(MAX(version), 0) + 1
+                 FROM source_of_truth_snapshots WHERE demand_id = ?1",
+                params![snapshot.demand_id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )?;
+            transaction.execute(
+                "UPDATE source_of_truth_snapshots
+                 SET status = 'superseded'
+                 WHERE demand_id = ?1 AND status = 'current'",
+                params![snapshot.demand_id.as_str()],
+            )?;
+            transaction.execute(
+                "INSERT INTO source_of_truth_snapshots
+                 (id, demand_id, discovery_session_id, policy_id, policy_version,
+                  policy_hash, version, status, manifest_path, content_hash,
+                  project_sot_path, prd_path, architecture_path, ui_spec_path,
+                  test_plan_path, acceptance_path, decision_boundary_path,
+                  confirmation_id, confirmed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'current', ?8, ?9,
+                         ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, CURRENT_TIMESTAMP)",
+                params![
+                    snapshot.id.as_str(),
+                    snapshot.demand_id.as_str(),
+                    session_id.as_str(),
+                    policy.policy_id,
+                    policy.version,
+                    policy.content_hash,
+                    version,
+                    path_text(snapshot.manifest_path.clone()),
+                    snapshot.content_hash,
+                    path_text(snapshot.project_source_of_truth_path.clone()),
+                    path_text(snapshot.prd_path.clone()),
+                    path_text(snapshot.architecture_path.clone()),
+                    path_text(snapshot.ui_spec_path.clone()),
+                    path_text(snapshot.test_plan_path.clone()),
+                    path_text(snapshot.acceptance_path.clone()),
+                    path_text(snapshot.decision_boundary_path.clone()),
+                    confirmation_id.as_str(),
+                ],
+            )?;
+            transaction.commit()?;
+            Ok(version)
+        })?;
+
+        Ok(SourceOfTruthSnapshot {
+            version,
+            status: SourceOfTruthStatus::Current,
+            ..snapshot.clone()
+        })
+    }
+
     pub fn find_current_for_demand(
         &self,
         demand_id: &DemandId,
@@ -92,7 +159,8 @@ impl SourceOfTruthRepository {
     ) -> Result<Option<SourceOfTruthSnapshot>, DbError> {
         self.db.with_connection(|connection| {
             let sql = format!(
-                "SELECT id, demand_id, version, status, manifest_path, content_hash,
+                "SELECT id, demand_id, discovery_session_id, policy_id, policy_version,
+                        policy_hash, version, status, manifest_path, content_hash,
                         project_sot_path, prd_path, architecture_path, ui_spec_path,
                         test_plan_path, acceptance_path, decision_boundary_path
                  FROM source_of_truth_snapshots WHERE {predicate}"
@@ -102,8 +170,21 @@ impl SourceOfTruthRepository {
                     Ok(SourceOfTruthSnapshot {
                         id: SourceOfTruthSnapshotId::new(row.get::<_, String>("id")?),
                         demand_id: DemandId::new(row.get::<_, String>("demand_id")?),
-                        discovery_session_id: None,
-                        policy: None,
+                        discovery_session_id: row
+                            .get::<_, Option<String>>("discovery_session_id")?
+                            .map(DiscoverySessionId::new),
+                        policy: {
+                            let policy_id: String = row.get("policy_id")?;
+                            if policy_id.is_empty() {
+                                None
+                            } else {
+                                Some(PolicyReference {
+                                    policy_id,
+                                    version: row.get("policy_version")?,
+                                    content_hash: row.get("policy_hash")?,
+                                })
+                            }
+                        },
                         version: row.get("version")?,
                         status: parse_status(&row.get::<_, String>("status")?),
                         content_hash: row.get("content_hash")?,

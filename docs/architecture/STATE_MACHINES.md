@@ -39,8 +39,8 @@ Rules:
 ## Discovery Session State
 
 ```text
-created
--> awaiting_policy_acknowledgement
+policy acknowledgement (project-level precondition)
+-> created
 -> clarifying
 -> drafting
 -> review_ready
@@ -50,6 +50,8 @@ created
 -> awaiting_plan_confirmation
 -> completed
 ```
+
+`awaiting_policy_acknowledgement` is a project-level UI state, not a persisted Discovery Session state. The backend creates a Session only after the project has acknowledged the exact packaged policy id, version, and content hash.
 
 Side states:
 

@@ -1,5 +1,6 @@
 use rusqlite::Row;
 
+pub use delivery_plans::DeliveryPlanRepository;
 pub use demands::DemandRepository;
 pub use discovery_sessions::DiscoverySessionRepository;
 pub use loop_contracts::LoopContractRepository;
@@ -10,6 +11,7 @@ pub use source_of_truth::SourceOfTruthRepository;
 pub use stories::UserStoryRepository;
 pub use tasks::InternalTaskRepository;
 
+mod delivery_plans;
 mod demands;
 mod discovery_sessions;
 mod loop_contracts;

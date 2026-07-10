@@ -34,6 +34,16 @@ pub struct FreezeSnapshotRequest<'a> {
     pub discovery_session_id: &'a DiscoverySessionId,
     pub policy: &'a PolicyReference,
     pub confirmation_id: &'a str,
+    pub expected_content_hash: Option<&'a str>,
+}
+
+pub fn draft_content_hash(
+    project_root: &Path,
+    demand_id: &DemandId,
+) -> Result<String, SnapshotError> {
+    let layout = AiDevLayout::new(project_root);
+    let draft_dir = layout.demand_source_of_truth_draft_dir(demand_id.as_str());
+    Ok(combined_hash(&read_file_hashes(&draft_dir)?))
 }
 
 pub fn freeze_snapshot(
@@ -62,12 +72,19 @@ pub fn freeze_snapshot(
         file_hashes.insert(file_name.to_string(), file_hash);
     }
 
+    let content_hash = combined_hash(&file_hashes);
+    if request
+        .expected_content_hash
+        .is_some_and(|expected| expected != content_hash)
+    {
+        return Err(SnapshotError::ContentHashMismatch);
+    }
+
     fs::create_dir_all(&snapshot_dir)?;
     for (file_name, bytes) in draft_files {
         fs::write(snapshot_dir.join(file_name), bytes)?;
     }
 
-    let content_hash = combined_hash(&file_hashes);
     let manifest = SnapshotManifest {
         snapshot_id: request.snapshot_id.as_str().to_string(),
         project_id: request.project_id.as_str().to_string(),
@@ -144,8 +161,65 @@ pub fn verify_snapshot(
         && manifest.content_hash == snapshot.content_hash)
 }
 
+pub fn project_current_snapshot(
+    project_root: &Path,
+    snapshot: &SourceOfTruthSnapshot,
+) -> Result<(), SnapshotError> {
+    let layout = AiDevLayout::new(project_root);
+    let target = layout.source_of_truth_dir();
+    let staging = layout.ai_dev_dir().join("source-of-truth.next");
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    fs::create_dir_all(&staging)?;
+    let snapshot_dir = snapshot
+        .manifest_path
+        .parent()
+        .ok_or_else(|| SnapshotError::InvalidManifestPath(snapshot.manifest_path.clone()))?;
+    for file_name in SOURCE_OF_TRUTH_FILES {
+        fs::copy(snapshot_dir.join(file_name), staging.join(file_name))?;
+    }
+    if target.exists() {
+        fs::remove_dir_all(&target)?;
+    }
+    fs::rename(staging, target)?;
+    Ok(())
+}
+
+pub fn current_projection_matches(
+    project_root: &Path,
+    snapshot: &SourceOfTruthSnapshot,
+) -> Result<bool, SnapshotError> {
+    let layout = AiDevLayout::new(project_root);
+    let current_dir = layout.source_of_truth_dir();
+    let snapshot_dir = snapshot
+        .manifest_path
+        .parent()
+        .ok_or_else(|| SnapshotError::InvalidManifestPath(snapshot.manifest_path.clone()))?;
+    for file_name in SOURCE_OF_TRUTH_FILES {
+        let current = current_dir.join(file_name);
+        let frozen = snapshot_dir.join(file_name);
+        if !current.is_file() || sha256(&fs::read(current)?) != sha256(&fs::read(frozen)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+fn read_file_hashes(draft_dir: &Path) -> Result<BTreeMap<String, String>, SnapshotError> {
+    let mut file_hashes = BTreeMap::new();
+    for file_name in SOURCE_OF_TRUTH_FILES {
+        let source = draft_dir.join(file_name);
+        if !source.is_file() {
+            return Err(SnapshotError::MissingDraftFile(source));
+        }
+        file_hashes.insert(file_name.to_string(), sha256(&fs::read(source)?));
+    }
+    Ok(file_hashes)
 }
 
 fn combined_hash(file_hashes: &BTreeMap<String, String>) -> String {
@@ -173,4 +247,6 @@ pub enum SnapshotError {
     MissingDraftFile(PathBuf),
     #[error("invalid manifest path: {0}")]
     InvalidManifestPath(PathBuf),
+    #[error("the Source of Truth draft changed after user confirmation")]
+    ContentHashMismatch,
 }

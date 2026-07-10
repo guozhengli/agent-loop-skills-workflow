@@ -31,10 +31,14 @@ impl Database {
 pub enum DbError {
     #[error("database error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("database JSON error: {0}")]
+    Json(#[from] serde_json::Error),
     #[error("database lock poisoned")]
     LockPoisoned,
     #[error("loop contract must be confirmed before creating a run")]
     ContractNotConfirmed,
+    #[error("loop contract is missing required execution fields")]
+    ContractNotReady,
     #[error("another demand is already executing for this project")]
     ExecutingDemandExists,
     #[error("the required system loop policy has not been acknowledged")]
@@ -43,6 +47,18 @@ pub enum DbError {
     StaleContractBinding,
     #[error("the referenced records do not belong to the same workflow context")]
     ContextMismatch,
+    #[error("invalid discovery session state transition")]
+    InvalidDiscoveryTransition,
+    #[error("a discovery readiness or confirmation gate is not satisfied")]
+    DiscoveryGateNotSatisfied,
+    #[error("discovery domain resolution requires a valid status and reason")]
+    InvalidDomainResolution,
+    #[error("the discovery loop attempted an operation outside its fixed authority")]
+    DiscoveryPolicyViolation,
+    #[error("the requested discovery policy does not match the bundled policy")]
+    StaleDiscoveryPolicy,
+    #[error("this demand already has an active discovery session")]
+    ActiveDiscoveryExists,
     #[error("required record was not found")]
     NotFound,
 }
@@ -50,6 +66,10 @@ pub enum DbError {
 impl DbError {
     pub fn is_contract_not_confirmed(&self) -> bool {
         matches!(self, Self::ContractNotConfirmed)
+    }
+
+    pub fn is_contract_not_ready(&self) -> bool {
+        matches!(self, Self::ContractNotReady)
     }
 
     pub fn is_executing_demand_exists(&self) -> bool {
@@ -66,5 +86,29 @@ impl DbError {
 
     pub fn is_context_mismatch(&self) -> bool {
         matches!(self, Self::ContextMismatch)
+    }
+
+    pub fn is_invalid_discovery_transition(&self) -> bool {
+        matches!(self, Self::InvalidDiscoveryTransition)
+    }
+
+    pub fn is_discovery_gate_not_satisfied(&self) -> bool {
+        matches!(self, Self::DiscoveryGateNotSatisfied)
+    }
+
+    pub fn is_invalid_domain_resolution(&self) -> bool {
+        matches!(self, Self::InvalidDomainResolution)
+    }
+
+    pub fn is_discovery_policy_violation(&self) -> bool {
+        matches!(self, Self::DiscoveryPolicyViolation)
+    }
+
+    pub fn is_stale_discovery_policy(&self) -> bool {
+        matches!(self, Self::StaleDiscoveryPolicy)
+    }
+
+    pub fn is_active_discovery_exists(&self) -> bool {
+        matches!(self, Self::ActiveDiscoveryExists)
     }
 }

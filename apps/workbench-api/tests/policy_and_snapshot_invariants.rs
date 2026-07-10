@@ -102,6 +102,7 @@ fn frozen_snapshot_is_hash_verifiable_and_does_not_follow_draft_changes() {
             discovery_session_id: &session_id,
             policy: &policy_reference,
             confirmation_id: "confirmation_001",
+            expected_content_hash: None,
         },
     )
     .unwrap();
