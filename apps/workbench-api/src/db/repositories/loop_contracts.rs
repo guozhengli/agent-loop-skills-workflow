@@ -1,8 +1,11 @@
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use crate::db::{Database, DbError};
 use crate::domain::ids::{DemandId, LoopContractId, ProjectId, SourceOfTruthSnapshotId, TaskId};
-use crate::domain::loop_contract::{LoopContract, LoopContractStatus, NewLoopContract};
+use crate::domain::loop_contract::{
+    DecisionBoundary, ExecutionBudgets, LoopContract, LoopContractReview, LoopContractStatus,
+    NewLoopContract, TaskLoopContractTerms,
+};
 
 use super::text;
 
@@ -52,13 +55,18 @@ impl LoopContractRepository {
     pub fn confirm(&self, contract_id: &LoopContractId) -> Result<(), DbError> {
         self.db.with_connection(|connection| {
             let transaction = connection.unchecked_transaction()?;
-            let exists = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM loop_contracts WHERE id = ?1)",
-                params![contract_id.as_str()],
-                |row| row.get::<_, bool>(0),
-            )?;
-            if !exists {
+            let status = transaction
+                .query_row(
+                    "SELECT status FROM loop_contracts WHERE id = ?1",
+                    params![contract_id.as_str()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(status) = status else {
                 return Err(DbError::NotFound);
+            };
+            if status != "draft" {
+                return Err(DbError::ContractNotReady);
             }
 
             let discovery_is_complete = transaction.query_row(
@@ -171,6 +179,183 @@ impl LoopContractRepository {
                     })
                 })
                 .transpose()
+        })
+    }
+
+    pub fn review(
+        &self,
+        contract_id: &LoopContractId,
+    ) -> Result<Option<LoopContractReview>, DbError> {
+        self.list_reviews("c.id = ?1", contract_id.as_str())
+            .map(|reviews| reviews.into_iter().next())
+    }
+
+    pub fn list_reviews_for_demand(
+        &self,
+        demand_id: &DemandId,
+    ) -> Result<Vec<LoopContractReview>, DbError> {
+        self.list_reviews("c.demand_id = ?1", demand_id.as_str())
+    }
+
+    pub fn is_generated_by_completed_discovery(
+        &self,
+        contract_id: &LoopContractId,
+    ) -> Result<bool, DbError> {
+        self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT t.delivery_plan_id IS NOT NULL
+                            AND p.status = 'contracts_generated'
+                            AND ds.status = 'completed'
+                     FROM loop_contracts c
+                     JOIN internal_tasks t ON t.id = c.task_id
+                     LEFT JOIN delivery_plans p ON p.id = t.delivery_plan_id
+                     LEFT JOIN discovery_sessions ds ON ds.id = p.session_id
+                     WHERE c.id = ?1",
+                    params![contract_id.as_str()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()
+                .map(|value| value.unwrap_or(false))
+                .map_err(DbError::from)
+        })
+    }
+
+    fn list_reviews(
+        &self,
+        predicate: &str,
+        value: &str,
+    ) -> Result<Vec<LoopContractReview>, DbError> {
+        self.db.with_connection(|connection| {
+            let sql = format!(
+                "SELECT c.id, c.task_id, t.title, t.body, c.status,
+                        c.source_snapshot_id, c.source_snapshot_hash,
+                        c.task_context_hash, c.loop_type, c.goal, c.inputs_json,
+                        c.allowed_actions_json, c.forbidden_actions_json,
+                        c.success_criteria_json, c.stop_conditions_json,
+                        c.violation_conditions_json, c.retry_policy_json,
+                        c.human_decision_points_json, c.evidence_required_json,
+                        c.downstream_effects_json, c.decision_boundary_json,
+                        c.max_attempts, c.max_wall_clock_seconds,
+                        c.no_progress_attempts, c.command_timeout_seconds,
+                        c.max_output_bytes, c.max_agent_turns,
+                        c.status = 'confirmed'
+                          AND t.loop_contract_id = c.id
+                          AND t.project_id = c.project_id
+                          AND t.demand_id = c.demand_id
+                          AND t.source_snapshot_id = c.source_snapshot_id
+                          AND t.task_context_hash = c.task_context_hash
+                          AND s.status = 'current'
+                          AND s.demand_id = c.demand_id
+                          AND s.content_hash = c.source_snapshot_hash
+                 FROM loop_contracts c
+                 JOIN internal_tasks t ON t.id = c.task_id
+                 JOIN source_of_truth_snapshots s ON s.id = c.source_snapshot_id
+                 WHERE {predicate}
+                 ORDER BY t.created_at, t.rowid"
+            );
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(params![value], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, String>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                    row.get::<_, String>(14)?,
+                    row.get::<_, String>(15)?,
+                    row.get::<_, String>(16)?,
+                    row.get::<_, String>(17)?,
+                    row.get::<_, String>(18)?,
+                    row.get::<_, String>(19)?,
+                    row.get::<_, String>(20)?,
+                    row.get::<_, i64>(21)?,
+                    row.get::<_, i64>(22)?,
+                    row.get::<_, i64>(23)?,
+                    row.get::<_, i64>(24)?,
+                    row.get::<_, i64>(25)?,
+                    row.get::<_, i64>(26)?,
+                    row.get::<_, bool>(27)?,
+                ))
+            })?;
+            rows.map(|row| {
+                let (
+                    contract_id,
+                    task_id,
+                    task_title,
+                    task_body,
+                    status,
+                    source_snapshot_id,
+                    source_snapshot_hash,
+                    task_context_hash,
+                    loop_type,
+                    goal,
+                    inputs_json,
+                    allowed_json,
+                    forbidden_json,
+                    success_json,
+                    stop_json,
+                    violation_json,
+                    retry_json,
+                    human_json,
+                    evidence_json,
+                    downstream_json,
+                    boundary_json,
+                    max_attempts,
+                    max_wall_clock_seconds,
+                    no_progress_attempts,
+                    command_timeout_seconds,
+                    max_output_bytes,
+                    max_agent_turns,
+                    execution_authorized,
+                ) = row?;
+                Ok(LoopContractReview {
+                    id: LoopContractId::new(contract_id),
+                    task_id: TaskId::new(task_id),
+                    task_title,
+                    task_body,
+                    status: parse_status(&status),
+                    source_snapshot_id: SourceOfTruthSnapshotId::new(source_snapshot_id),
+                    source_snapshot_hash,
+                    task_context_hash,
+                    terms: TaskLoopContractTerms {
+                        loop_type,
+                        goal,
+                        inputs: serde_json::from_str(&inputs_json)?,
+                        allowed_actions: serde_json::from_str(&allowed_json)?,
+                        forbidden_actions: serde_json::from_str(&forbidden_json)?,
+                        success_criteria: serde_json::from_str(&success_json)?,
+                        stop_conditions: serde_json::from_str(&stop_json)?,
+                        violation_conditions: serde_json::from_str(&violation_json)?,
+                        retry_policy: serde_json::from_str(&retry_json)?,
+                        human_decision_points: serde_json::from_str(&human_json)?,
+                        evidence_required: serde_json::from_str(&evidence_json)?,
+                        downstream_effects: serde_json::from_str(&downstream_json)?,
+                        decision_boundary: serde_json::from_str::<DecisionBoundary>(
+                            &boundary_json,
+                        )?,
+                        budgets: ExecutionBudgets {
+                            max_attempts,
+                            max_wall_clock_seconds,
+                            no_progress_attempts,
+                            command_timeout_seconds,
+                            max_output_bytes,
+                            max_agent_turns,
+                        },
+                    },
+                    execution_authorized,
+                })
+            })
+            .collect()
         })
     }
 }

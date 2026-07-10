@@ -28,6 +28,38 @@ pub fn router() -> Router<AppState> {
             "/api/demands/:demand_id/discovery-sessions/latest",
             get(get_latest_session),
         )
+        .route(
+            "/api/discovery-sessions/:session_id/checkpoints/:checkpoint/confirm",
+            post(confirm_checkpoint),
+        )
+}
+
+async fn confirm_checkpoint(
+    State(state): State<AppState>,
+    Path((session_id, checkpoint)): Path<(String, String)>,
+    Json(subject): Json<crate::domain::discovery::ConfirmationSubject>,
+) -> Result<Json<crate::domain::discovery::ConfirmationRecord>, AppError> {
+    let checkpoint = parse_checkpoint(&checkpoint)?;
+    let session_id = DiscoverySessionId::new(session_id);
+    let service = DiscoveryService::new(state.db);
+    service
+        .record_user_confirmation(&session_id, checkpoint, subject)
+        .map(Json)
+        .map_err(map_discovery_error)
+}
+
+fn parse_checkpoint(value: &str) -> Result<DiscoveryCheckpoint, AppError> {
+    match value {
+        "scope_confirmation" => Ok(DiscoveryCheckpoint::ScopeConfirmation),
+        "design_confirmation" => Ok(DiscoveryCheckpoint::DesignConfirmation),
+        "source_of_truth_freeze_confirmation" => {
+            Ok(DiscoveryCheckpoint::SourceOfTruthFreezeConfirmation)
+        }
+        "delivery_plan_confirmation" => Ok(DiscoveryCheckpoint::DeliveryPlanConfirmation),
+        _ => Err(AppError::InvalidRequest(
+            "unsupported discovery checkpoint".to_string(),
+        )),
+    }
 }
 
 async fn create_session(
@@ -99,7 +131,7 @@ fn build_snapshot(
         confirmations.insert(
             checkpoint.as_str(),
             service
-                .has_confirmation(&session_id, checkpoint)
+                .has_current_confirmation(&session_id, checkpoint)
                 .map_err(map_discovery_error)?,
         );
     }
@@ -120,7 +152,7 @@ fn build_snapshot(
     })
 }
 
-fn map_discovery_error(error: DiscoveryServiceError) -> AppError {
+pub(crate) fn map_discovery_error(error: DiscoveryServiceError) -> AppError {
     match error {
         DiscoveryServiceError::Database(DbError::NotFound) => AppError::NotFound,
         DiscoveryServiceError::Database(
@@ -135,9 +167,9 @@ fn map_discovery_error(error: DiscoveryServiceError) -> AppError {
             | DbError::InvalidDomainResolution,
         ) => AppError::InvalidRequest(error.to_string()),
         DiscoveryServiceError::Database(DbError::DiscoveryPolicyViolation) => AppError::Forbidden,
-        DiscoveryServiceError::FileSystem(_) | DiscoveryServiceError::Snapshot(_) => {
-            AppError::InvalidRequest(error.to_string())
-        }
+        DiscoveryServiceError::FileSystem(_)
+        | DiscoveryServiceError::Snapshot(_)
+        | DiscoveryServiceError::PathAccess(_) => AppError::InvalidRequest(error.to_string()),
         DiscoveryServiceError::Policy(_) | DiscoveryServiceError::Database(_) => AppError::Internal,
     }
 }

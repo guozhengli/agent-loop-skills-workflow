@@ -198,6 +198,20 @@ pub struct LoopContract {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopContractReview {
+    pub id: LoopContractId,
+    pub task_id: TaskId,
+    pub task_title: String,
+    pub task_body: String,
+    pub status: LoopContractStatus,
+    pub source_snapshot_id: SourceOfTruthSnapshotId,
+    pub source_snapshot_hash: String,
+    pub task_context_hash: String,
+    pub terms: TaskLoopContractTerms,
+    pub execution_authorized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewLoopContract {
     pub project_id: ProjectId,
     pub demand_id: DemandId,

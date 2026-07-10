@@ -289,7 +289,7 @@ impl DiscoveryCheckpoint {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfirmationSubject {
     pub subject_type: String,
     pub subject_id: String,

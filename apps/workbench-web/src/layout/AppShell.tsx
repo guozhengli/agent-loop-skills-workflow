@@ -1,24 +1,32 @@
 import { AlertTriangle, LoaderCircle, LockKeyhole } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   acknowledgeDiscoveryPolicy,
+  confirmDiscoveryCheckpoint,
+  confirmLoopContract,
   createDemand,
   createDiscoverySession,
   createProject,
+  freezeSourceOfTruth,
   getDiscoveryPolicy,
   getLatestDiscovery,
   getPolicyAcknowledgementStatus,
+  getSourceOfTruth,
   listDemands,
+  listLoopContracts,
   listProjects,
   type Demand,
   type DiscoveryWorkbenchSnapshot,
+  type LoopContractReview,
   type PolicyAcknowledgementStatus,
   type PolicyReference,
   type Project,
+  type SourceOfTruthView,
   type SystemLoopPolicy,
   WorkbenchApiError
 } from "../api/client";
 import { DemandComposer } from "../features/demands/DemandComposer";
+import { LoopContractReview as LoopContractReviewPage } from "../features/contracts/LoopContractReview";
 import { DiscoveryBoard } from "../features/discovery/DiscoveryBoard";
 import { PolicyGate } from "../features/policy/PolicyGate";
 import { ProjectRegistration } from "../features/projects/ProjectRegistration";
@@ -35,6 +43,11 @@ export interface WorkbenchApi {
   createDemand: typeof createDemand;
   createDiscoverySession: typeof createDiscoverySession;
   getLatestDiscovery: typeof getLatestDiscovery;
+  getSourceOfTruth: typeof getSourceOfTruth;
+  confirmDiscoveryCheckpoint: typeof confirmDiscoveryCheckpoint;
+  freezeSourceOfTruth: typeof freezeSourceOfTruth;
+  listLoopContracts: typeof listLoopContracts;
+  confirmLoopContract: typeof confirmLoopContract;
 }
 
 const defaultApi: WorkbenchApi = {
@@ -46,7 +59,12 @@ const defaultApi: WorkbenchApi = {
   listDemands,
   createDemand,
   createDiscoverySession,
-  getLatestDiscovery
+  getLatestDiscovery,
+  getSourceOfTruth,
+  confirmDiscoveryCheckpoint,
+  freezeSourceOfTruth,
+  listLoopContracts,
+  confirmLoopContract
 };
 
 export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
@@ -57,12 +75,15 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
   const [demands, setDemands] = useState<Demand[]>([]);
   const [selectedDemandId, setSelectedDemandId] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<DiscoveryWorkbenchSnapshot | null>(null);
+  const [sourceOfTruth, setSourceOfTruth] = useState<SourceOfTruthView | null>(null);
+  const [contracts, setContracts] = useState<LoopContractReview[]>([]);
   const [pendingDiscoveryDemand, setPendingDiscoveryDemand] = useState<Demand | null>(null);
   const [showProjectRegistration, setShowProjectRegistration] = useState(false);
   const [booting, setBooting] = useState(true);
   const [loadingContext, setLoadingContext] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const selectedDemandRef = useRef<string | null>(null);
 
   const selectedProject = useMemo(
     () => projects.find((project) => project.id === selectedProjectId) ?? null,
@@ -95,7 +116,10 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
       setPolicyStatus(null);
       setDemands([]);
       setSelectedDemandId(null);
+      selectedDemandRef.current = null;
       setSnapshot(null);
+      setSourceOfTruth(null);
+      setContracts([]);
       setPendingDiscoveryDemand(null);
       return;
     }
@@ -107,6 +131,8 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
     setDemands([]);
     setSelectedDemandId(null);
     setSnapshot(null);
+    setSourceOfTruth(null);
+    setContracts([]);
     setPendingDiscoveryDemand(null);
     Promise.all([
       api.getPolicyAcknowledgementStatus(selectedProjectId),
@@ -118,12 +144,25 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
         setDemands(loadedDemands);
         const demand = loadedDemands.at(-1) ?? null;
         setSelectedDemandId(demand?.id ?? null);
+        selectedDemandRef.current = demand?.id ?? null;
         setPendingDiscoveryDemand(demand?.status === "draft" ? demand : null);
         if (demand) {
           const latest = await api.getLatestDiscovery(demand.id);
           if (active) setSnapshot(latest);
+          if (latest) {
+            const [source, loadedContracts] = await Promise.all([
+              api.getSourceOfTruth(demand.id),
+              api.listLoopContracts(demand.id)
+            ]);
+            if (active) {
+              setSourceOfTruth(source);
+              setContracts(loadedContracts);
+            }
+          }
         } else {
           setSnapshot(null);
+          setSourceOfTruth(null);
+          setContracts([]);
         }
       })
       .catch((reason) => active && setError(errorMessage(reason)))
@@ -179,12 +218,18 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
         setPendingDiscoveryDemand(demand);
         setDemands((current) => [...current, demand]);
         setSelectedDemandId(demand.id);
+        selectedDemandRef.current = demand.id;
       }
       await api.createDiscoverySession(demand.id, policyStatus.policy);
       const latest = await api.getLatestDiscovery(demand.id);
+      const [source, loadedContracts] = latest
+        ? await Promise.all([api.getSourceOfTruth(demand.id), api.listLoopContracts(demand.id)])
+        : [null, [] as LoopContractReview[]];
       setDemands((current) => current.map((item) => item.id === demand.id ? latest?.demand ?? demand : item));
       setSelectedDemandId(demand.id);
       setSnapshot(latest);
+      setSourceOfTruth(source);
+      setContracts(loadedContracts);
       setPendingDiscoveryDemand(null);
     } catch (reason) {
       setError(errorMessage(reason));
@@ -195,18 +240,86 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
 
   async function handleSelectDemand(demandId: string) {
     setSelectedDemandId(demandId);
+    selectedDemandRef.current = demandId;
     const demand = demands.find((item) => item.id === demandId) ?? null;
     setPendingDiscoveryDemand(demand?.status === "draft" ? demand : null);
     setLoadingContext(true);
     setError(null);
     setSnapshot(null);
+    setSourceOfTruth(null);
+    setContracts([]);
     try {
-      setSnapshot(await api.getLatestDiscovery(demandId));
+      await refreshDemandContext(demandId);
     } catch (reason) {
       setError(errorMessage(reason));
     } finally {
       setLoadingContext(false);
     }
+  }
+
+  async function refreshDemandContext(demandId: string) {
+    const latest = await api.getLatestDiscovery(demandId);
+    if (selectedDemandRef.current !== demandId) return;
+    setSnapshot(latest);
+    if (!latest) {
+      setSourceOfTruth(null);
+      setContracts([]);
+      return;
+    }
+    const [source, loadedContracts] = await Promise.all([
+      api.getSourceOfTruth(demandId),
+      api.listLoopContracts(demandId)
+    ]);
+    if (selectedDemandRef.current !== demandId) return;
+    setSourceOfTruth(source);
+    setContracts(loadedContracts);
+    setDemands((current) => current.map((item) => item.id === demandId ? latest.demand : item));
+  }
+
+  async function handleFreezeSourceOfTruth() {
+    if (!snapshot || !selectedDemand) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      if (!snapshot.confirmations.source_of_truth_freeze_confirmation) {
+        if (!sourceOfTruth || sourceOfTruth.mode !== "draft") {
+          throw new Error("The reviewed Source of Truth draft is not available.");
+        }
+        await api.confirmDiscoveryCheckpoint(
+          snapshot.session.id,
+          "source_of_truth_freeze_confirmation",
+          {
+            subject_type: "source_of_truth_draft",
+            subject_id: selectedDemand.id,
+            subject_hash: sourceOfTruth.content_hash
+          }
+        );
+      }
+      await api.freezeSourceOfTruth(selectedDemand.id);
+      await refreshDemandContext(selectedDemand.id);
+    } catch (reason) {
+      setError(errorMessage(reason));
+      await refreshDemandContext(selectedDemand.id).catch(() => undefined);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleConfirmContract(contractId: string) {
+    setSubmitting(true);
+    setError(null);
+    try {
+      const confirmed = await api.confirmLoopContract(contractId);
+      setContracts((current) => current.map((contract) => contract.id === contractId ? confirmed : contract));
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function handleRunTask() {
+    setError("The task execution coordinator is not connected yet. Task 12 will wire this confirmed contract to a guarded run.");
   }
 
   const workspaceContent = (() => {
@@ -223,7 +336,26 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
         />
       );
     }
-    if (snapshot) return <DiscoveryBoard snapshot={snapshot} />;
+    if (snapshot?.session.status === "completed" && contracts.length > 0) {
+      return (
+        <LoopContractReviewPage
+          contracts={contracts}
+          submitting={submitting}
+          onConfirm={handleConfirmContract}
+          onRun={handleRunTask}
+        />
+      );
+    }
+    if (snapshot) {
+      return (
+        <DiscoveryBoard
+          snapshot={snapshot}
+          source={sourceOfTruth}
+          submitting={submitting}
+          onFreeze={handleFreezeSourceOfTruth}
+        />
+      );
+    }
     if (selectedDemand) {
       return (
         <DemandComposer
@@ -260,7 +392,7 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
         </div>
         <div className="topbar-authority">
           <LockKeyhole size={14} aria-hidden="true" />
-          Planning only
+          {contracts.some((contract) => contract.execution_authorized) ? "Contract confirmed" : "Planning only"}
         </div>
       </header>
 
@@ -276,6 +408,7 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
           }}
           onSelectDemand={handleSelectDemand}
           onCreateProject={() => setShowProjectRegistration(true)}
+          executionAuthorized={contracts.some((contract) => contract.execution_authorized)}
         />
         <main className="workspace" aria-label="Active demand workspace">
           {error && (
@@ -291,6 +424,8 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
           policy={policy}
           policyStatus={policyStatus}
           snapshot={snapshot}
+          sourceOfTruth={sourceOfTruth}
+          contracts={contracts}
         />
       </div>
     </div>

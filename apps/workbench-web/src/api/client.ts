@@ -81,6 +81,82 @@ export interface DiscoveryWorkbenchSnapshot {
   execution_allowed: false;
 }
 
+export interface ConfirmationRecord {
+  id: string;
+  session_id: string;
+  checkpoint: string;
+  subject_type: string;
+  subject_id: string;
+  subject_hash: string;
+}
+
+export interface SourceOfTruthFileView {
+  name: string;
+  path: string;
+  content: string;
+}
+
+export interface SourceOfTruthSnapshotView {
+  id: string;
+  version: number;
+  status: "draft" | "frozen" | "current" | "superseded";
+  content_hash: string;
+}
+
+export interface SourceOfTruthView {
+  demand_id: string;
+  mode: "draft" | "frozen";
+  content_hash: string;
+  snapshot: SourceOfTruthSnapshotView | null;
+  files: SourceOfTruthFileView[];
+}
+
+export interface DecisionBoundary {
+  allows_execution: boolean;
+  autonomous_decisions: string[];
+  requires_human: string[];
+  forbidden_actions: string[];
+}
+
+export interface ExecutionBudgets {
+  max_attempts: number;
+  max_wall_clock_seconds: number;
+  no_progress_attempts: number;
+  command_timeout_seconds: number;
+  max_output_bytes: number;
+  max_agent_turns: number;
+}
+
+export interface TaskLoopContractTerms {
+  loop_type: string;
+  goal: string;
+  inputs: string[];
+  allowed_actions: string[];
+  forbidden_actions: string[];
+  success_criteria: string[];
+  stop_conditions: string[];
+  violation_conditions: string[];
+  retry_policy: Record<string, unknown>;
+  human_decision_points: string[];
+  evidence_required: string[];
+  downstream_effects: string[];
+  decision_boundary: DecisionBoundary;
+  budgets: ExecutionBudgets;
+}
+
+export interface LoopContractReview {
+  id: string;
+  task_id: string;
+  task_title: string;
+  task_body: string;
+  status: "draft" | "confirmed" | "rejected" | "superseded";
+  source_snapshot_id: string;
+  source_snapshot_hash: string;
+  task_context_hash: string;
+  terms: TaskLoopContractTerms;
+  execution_authorized: boolean;
+}
+
 type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 export class WorkbenchApiError extends Error {
@@ -239,6 +315,51 @@ export function createDiscoverySession(
   return jsonRequest<DiscoverySession>(
     `/api/demands/${demandId}/discovery-sessions`,
     jsonBody(policy),
+    fetcher
+  );
+}
+
+export function confirmDiscoveryCheckpoint(
+  sessionId: string,
+  checkpoint: string,
+  subject: Pick<ConfirmationRecord, "subject_type" | "subject_id" | "subject_hash">,
+  fetcher: FetchLike = fetch
+) {
+  return jsonRequest<ConfirmationRecord>(
+    `/api/discovery-sessions/${sessionId}/checkpoints/${checkpoint}/confirm`,
+    jsonBody(subject),
+    fetcher
+  );
+}
+
+export function getSourceOfTruth(demandId: string, fetcher: FetchLike = fetch) {
+  return jsonRequest<SourceOfTruthView>(
+    `/api/demands/${demandId}/source-of-truth`,
+    { method: "GET" },
+    fetcher
+  );
+}
+
+export function freezeSourceOfTruth(demandId: string, fetcher: FetchLike = fetch) {
+  return jsonRequest<SourceOfTruthSnapshotView>(
+    `/api/demands/${demandId}/source-of-truth/freeze`,
+    jsonBody({}),
+    fetcher
+  );
+}
+
+export function listLoopContracts(demandId: string, fetcher: FetchLike = fetch) {
+  return jsonRequest<LoopContractReview[]>(
+    `/api/demands/${demandId}/loop-contracts`,
+    { method: "GET" },
+    fetcher
+  );
+}
+
+export function confirmLoopContract(contractId: string, fetcher: FetchLike = fetch) {
+  return jsonRequest<LoopContractReview>(
+    `/api/loop-contracts/${contractId}/confirm`,
+    jsonBody({}),
     fetcher
   );
 }

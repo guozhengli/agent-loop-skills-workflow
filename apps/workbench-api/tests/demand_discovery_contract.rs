@@ -407,6 +407,13 @@ fn draft_change_after_freeze_confirmation_invalidates_confirmation() {
             ),
         )
         .unwrap();
+    assert!(fixture
+        .service
+        .has_current_confirmation(
+            &session.id,
+            DiscoveryCheckpoint::SourceOfTruthFreezeConfirmation,
+        )
+        .unwrap());
 
     let prd_path = fixture
         .project
@@ -417,6 +424,14 @@ fn draft_change_after_freeze_confirmation_invalidates_confirmation() {
         .join("source-of-truth-draft")
         .join("PRD.md");
     fs::write(&prd_path, "# PRD\n\nChanged after confirmation\n").unwrap();
+
+    assert!(!fixture
+        .service
+        .has_current_confirmation(
+            &session.id,
+            DiscoveryCheckpoint::SourceOfTruthFreezeConfirmation,
+        )
+        .unwrap());
 
     let error = fixture
         .service
@@ -447,6 +462,13 @@ fn draft_change_after_freeze_confirmation_invalidates_confirmation() {
             ),
         )
         .unwrap();
+    assert!(fixture
+        .service
+        .has_current_confirmation(
+            &session.id,
+            DiscoveryCheckpoint::SourceOfTruthFreezeConfirmation,
+        )
+        .unwrap());
 
     let snapshot = fixture.service.freeze_source_of_truth(&session.id).unwrap();
     assert_eq!(
@@ -468,6 +490,29 @@ fn draft_change_after_freeze_confirmation_invalidates_confirmation() {
             .id,
         snapshot.id
     );
+}
+
+#[test]
+fn frozen_checkpoint_remains_confirmed_after_the_draft_becomes_historical() {
+    let fixture = Fixture::new();
+    let session = fixture.frozen_session();
+    let prd_path = fixture
+        .project
+        .root_path
+        .join(".ai-dev")
+        .join("demands")
+        .join(session.demand_id.as_str())
+        .join("source-of-truth-draft")
+        .join("PRD.md");
+    fs::write(&prd_path, "# Historical draft\n\nChanged after freeze\n").unwrap();
+
+    assert!(fixture
+        .service
+        .has_current_confirmation(
+            &session.id,
+            DiscoveryCheckpoint::SourceOfTruthFreezeConfirmation,
+        )
+        .unwrap());
 }
 
 #[test]

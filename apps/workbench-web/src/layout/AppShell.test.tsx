@@ -3,8 +3,10 @@ import { describe, expect, it, vi } from "vitest";
 import type {
   Demand,
   DiscoveryWorkbenchSnapshot,
+  LoopContractReview,
   PolicyReference,
   Project,
+  SourceOfTruthView,
   SystemLoopPolicy
 } from "../api/client";
 import { AppShell, type WorkbenchApi } from "./AppShell";
@@ -105,6 +107,69 @@ function createSnapshot(): DiscoveryWorkbenchSnapshot {
   };
 }
 
+function createSource(): SourceOfTruthView {
+  return {
+    demand_id: demand.id,
+    mode: "draft",
+    content_hash: "draft-hash",
+    snapshot: null,
+    files: [
+      {
+        name: "PRD.md",
+        path: `.ai-dev/demands/${demand.id}/source-of-truth-draft/PRD.md`,
+        content: "# PRD\n\nConfirmed product scope"
+      },
+      {
+        name: "ARCHITECTURE.md",
+        path: `.ai-dev/demands/${demand.id}/source-of-truth-draft/ARCHITECTURE.md`,
+        content: "# Architecture\n\nRust and React"
+      }
+    ]
+  };
+}
+
+function createContract(): LoopContractReview {
+  return {
+    id: "contract_1",
+    task_id: "task_1",
+    task_title: "Implement vertical slice",
+    task_body: "Implement only the confirmed slice.",
+    status: "draft",
+    source_snapshot_id: "snapshot_1",
+    source_snapshot_hash: "snapshot-hash",
+    task_context_hash: "task-hash",
+    execution_authorized: false,
+    terms: {
+      loop_type: "task_development",
+      goal: "Complete the first vertical slice",
+      inputs: ["Frozen Source of Truth"],
+      allowed_actions: ["Modify bounded files"],
+      forbidden_actions: ["Expand scope"],
+      success_criteria: ["Verification passes"],
+      stop_conditions: ["Success criteria pass"],
+      violation_conditions: ["Boundary exceeded"],
+      retry_policy: { mode: "bounded_automatic_repair" },
+      human_decision_points: ["Scope must change"],
+      evidence_required: ["Verification results"],
+      downstream_effects: ["Ready for acceptance"],
+      decision_boundary: {
+        allows_execution: true,
+        autonomous_decisions: ["Routine implementation details"],
+        requires_human: ["Architecture expansion"],
+        forbidden_actions: ["Self-confirm contract"]
+      },
+      budgets: {
+        max_attempts: 3,
+        max_wall_clock_seconds: 3600,
+        no_progress_attempts: 3,
+        command_timeout_seconds: 300,
+        max_output_bytes: 1048576,
+        max_agent_turns: 20
+      }
+    }
+  };
+}
+
 function createApi(overrides: Partial<WorkbenchApi> = {}): WorkbenchApi {
   return {
     listProjects: vi.fn().mockResolvedValue([]),
@@ -124,6 +189,23 @@ function createApi(overrides: Partial<WorkbenchApi> = {}): WorkbenchApi {
     createDemand: vi.fn().mockResolvedValue(demand),
     createDiscoverySession: vi.fn().mockResolvedValue(createSnapshot().session),
     getLatestDiscovery: vi.fn().mockResolvedValue(createSnapshot()),
+    getSourceOfTruth: vi.fn().mockResolvedValue(createSource()),
+    confirmDiscoveryCheckpoint: vi.fn().mockResolvedValue({
+      id: "confirmation_1",
+      session_id: "discovery_1",
+      checkpoint: "source_of_truth_freeze_confirmation",
+      subject_type: "source_of_truth_draft",
+      subject_id: demand.id,
+      subject_hash: "draft-hash"
+    }),
+    freezeSourceOfTruth: vi.fn().mockResolvedValue({
+      id: "snapshot_1",
+      version: 1,
+      status: "current",
+      content_hash: "snapshot-hash"
+    }),
+    listLoopContracts: vi.fn().mockResolvedValue([]),
+    confirmLoopContract: vi.fn().mockResolvedValue(createContract()),
     ...overrides
   };
 }
@@ -266,5 +348,142 @@ describe("AppShell", () => {
 
     resolveSecondDemands([]);
     expect(await screen.findByRole("heading", { name: "Describe the demand" })).toBeInTheDocument();
+  });
+
+  it("loads the synchronized Source of Truth into the inspector", async () => {
+    const api = createApi({
+      listProjects: vi.fn().mockResolvedValue([project]),
+      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
+        acknowledged: true,
+        policy,
+        acknowledgement: { id: "policy_ack_1", project_id: project.id, policy }
+      }),
+      listDemands: vi.fn().mockResolvedValue([demand])
+    });
+    render(<AppShell api={api} />);
+
+    await screen.findByRole("heading", { name: demand.title });
+    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+
+    expect(screen.getByText((_, node) => node?.tagName === "CODE" && Boolean(node.textContent?.includes("Confirmed product scope")))).toBeInTheDocument();
+    expect(api.getSourceOfTruth).toHaveBeenCalledWith(demand.id);
+  });
+
+  it("requires one explicit freeze action and refreshes the guarded context", async () => {
+    const awaitingFreeze = createSnapshot();
+    awaitingFreeze.session.status = "awaiting_freeze_confirmation";
+    const api = createApi({
+      listProjects: vi.fn().mockResolvedValue([project]),
+      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
+        acknowledged: true,
+        policy,
+        acknowledgement: { id: "policy_ack_1", project_id: project.id, policy }
+      }),
+      listDemands: vi.fn().mockResolvedValue([demand]),
+      getLatestDiscovery: vi.fn().mockResolvedValue(awaitingFreeze)
+    });
+    render(<AppShell api={api} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm and freeze" }));
+
+    await waitFor(() => {
+      expect(api.confirmDiscoveryCheckpoint).toHaveBeenCalledWith(
+        awaitingFreeze.session.id,
+        "source_of_truth_freeze_confirmation",
+        {
+          subject_type: "source_of_truth_draft",
+          subject_id: demand.id,
+          subject_hash: "draft-hash"
+        }
+      );
+      expect(api.freezeSourceOfTruth).toHaveBeenCalledWith(demand.id);
+    });
+  });
+
+  it("opens Task Loop Contract review while keeping an unconfirmed run disabled", async () => {
+    const completed = createSnapshot();
+    completed.session.status = "completed";
+    const api = createApi({
+      listProjects: vi.fn().mockResolvedValue([project]),
+      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
+        acknowledged: true,
+        policy,
+        acknowledgement: { id: "policy_ack_1", project_id: project.id, policy }
+      }),
+      listDemands: vi.fn().mockResolvedValue([{ ...demand, status: "planned" }]),
+      getLatestDiscovery: vi.fn().mockResolvedValue(completed),
+      listLoopContracts: vi.fn().mockResolvedValue([createContract()])
+    });
+    render(<AppShell api={api} />);
+
+    expect(await screen.findByRole("heading", { name: "Implement vertical slice" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Run task" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Confirm task contract" })).toBeEnabled();
+  });
+
+  it("keeps the sidebar authority state aligned after contract confirmation", async () => {
+    const completed = createSnapshot();
+    completed.session.status = "completed";
+    const confirmedContract = {
+      ...createContract(),
+      status: "confirmed" as const,
+      execution_authorized: true
+    };
+    const api = createApi({
+      listProjects: vi.fn().mockResolvedValue([project]),
+      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
+        acknowledged: true,
+        policy,
+        acknowledgement: { id: "policy_ack_1", project_id: project.id, policy }
+      }),
+      listDemands: vi.fn().mockResolvedValue([{ ...demand, status: "planned" }]),
+      getLatestDiscovery: vi.fn().mockResolvedValue(completed),
+      listLoopContracts: vi.fn().mockResolvedValue([createContract()]),
+      confirmLoopContract: vi.fn().mockResolvedValue(confirmedContract)
+    });
+    render(<AppShell api={api} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm task contract" }));
+
+    const sidebar = within(screen.getByRole("complementary", { name: "Projects" }));
+    expect(await sidebar.findByText("Contract confirmed")).toBeInTheDocument();
+    expect(sidebar.getByText("Coordinator is next gate")).toBeInTheDocument();
+  });
+
+  it("ignores a stale demand response after the user selects another demand", async () => {
+    const secondDemand = { ...demand, id: "demand_2", title: "Second demand" };
+    let resolveSecond: (snapshot: DiscoveryWorkbenchSnapshot) => void = () => undefined;
+    const delayedSecond = new Promise<DiscoveryWorkbenchSnapshot>((resolve) => {
+      resolveSecond = resolve;
+    });
+    const api = createApi({
+      listProjects: vi.fn().mockResolvedValue([project]),
+      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
+        acknowledged: true,
+        policy,
+        acknowledgement: { id: "policy_ack_1", project_id: project.id, policy }
+      }),
+      listDemands: vi.fn().mockResolvedValue([secondDemand, demand]),
+      getLatestDiscovery: vi.fn().mockImplementation((demandId: string) => {
+        if (demandId === secondDemand.id) return delayedSecond;
+        return Promise.resolve(createSnapshot());
+      })
+    });
+    render(<AppShell api={api} />);
+    await screen.findByRole("heading", { name: demand.title });
+
+    fireEvent.click(screen.getByRole("button", { name: /Second demand/ }));
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(demand.title) }));
+    expect(await screen.findByRole("heading", { name: demand.title })).toBeInTheDocument();
+
+    resolveSecond({
+      ...createSnapshot(),
+      demand: secondDemand,
+      session: { ...createSnapshot().session, demand_id: secondDemand.id }
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: demand.title })).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("heading", { name: secondDemand.title })).not.toBeInTheDocument();
   });
 });

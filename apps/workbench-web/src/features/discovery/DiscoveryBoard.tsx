@@ -1,5 +1,7 @@
 import { Circle, FileText, LockKeyhole, MessageSquareText } from "lucide-react";
 import type { DiscoveryWorkbenchSnapshot } from "../../api/client";
+import type { SourceOfTruthView } from "../../api/client";
+import { FreezeBanner } from "../source-of-truth/FreezeBanner";
 
 const domainLabels: Record<string, string> = {
   product_intent: "Product intent",
@@ -17,19 +19,36 @@ const domainLabels: Record<string, string> = {
 
 const stages = ["Discovery", "Freeze", "Plan", "Contract", "Execute"];
 
-export function DiscoveryBoard({ snapshot }: { snapshot: DiscoveryWorkbenchSnapshot }) {
+interface Props {
+  snapshot: DiscoveryWorkbenchSnapshot;
+  source: SourceOfTruthView | null;
+  submitting: boolean;
+  onFreeze: () => void;
+}
+
+export function DiscoveryBoard({ snapshot, source, submitting, onFreeze }: Props) {
   const firstUnresolved = snapshot.domains.find((domain) => domain.status === "unresolved");
+  const currentStage = stageIndex(snapshot.session.status);
 
   return (
     <div className="discovery-workspace">
       <nav className="stagebar" aria-label="Demand lifecycle">
         {stages.map((stage, index) => (
-          <span key={stage} className={`stage ${index === 0 ? "current" : "pending"}`}>
+          <span key={stage} className={`stage ${index < currentStage ? "done" : index === currentStage ? "current" : "pending"}`}>
             <span className="stage-number">{index + 1}</span>
             {stage}
           </span>
         ))}
       </nav>
+
+      {snapshot.session.status === "awaiting_freeze_confirmation" && source && (
+        <FreezeBanner
+          fileCount={source.files.length}
+          freezeConfirmed={Boolean(snapshot.confirmations.source_of_truth_freeze_confirmation)}
+          submitting={submitting}
+          onFreeze={onFreeze}
+        />
+      )}
 
       <div className="discovery-body">
         <aside className="domain-list" aria-label="Discovery domains">
@@ -84,4 +103,11 @@ export function DiscoveryBoard({ snapshot }: { snapshot: DiscoveryWorkbenchSnaps
       </div>
     </div>
   );
+}
+
+function stageIndex(status: string) {
+  if (status === "awaiting_freeze_confirmation" || status === "frozen") return 1;
+  if (status === "planning_tasks" || status === "awaiting_plan_confirmation") return 2;
+  if (status === "completed") return 3;
+  return 0;
 }

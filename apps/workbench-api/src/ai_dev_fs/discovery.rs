@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::ai_dev_fs::layout::{AiDevLayout, DEMAND_DISCOVERY_FILES, SOURCE_OF_TRUTH_FILES};
 use crate::ai_dev_fs::markdown::write_markdown_if_missing;
+use crate::ai_dev_fs::path_security::{read_file_within_root, PathAccessError};
 use crate::ai_dev_fs::sync::initialize_demand_source_of_truth_draft;
 use crate::domain::demand::Demand;
 use crate::domain::discovery::{
@@ -116,7 +117,7 @@ pub fn validate_discovery_artifacts(
     })
 }
 
-pub fn content_set_hash(paths: &[PathBuf]) -> std::io::Result<String> {
+pub fn content_set_hash(project_root: &Path, paths: &[PathBuf]) -> Result<String, PathAccessError> {
     let mut hashes = BTreeMap::new();
     for path in paths {
         let name = path
@@ -124,7 +125,13 @@ pub fn content_set_hash(paths: &[PathBuf]) -> std::io::Result<String> {
             .and_then(|name| name.to_str())
             .unwrap_or_default()
             .to_string();
-        hashes.insert(name, format!("{:x}", Sha256::digest(fs::read(path)?)));
+        hashes.insert(
+            name,
+            format!(
+                "{:x}",
+                Sha256::digest(read_file_within_root(project_root, path)?)
+            ),
+        );
     }
 
     let mut hasher = Sha256::new();

@@ -5,8 +5,9 @@ use workbench_api::db::repositories::{
     RunRepository, SourceOfTruthRepository, UserStoryRepository,
 };
 use workbench_api::db::Database;
-use workbench_api::domain::loop_contract::NewLoopContract;
+use workbench_api::domain::loop_contract::{LoopContractStatus, NewLoopContract};
 use workbench_api::domain::task::NewInternalTask;
+use workbench_api::services::contract_service::ContractService;
 
 #[test]
 fn unconfirmed_contract_rejects_run_creation() {
@@ -269,6 +270,84 @@ fn current_confirmed_binding_allows_run_creation() {
     assert_eq!(run.task_context_hash, task.task_context_hash);
 }
 
+#[test]
+fn rejected_contract_cannot_be_reconfirmed() {
+    let fixture = Fixture::new();
+    let snapshot = fixture
+        .snapshots
+        .create_current(&fixture.demand.id, "snapshot_hash_1")
+        .unwrap();
+    let story = fixture
+        .stories
+        .create(&fixture.demand.id, &snapshot.id, "Story", "Body")
+        .unwrap();
+    let task = fixture
+        .tasks
+        .create(NewInternalTask::new(
+            &fixture.project.id,
+            &fixture.demand.id,
+            &story.id,
+            &snapshot.id,
+            "task_context_hash_1",
+            "Task",
+            "Body",
+        ))
+        .unwrap();
+    let contract = fixture
+        .contracts
+        .create_draft(NewLoopContract::for_task(
+            &task,
+            &snapshot,
+            "Implement task",
+        ))
+        .unwrap();
+    fixture
+        .contracts
+        .set_status(&contract.id, LoopContractStatus::Rejected)
+        .unwrap();
+
+    let error = fixture.contracts.confirm(&contract.id).unwrap_err();
+
+    assert!(error.is_contract_not_ready());
+}
+
+#[test]
+fn public_contract_service_requires_completed_delivery_plan_provenance() {
+    let fixture = Fixture::new();
+    let snapshot = fixture
+        .snapshots
+        .create_current(&fixture.demand.id, "snapshot_hash_1")
+        .unwrap();
+    let story = fixture
+        .stories
+        .create(&fixture.demand.id, &snapshot.id, "Story", "Body")
+        .unwrap();
+    let task = fixture
+        .tasks
+        .create(NewInternalTask::new(
+            &fixture.project.id,
+            &fixture.demand.id,
+            &story.id,
+            &snapshot.id,
+            "task_context_hash_1",
+            "Task",
+            "Body",
+        ))
+        .unwrap();
+    let contract = fixture
+        .contracts
+        .create_draft(NewLoopContract::for_task(
+            &task,
+            &snapshot,
+            "Implement task",
+        ))
+        .unwrap();
+
+    let error = fixture.contract_service.confirm(&contract.id).unwrap_err();
+
+    assert!(error.is_discovery_gate_not_satisfied());
+}
+
 struct Fixture {
     project: workbench_api::domain::project::Project,
     demand: workbench_api::domain::demand::Demand,
@@ -276,6 +355,7 @@ struct Fixture {
     stories: UserStoryRepository,
     tasks: InternalTaskRepository,
     contracts: LoopContractRepository,
+    contract_service: ContractService,
     runs: RunRepository,
 }
 
@@ -298,6 +378,7 @@ impl Fixture {
             stories: UserStoryRepository::new(db.clone()),
             tasks: InternalTaskRepository::new(db.clone()),
             contracts: LoopContractRepository::new(db.clone()),
+            contract_service: ContractService::new(db.clone()),
             runs: RunRepository::new(db),
         }
     }

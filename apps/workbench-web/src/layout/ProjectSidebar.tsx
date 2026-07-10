@@ -1,4 +1,4 @@
-import { FileText, FolderKanban, LockKeyhole, Plus } from "lucide-react";
+import { Check, FileText, FolderKanban, LockKeyhole, Plus } from "lucide-react";
 import type { Demand, Project } from "../api/client";
 
 interface Props {
@@ -9,6 +9,7 @@ interface Props {
   onSelectProject: (projectId: string) => void;
   onSelectDemand: (demandId: string) => void;
   onCreateProject: () => void;
+  executionAuthorized: boolean;
 }
 
 export function ProjectSidebar({
@@ -18,7 +19,8 @@ export function ProjectSidebar({
   selectedDemandId,
   onSelectProject,
   onSelectDemand,
-  onCreateProject
+  onCreateProject,
+  executionAuthorized
 }: Props) {
   const executingDemand = demands.find((demand) => demand.status === "executing") ?? null;
 
@@ -79,9 +81,12 @@ export function ProjectSidebar({
           <span>Execution slot</span>
           <strong>{executingDemand?.title ?? "No executing demand"}</strong>
         </div>
-        <div className="permission-chip">
-          <LockKeyhole size={14} aria-hidden="true" />
-          <span><strong>Execution locked</strong><small>Confirmed Task Contract required</small></span>
+        <div className={`permission-chip ${executionAuthorized ? "authorized" : ""}`}>
+          {executionAuthorized ? <Check size={14} aria-hidden="true" /> : <LockKeyhole size={14} aria-hidden="true" />}
+          <span>
+            <strong>{executionAuthorized ? "Contract confirmed" : "Execution locked"}</strong>
+            <small>{executionAuthorized ? "Coordinator is next gate" : "Confirmed Task Contract required"}</small>
+          </span>
         </div>
       </div>
     </aside>

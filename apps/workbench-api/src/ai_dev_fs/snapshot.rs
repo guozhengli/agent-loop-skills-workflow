@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ai_dev_fs::layout::{AiDevLayout, SOURCE_OF_TRUTH_FILES};
+use crate::ai_dev_fs::path_security::{read_file_within_root, PathAccessError};
 use crate::domain::ids::{DemandId, DiscoverySessionId, ProjectId, SourceOfTruthSnapshotId};
 use crate::domain::policy::PolicyReference;
 use crate::domain::source_of_truth::{SourceOfTruthSnapshot, SourceOfTruthStatus};
@@ -43,7 +44,7 @@ pub fn draft_content_hash(
 ) -> Result<String, SnapshotError> {
     let layout = AiDevLayout::new(project_root);
     let draft_dir = layout.demand_source_of_truth_draft_dir(demand_id.as_str());
-    Ok(combined_hash(&read_file_hashes(&draft_dir)?))
+    Ok(combined_hash(&read_file_hashes(project_root, &draft_dir)?))
 }
 
 pub fn freeze_snapshot(
@@ -66,7 +67,7 @@ pub fn freeze_snapshot(
         if !source.is_file() {
             return Err(SnapshotError::MissingDraftFile(source));
         }
-        let bytes = fs::read(&source)?;
+        let bytes = read_file_within_root(project_root, &source)?;
         let file_hash = sha256(&bytes);
         draft_files.push((file_name, bytes));
         file_hashes.insert(file_name.to_string(), file_hash);
@@ -124,10 +125,10 @@ pub fn freeze_snapshot(
 }
 
 pub fn verify_snapshot(
-    _project_root: &Path,
+    project_root: &Path,
     snapshot: &SourceOfTruthSnapshot,
 ) -> Result<bool, SnapshotError> {
-    let manifest_bytes = fs::read(&snapshot.manifest_path)?;
+    let manifest_bytes = read_file_within_root(project_root, &snapshot.manifest_path)?;
     let manifest: SnapshotManifest = serde_json::from_slice(&manifest_bytes)?;
     let snapshot_dir = snapshot
         .manifest_path
@@ -136,7 +137,10 @@ pub fn verify_snapshot(
 
     let mut actual_hashes = BTreeMap::new();
     for (file_name, expected_hash) in &manifest.files {
-        let actual_hash = sha256(&fs::read(snapshot_dir.join(file_name))?);
+        let actual_hash = sha256(&read_file_within_root(
+            project_root,
+            &snapshot_dir.join(file_name),
+        )?);
         if &actual_hash != expected_hash {
             return Ok(false);
         }
@@ -177,7 +181,10 @@ pub fn project_current_snapshot(
         .parent()
         .ok_or_else(|| SnapshotError::InvalidManifestPath(snapshot.manifest_path.clone()))?;
     for file_name in SOURCE_OF_TRUTH_FILES {
-        fs::copy(snapshot_dir.join(file_name), staging.join(file_name))?;
+        fs::write(
+            staging.join(file_name),
+            read_file_within_root(project_root, &snapshot_dir.join(file_name))?,
+        )?;
     }
     if target.exists() {
         fs::remove_dir_all(&target)?;
@@ -199,7 +206,10 @@ pub fn current_projection_matches(
     for file_name in SOURCE_OF_TRUTH_FILES {
         let current = current_dir.join(file_name);
         let frozen = snapshot_dir.join(file_name);
-        if !current.is_file() || sha256(&fs::read(current)?) != sha256(&fs::read(frozen)?) {
+        if !current.is_file()
+            || sha256(&read_file_within_root(project_root, &current)?)
+                != sha256(&read_file_within_root(project_root, &frozen)?)
+        {
             return Ok(false);
         }
     }
@@ -210,14 +220,30 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn read_file_hashes(draft_dir: &Path) -> Result<BTreeMap<String, String>, SnapshotError> {
+pub(crate) fn content_hash_from_file_bytes<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+) -> String {
+    let file_hashes = files
+        .into_iter()
+        .map(|(name, bytes)| (name.to_string(), sha256(bytes)))
+        .collect();
+    combined_hash(&file_hashes)
+}
+
+fn read_file_hashes(
+    project_root: &Path,
+    draft_dir: &Path,
+) -> Result<BTreeMap<String, String>, SnapshotError> {
     let mut file_hashes = BTreeMap::new();
     for file_name in SOURCE_OF_TRUTH_FILES {
         let source = draft_dir.join(file_name);
         if !source.is_file() {
             return Err(SnapshotError::MissingDraftFile(source));
         }
-        file_hashes.insert(file_name.to_string(), sha256(&fs::read(source)?));
+        file_hashes.insert(
+            file_name.to_string(),
+            sha256(&read_file_within_root(project_root, &source)?),
+        );
     }
     Ok(file_hashes)
 }
@@ -249,4 +275,6 @@ pub enum SnapshotError {
     InvalidManifestPath(PathBuf),
     #[error("the Source of Truth draft changed after user confirmation")]
     ContentHashMismatch,
+    #[error(transparent)]
+    PathAccess(#[from] PathAccessError),
 }

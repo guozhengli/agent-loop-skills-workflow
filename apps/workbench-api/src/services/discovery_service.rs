@@ -205,6 +205,39 @@ impl DiscoveryService {
         Ok(self.sessions.has_confirmation(session_id, checkpoint)?)
     }
 
+    pub fn has_current_confirmation(
+        &self,
+        session_id: &DiscoverySessionId,
+        checkpoint: DiscoveryCheckpoint,
+    ) -> Result<bool, DiscoveryServiceError> {
+        if checkpoint == DiscoveryCheckpoint::PolicyAcknowledgement {
+            return self.has_confirmation(session_id, checkpoint);
+        }
+        let Some(actual) = self.sessions.find_confirmation(session_id, checkpoint)? else {
+            return Ok(false);
+        };
+        let session = self.find_session(session_id)?;
+        let subject_can_still_change = match checkpoint {
+            DiscoveryCheckpoint::PolicyAcknowledgement => false,
+            DiscoveryCheckpoint::ScopeConfirmation | DiscoveryCheckpoint::DesignConfirmation => {
+                session.status == DiscoverySessionStatus::ReviewReady
+            }
+            DiscoveryCheckpoint::SourceOfTruthFreezeConfirmation => {
+                session.status == DiscoverySessionStatus::AwaitingFreezeConfirmation
+            }
+            DiscoveryCheckpoint::DeliveryPlanConfirmation => {
+                session.status == DiscoverySessionStatus::AwaitingPlanConfirmation
+            }
+        };
+        if !subject_can_still_change {
+            return Ok(true);
+        }
+        let expected = self.confirmation_subject(session_id, checkpoint)?;
+        Ok(actual.subject_type == expected.subject_type
+            && actual.subject_id == expected.subject_id
+            && actual.subject_hash == expected.subject_hash)
+    }
+
     pub fn confirmation_count(
         &self,
         session_id: &DiscoverySessionId,
@@ -241,7 +274,7 @@ impl DiscoveryService {
                 Ok(ConfirmationSubject::new(
                     "scope_review",
                     session.demand_id.as_str(),
-                    content_set_hash(&paths)?,
+                    content_set_hash(&project.root_path, &paths)?,
                 ))
             }
             DiscoveryCheckpoint::DesignConfirmation => {
@@ -253,7 +286,7 @@ impl DiscoveryService {
                 Ok(ConfirmationSubject::new(
                     "design_review",
                     session.demand_id.as_str(),
-                    content_set_hash(&paths)?,
+                    content_set_hash(&project.root_path, &paths)?,
                 ))
             }
             DiscoveryCheckpoint::SourceOfTruthFreezeConfirmation => Ok(ConfirmationSubject::new(
@@ -868,6 +901,8 @@ pub enum DiscoveryServiceError {
     FileSystem(#[from] std::io::Error),
     #[error(transparent)]
     Snapshot(#[from] SnapshotError),
+    #[error(transparent)]
+    PathAccess(#[from] crate::ai_dev_fs::path_security::PathAccessError),
 }
 
 impl DiscoveryServiceError {

@@ -1211,10 +1211,12 @@ Task 10 stops at the guarded Discovery bootstrap and read-only engineering board
 
 - Create Source of Truth and contract feature components under `apps/workbench-web/src/features/`.
 
-- [ ] Step 1: Add Source of Truth side panel.
-- [ ] Step 2: Add freeze confirmation banner.
-- [ ] Step 3: Add Loop Contract review page.
-- [ ] Step 4: Add disabled run action until contract status is confirmed.
+- [x] Step 1: Add Source of Truth side panel.
+- [x] Step 2: Add freeze confirmation banner.
+- [x] Step 3: Add Loop Contract review page.
+- [x] Step 4: Add disabled run action until contract status is confirmed.
+
+Task 11 exposes only the fixed seven Source of Truth files, binds freeze confirmation to the exact bytes displayed to the user, rejects paths that resolve outside the registered project, and derives task execution authority from a confirmed contract with current, hash-verified snapshot and task-context bindings. Frozen-file or current-projection tampering removes authority. The Run action becomes available after confirmation, but deliberately stops at the Task 12 coordinator boundary instead of creating a synthetic run.
 
 ## Chunk 5: Codex-Backed Task Loop
 

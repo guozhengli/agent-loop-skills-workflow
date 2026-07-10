@@ -2,11 +2,13 @@ use axum::Router;
 
 use crate::app::AppState;
 
+pub mod contracts;
 pub mod demands;
 pub mod discovery;
 pub mod health;
 pub mod policies;
 pub mod projects;
+pub mod source_of_truth;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -15,4 +17,6 @@ pub fn router() -> Router<AppState> {
         .merge(projects::router())
         .merge(demands::router())
         .merge(discovery::router())
+        .merge(source_of_truth::router())
+        .merge(contracts::router())
 }
