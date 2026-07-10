@@ -27,6 +27,27 @@ fn multiple_draft_demands_can_coexist() {
 }
 
 #[test]
+fn file_database_reopens_with_migrations_and_preserves_projects() {
+    let root = tempfile::tempdir().unwrap();
+    let database_path = root.path().join("state/workbench.db");
+    let project_root = root.path().join("project");
+    std::fs::create_dir(&project_root).unwrap();
+
+    let database = Database::open(&database_path).unwrap();
+    let project = ProjectRepository::new(database.clone())
+        .create("Persistent", &project_root)
+        .unwrap();
+    drop(database);
+
+    let reopened = Database::open(&database_path).unwrap();
+    let projects = ProjectRepository::new(reopened).list().unwrap();
+
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].id, project.id);
+    assert_eq!(projects[0].root_path, project_root);
+}
+
+#[test]
 fn only_one_demand_per_project_can_execute() {
     let db = Database::open_in_memory().unwrap();
     let projects = ProjectRepository::new(db.clone());

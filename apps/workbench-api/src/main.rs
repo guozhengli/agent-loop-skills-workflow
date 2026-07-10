@@ -1,7 +1,10 @@
+use axum::http::HeaderValue;
 use std::error::Error;
 use tokio::net::TcpListener;
-use workbench_api::app::build_router;
+use uuid::Uuid;
+use workbench_api::app::{build_router_with_state, AppState};
 use workbench_api::config::WorkbenchConfig;
+use workbench_api::db::Database;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -14,8 +17,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let config = WorkbenchConfig::default();
     let listener = TcpListener::bind(config.bind_addr).await?;
+    let write_token = Uuid::new_v4().simple().to_string();
+    let web_origin = HeaderValue::from_str(&config.web_origin)?;
+    let state = AppState::new(
+        Database::open(&config.database_path)?,
+        write_token.clone(),
+        web_origin,
+    )?;
 
-    axum::serve(listener, build_router()).await?;
+    println!(
+        "Workbench URL: {}#workbench_token={}",
+        config.web_origin, write_token
+    );
+
+    axum::serve(listener, build_router_with_state(state)).await?;
 
     Ok(())
 }

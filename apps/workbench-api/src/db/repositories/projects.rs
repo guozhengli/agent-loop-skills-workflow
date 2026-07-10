@@ -65,4 +65,23 @@ impl ProjectRepository {
                 .transpose()
         })
     }
+
+    pub fn list(&self) -> Result<Vec<Project>, DbError> {
+        self.db.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT id, name, root_path, ai_dev_path, status
+                 FROM projects ORDER BY created_at, id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok(Project {
+                    id: ProjectId::new(text(row, "id")?),
+                    name: text(row, "name")?,
+                    root_path: PathBuf::from(text(row, "root_path")?),
+                    ai_dev_path: PathBuf::from(text(row, "ai_dev_path")?),
+                    status: ProjectStatus::Active,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+        })
+    }
 }

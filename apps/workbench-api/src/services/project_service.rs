@@ -16,8 +16,19 @@ impl ProjectService {
     }
 
     pub fn register_project(&self, name: &str, root_path: &Path) -> Result<Project, ServiceError> {
-        initialize_source_of_truth(root_path)?;
-        Ok(self.projects.create(name, root_path)?)
+        if name.trim().is_empty() {
+            return Err(ServiceError::InvalidProject(
+                "project name cannot be empty".to_string(),
+            ));
+        }
+        let canonical_root = root_path.canonicalize()?;
+        if !canonical_root.is_dir() {
+            return Err(ServiceError::InvalidProject(
+                "project root must be an existing directory".to_string(),
+            ));
+        }
+        initialize_source_of_truth(&canonical_root)?;
+        Ok(self.projects.create(name.trim(), &canonical_root)?)
     }
 }
 
@@ -27,4 +38,6 @@ pub enum ServiceError {
     Database(#[from] DbError),
     #[error("file system error: {0}")]
     FileSystem(#[from] std::io::Error),
+    #[error("invalid project: {0}")]
+    InvalidProject(String),
 }

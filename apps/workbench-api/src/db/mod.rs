@@ -1,4 +1,5 @@
 use rusqlite::Connection;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub mod repositories;
@@ -9,8 +10,21 @@ pub struct Database {
 }
 
 impl Database {
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        Self::from_connection(Connection::open(path)?)
+    }
+
     pub fn open_in_memory() -> Result<Self, DbError> {
-        let connection = Connection::open_in_memory()?;
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    fn from_connection(connection: Connection) -> Result<Self, DbError> {
         connection.execute_batch(include_str!("../../migrations/0001_initial.sql"))?;
 
         Ok(Self {
@@ -35,6 +49,8 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
     #[error("database lock poisoned")]
     LockPoisoned,
+    #[error("database file system error: {0}")]
+    FileSystem(#[from] std::io::Error),
     #[error("loop contract must be confirmed before creating a run")]
     ContractNotConfirmed,
     #[error("loop contract is missing required execution fields")]

@@ -31,5 +31,8 @@ fn registering_project_initializes_source_of_truth_files() {
         assert!(contents.contains("No confirmed Loop Contract"));
     }
 
-    assert_eq!(project.ai_dev_path, temp_dir.path().join(".ai-dev"));
+    assert_eq!(
+        project.ai_dev_path,
+        temp_dir.path().canonicalize().unwrap().join(".ai-dev")
+    );
 }

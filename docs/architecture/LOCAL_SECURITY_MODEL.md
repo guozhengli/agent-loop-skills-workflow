@@ -14,6 +14,14 @@ The workbench is local, but its API can modify files and launch processes. Loopb
 - reject browser requests with an invalid origin or missing token;
 - do not expose the API on a LAN interface without a separate explicit design and confirmation.
 
+Startup token handoff:
+
+- the backend prints a loopback Workbench URL containing a `workbench_token` fragment parameter, which browsers do not transmit in HTTP requests or referrer headers;
+- the Web app captures that token before rendering, stores it in `sessionStorage`, and immediately removes it from the visible URL;
+- the token is sent only on state-changing requests in the `X-Workbench-Token` header;
+- the token is not stored in `localStorage`, SQLite, project files, logs, or Source of Truth artifacts;
+- restarting the backend invalidates the previous token and requires opening the newly printed URL.
+
 ## Project Authorization
 
 - canonicalize the authorized project root before storing it;

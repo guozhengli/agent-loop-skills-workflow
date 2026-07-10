@@ -1170,6 +1170,25 @@ Phase 1 should not create:
 - [x] Step 3: Reject run creation if contract is missing, draft, rejected, or stale.
 - [x] Step 4: Add tests for the no-contract-no-run rule.
 
+### Task 9A: Expose the Guarded Workbench Bootstrap API
+
+**Files:**
+
+- Modify: `apps/workbench-api/src/app.rs`
+- Modify: `apps/workbench-api/src/config.rs`
+- Modify: `apps/workbench-api/src/error.rs`
+- Create route modules under `apps/workbench-api/src/routes/` for policies, projects, demands, and discovery.
+- Modify: `apps/workbench-web/src/api/client.ts`
+- Create: `apps/workbench-api/tests/workbench_bootstrap_api.rs`
+
+- [x] Step 1: Open the local SQLite database with migrations and register the packaged Discovery policy at startup.
+- [x] Step 2: Replace permissive CORS with the configured Workbench Web origin.
+- [x] Step 3: Generate a startup token and require both the exact Origin and `X-Workbench-Token` for state-changing requests.
+- [x] Step 4: Capture the startup token into tab-scoped `sessionStorage` and remove it from the browser URL.
+- [x] Step 5: Expose policy lookup, project registration/list, policy acknowledgement, demand creation, Discovery Session creation, and Discovery workbench snapshot queries.
+- [x] Step 6: Keep the bootstrap snapshot explicitly non-executable with `execution_allowed: false`.
+- [x] Step 7: Add route-level tests for the complete bootstrap chain, token/origin rejection, and absence of unauthorized side effects.
+
 ## Chunk 4: Workbench UI for the Gate
 
 ### Task 10: Project and Demand UI
