@@ -21,6 +21,7 @@ fn registering_project_initializes_source_of_truth_files() {
         "UI_SPEC.md",
         "TEST_PLAN.md",
         "ACCEPTANCE.md",
+        "DECISION_BOUNDARY.md",
     ];
 
     for file_name in expected_files {

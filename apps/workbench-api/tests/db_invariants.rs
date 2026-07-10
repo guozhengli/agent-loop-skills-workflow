@@ -1,80 +1,92 @@
 use std::path::Path;
-use workbench_api::db::repositories::{
-    DemandRepository, InternalTaskRepository, LoopContractRepository, ProjectRepository,
-    RunRepository, UserStoryRepository,
-};
+
+use workbench_api::db::repositories::{DemandRepository, ProjectRepository};
 use workbench_api::db::Database;
-use workbench_api::domain::loop_contract::LoopContractStatus;
 
 #[test]
-fn creating_active_demand_deactivates_previous_project_demand() {
+fn multiple_draft_demands_can_coexist() {
     let db = Database::open_in_memory().unwrap();
     let projects = ProjectRepository::new(db.clone());
-    let demands = DemandRepository::new(db.clone());
+    let demands = DemandRepository::new(db);
+    let project = projects
+        .create("Demo", Path::new("/workspace/demo"))
+        .unwrap();
 
+    let first = demands
+        .create(&project.id, "First demand", "Build the first thing")
+        .unwrap();
+    let second = demands
+        .create(&project.id, "Second demand", "Build the second thing")
+        .unwrap();
+
+    let all = demands.list_for_project(&project.id).unwrap();
+
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().any(|demand| demand.id == first.id));
+    assert!(all.iter().any(|demand| demand.id == second.id));
+}
+
+#[test]
+fn only_one_demand_per_project_can_execute() {
+    let db = Database::open_in_memory().unwrap();
+    let projects = ProjectRepository::new(db.clone());
+    let demands = DemandRepository::new(db);
     let project = projects
         .create("Demo", Path::new("/workspace/demo"))
         .unwrap();
     let first = demands
-        .create_active(&project.id, "First demand", "Build the first thing")
+        .create(&project.id, "First demand", "Build the first thing")
         .unwrap();
     let second = demands
-        .create_active(&project.id, "Second demand", "Build the second thing")
+        .create(&project.id, "Second demand", "Build the second thing")
         .unwrap();
 
-    let active = demands.active_for_project(&project.id).unwrap().unwrap();
-    let first_after = demands.find(&first.id).unwrap().unwrap();
+    demands.start_execution(&first.id).unwrap();
+    let error = demands.start_execution(&second.id).unwrap_err();
 
-    assert_eq!(active.id, second.id);
-    assert!(!first_after.active);
+    assert!(error.is_executing_demand_exists());
+    assert_eq!(
+        demands
+            .executing_for_project(&project.id)
+            .unwrap()
+            .unwrap()
+            .id,
+        first.id
+    );
 }
 
 #[test]
-fn run_creation_requires_a_confirmed_loop_contract() {
+fn ui_selection_does_not_change_execution_ownership() {
     let db = Database::open_in_memory().unwrap();
     let projects = ProjectRepository::new(db.clone());
-    let demands = DemandRepository::new(db.clone());
-    let stories = UserStoryRepository::new(db.clone());
-    let tasks = InternalTaskRepository::new(db.clone());
-    let contracts = LoopContractRepository::new(db.clone());
-    let runs = RunRepository::new(db.clone());
-
+    let demands = DemandRepository::new(db);
     let project = projects
         .create("Demo", Path::new("/workspace/demo"))
         .unwrap();
-    let demand = demands
-        .create_active(&project.id, "Demand", "Build a local workbench")
+    let executing = demands
+        .create(&project.id, "Executing", "Build the active thing")
         .unwrap();
-    let story = stories
-        .create(&demand.id, "Story", "User can run one bounded loop")
-        .unwrap();
-    let task = tasks
-        .create(
-            &project.id,
-            &demand.id,
-            &story.id,
-            "Task",
-            "Create the task shell",
-        )
+    let selected = demands
+        .create(&project.id, "Selected", "Clarify a later thing")
         .unwrap();
 
-    let missing_contract_error = runs.create(&task.id, "codex_cli").unwrap_err();
-    assert!(missing_contract_error.is_contract_not_confirmed());
+    demands.start_execution(&executing.id).unwrap();
+    demands.set_current(&project.id, &selected.id).unwrap();
 
-    let draft_contract = contracts
-        .create_draft(&project.id, &demand.id, &task.id, "Create task shell")
-        .unwrap();
-    tasks.assign_contract(&task.id, &draft_contract.id).unwrap();
-
-    let draft_contract_error = runs.create(&task.id, "codex_cli").unwrap_err();
-    assert!(draft_contract_error.is_contract_not_confirmed());
-
-    contracts
-        .set_status(&draft_contract.id, LoopContractStatus::Confirmed)
-        .unwrap();
-
-    let run = runs.create(&task.id, "codex_cli").unwrap();
-
-    assert_eq!(run.task_id, task.id);
-    assert_eq!(run.loop_contract_id, draft_contract.id);
+    assert_eq!(
+        demands
+            .current_for_project(&project.id)
+            .unwrap()
+            .unwrap()
+            .id,
+        selected.id
+    );
+    assert_eq!(
+        demands
+            .executing_for_project(&project.id)
+            .unwrap()
+            .unwrap()
+            .id,
+        executing.id
+    );
 }

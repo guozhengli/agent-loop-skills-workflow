@@ -1,16 +1,22 @@
 use rusqlite::Row;
 
 pub use demands::DemandRepository;
+pub use discovery_sessions::DiscoverySessionRepository;
 pub use loop_contracts::LoopContractRepository;
+pub use policies::{PolicyAcknowledgementRepository, SystemLoopPolicyRepository};
 pub use projects::ProjectRepository;
 pub use runs::RunRepository;
+pub use source_of_truth::SourceOfTruthRepository;
 pub use stories::UserStoryRepository;
 pub use tasks::InternalTaskRepository;
 
 mod demands;
+mod discovery_sessions;
 mod loop_contracts;
+mod policies;
 mod projects;
 mod runs;
+mod source_of_truth;
 mod stories;
 mod tasks;
 

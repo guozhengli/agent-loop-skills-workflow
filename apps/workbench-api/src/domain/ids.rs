@@ -40,3 +40,5 @@ typed_id!(RunId, "run");
 typed_id!(EvidenceId, "evidence");
 typed_id!(DecisionId, "decision");
 typed_id!(KnowledgeCandidateId, "knowledge");
+typed_id!(PolicyAcknowledgementId, "policy_ack");
+typed_id!(DiscoverySessionId, "discovery");

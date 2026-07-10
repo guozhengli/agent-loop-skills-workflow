@@ -6,12 +6,19 @@ use super::ids::{DemandId, ProjectId};
 #[serde(rename_all = "snake_case")]
 pub enum DemandStatus {
     Draft,
-    Discovery,
+    Discovering,
+    ReviewReady,
     Frozen,
+    Planned,
     Executing,
+    AwaitingAcceptance,
     Accepted,
     Rejected,
     Backlog,
+    ChangeRequested,
+    Blocked,
+    Paused,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,5 +28,5 @@ pub struct Demand {
     pub title: String,
     pub raw_text: String,
     pub status: DemandStatus,
-    pub active: bool,
+    pub is_current: bool,
 }

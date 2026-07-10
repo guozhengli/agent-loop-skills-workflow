@@ -1,9 +1,11 @@
 pub mod decision;
 pub mod demand;
+pub mod discovery;
 pub mod evidence;
 pub mod ids;
 pub mod knowledge;
 pub mod loop_contract;
+pub mod policy;
 pub mod project;
 pub mod run;
 pub mod source_of_truth;

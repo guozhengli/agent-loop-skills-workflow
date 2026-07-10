@@ -1,8 +1,10 @@
 use rusqlite::params;
 
 use crate::db::{Database, DbError};
-use crate::domain::ids::{DemandId, LoopContractId, ProjectId, StoryId, TaskId};
-use crate::domain::task::{InternalTask, TaskStatus};
+use crate::domain::ids::{
+    DemandId, LoopContractId, ProjectId, SourceOfTruthSnapshotId, StoryId, TaskId,
+};
+use crate::domain::task::{InternalTask, NewInternalTask, TaskStatus};
 
 use super::text;
 
@@ -16,35 +18,33 @@ impl InternalTaskRepository {
         Self { db }
     }
 
-    pub fn create(
-        &self,
-        project_id: &ProjectId,
-        demand_id: &DemandId,
-        story_id: &StoryId,
-        title: &str,
-        body: &str,
-    ) -> Result<InternalTask, DbError> {
+    pub fn create(&self, draft: NewInternalTask) -> Result<InternalTask, DbError> {
         let task = InternalTask {
             id: TaskId::generate(),
-            project_id: project_id.clone(),
-            demand_id: demand_id.clone(),
-            story_id: story_id.clone(),
+            project_id: draft.project_id,
+            demand_id: draft.demand_id,
+            story_id: draft.story_id,
+            source_snapshot_id: draft.source_snapshot_id,
             loop_contract_id: None,
-            title: title.to_string(),
-            body: body.to_string(),
+            task_context_hash: draft.task_context_hash,
+            title: draft.title,
+            body: draft.body,
             status: TaskStatus::NotStarted,
         };
 
         self.db.with_connection(|connection| {
             connection.execute(
                 "INSERT INTO internal_tasks
-                 (id, project_id, demand_id, story_id, title, body, status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (id, project_id, demand_id, story_id, source_snapshot_id,
+                  task_context_hash, title, body, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     task.id.as_str(),
                     task.project_id.as_str(),
                     task.demand_id.as_str(),
                     task.story_id.as_str(),
+                    task.source_snapshot_id.as_str(),
+                    task.task_context_hash,
                     task.title,
                     task.body,
                     "not_started"
@@ -54,6 +54,21 @@ impl InternalTaskRepository {
         })?;
 
         Ok(task)
+    }
+
+    pub fn update_context_hash(&self, task_id: &TaskId, hash: &str) -> Result<(), DbError> {
+        self.db.with_connection(|connection| {
+            let changed = connection.execute(
+                "UPDATE internal_tasks
+                 SET task_context_hash = ?1, updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?2",
+                params![hash, task_id.as_str()],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound);
+            }
+            Ok(())
+        })
     }
 
     pub fn assign_contract(
@@ -73,7 +88,8 @@ impl InternalTaskRepository {
     pub fn find(&self, task_id: &TaskId) -> Result<Option<InternalTask>, DbError> {
         self.db.with_connection(|connection| {
             let mut statement = connection.prepare(
-                "SELECT id, project_id, demand_id, story_id, loop_contract_id, title, body, status
+                "SELECT id, project_id, demand_id, story_id, source_snapshot_id,
+                        loop_contract_id, task_context_hash, title, body, status
                  FROM internal_tasks WHERE id = ?1",
             )?;
             let mut rows = statement.query(params![task_id.as_str()])?;
@@ -86,7 +102,12 @@ impl InternalTaskRepository {
                         project_id: ProjectId::new(text(row, "project_id")?),
                         demand_id: DemandId::new(text(row, "demand_id")?),
                         story_id: StoryId::new(text(row, "story_id")?),
+                        source_snapshot_id: SourceOfTruthSnapshotId::new(text(
+                            row,
+                            "source_snapshot_id",
+                        )?),
                         loop_contract_id: contract_id.map(LoopContractId::new),
+                        task_context_hash: text(row, "task_context_hash")?,
                         title: text(row, "title")?,
                         body: text(row, "body")?,
                         status: TaskStatus::NotStarted,

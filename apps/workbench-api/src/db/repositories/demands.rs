@@ -1,4 +1,4 @@
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use crate::db::{Database, DbError};
 use crate::domain::demand::{Demand, DemandStatus};
@@ -16,7 +16,7 @@ impl DemandRepository {
         Self { db }
     }
 
-    pub fn create_active(
+    pub fn create(
         &self,
         project_id: &ProjectId,
         title: &str,
@@ -27,67 +27,155 @@ impl DemandRepository {
             project_id: project_id.clone(),
             title: title.to_string(),
             raw_text: raw_text.to_string(),
-            status: DemandStatus::Discovery,
-            active: true,
+            status: DemandStatus::Draft,
+            is_current: false,
         };
 
         self.db.with_connection(|connection| {
-            let transaction = connection.unchecked_transaction()?;
-            transaction.execute(
-                "UPDATE demands SET active = 0, updated_at = CURRENT_TIMESTAMP WHERE project_id = ?1",
-                params![project_id.as_str()],
-            )?;
-            transaction.execute(
-                "INSERT INTO demands (id, project_id, title, raw_text, status, active)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+            connection.execute(
+                "INSERT INTO demands (id, project_id, title, raw_text, status, is_current)
+                 VALUES (?1, ?2, ?3, ?4, 'draft', 0)",
                 params![
                     demand.id.as_str(),
                     demand.project_id.as_str(),
                     demand.title,
-                    demand.raw_text,
-                    "discovery"
+                    demand.raw_text
                 ],
             )?;
-            transaction.commit()?;
             Ok(())
         })?;
 
         Ok(demand)
     }
 
-    pub fn active_for_project(&self, project_id: &ProjectId) -> Result<Option<Demand>, DbError> {
-        self.find_by_query(
-            "SELECT id, project_id, title, raw_text, status, active
-             FROM demands WHERE project_id = ?1 AND active = 1",
-            project_id.as_str(),
-        )
+    pub fn list_for_project(&self, project_id: &ProjectId) -> Result<Vec<Demand>, DbError> {
+        self.db.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT id, project_id, title, raw_text, status, is_current
+                 FROM demands WHERE project_id = ?1 ORDER BY created_at, id",
+            )?;
+            let rows = statement.query_map(params![project_id.as_str()], map_demand)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+        })
+    }
+
+    pub fn start_execution(&self, demand_id: &DemandId) -> Result<(), DbError> {
+        self.db.with_connection(|connection| {
+            let project_id: String = connection
+                .query_row(
+                    "SELECT project_id FROM demands WHERE id = ?1",
+                    params![demand_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(DbError::NotFound)?;
+
+            let existing: Option<String> = connection
+                .query_row(
+                    "SELECT id FROM demands WHERE project_id = ?1 AND status = 'executing' AND id <> ?2",
+                    params![project_id, demand_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if existing.is_some() {
+                return Err(DbError::ExecutingDemandExists);
+            }
+
+            connection.execute(
+                "UPDATE demands SET status = 'executing', updated_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                params![demand_id.as_str()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn set_current(&self, project_id: &ProjectId, demand_id: &DemandId) -> Result<(), DbError> {
+        self.db.with_connection(|connection| {
+            let transaction = connection.unchecked_transaction()?;
+            transaction.execute(
+                "UPDATE demands SET is_current = 0 WHERE project_id = ?1",
+                params![project_id.as_str()],
+            )?;
+            let updated = transaction.execute(
+                "UPDATE demands SET is_current = 1, updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?1 AND project_id = ?2",
+                params![demand_id.as_str(), project_id.as_str()],
+            )?;
+            if updated != 1 {
+                return Err(DbError::NotFound);
+            }
+            transaction.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn current_for_project(&self, project_id: &ProjectId) -> Result<Option<Demand>, DbError> {
+        self.find_for_project_state(project_id, "is_current = 1")
+    }
+
+    pub fn executing_for_project(&self, project_id: &ProjectId) -> Result<Option<Demand>, DbError> {
+        self.find_for_project_state(project_id, "status = 'executing'")
     }
 
     pub fn find(&self, demand_id: &DemandId) -> Result<Option<Demand>, DbError> {
-        self.find_by_query(
-            "SELECT id, project_id, title, raw_text, status, active
-             FROM demands WHERE id = ?1",
-            demand_id.as_str(),
-        )
+        self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT id, project_id, title, raw_text, status, is_current
+                     FROM demands WHERE id = ?1",
+                    params![demand_id.as_str()],
+                    map_demand,
+                )
+                .optional()
+                .map_err(DbError::from)
+        })
     }
 
-    fn find_by_query(&self, query: &str, value: &str) -> Result<Option<Demand>, DbError> {
+    fn find_for_project_state(
+        &self,
+        project_id: &ProjectId,
+        predicate: &str,
+    ) -> Result<Option<Demand>, DbError> {
         self.db.with_connection(|connection| {
-            let mut statement = connection.prepare(query)?;
-            let mut rows = statement.query(params![value])?;
-
-            rows.next()?
-                .map(|row| {
-                    Ok(Demand {
-                        id: DemandId::new(text(row, "id")?),
-                        project_id: ProjectId::new(text(row, "project_id")?),
-                        title: text(row, "title")?,
-                        raw_text: text(row, "raw_text")?,
-                        status: DemandStatus::Discovery,
-                        active: row.get::<_, i64>("active")? == 1,
-                    })
-                })
-                .transpose()
+            let query = format!(
+                "SELECT id, project_id, title, raw_text, status, is_current
+                 FROM demands WHERE project_id = ?1 AND {predicate}"
+            );
+            connection
+                .query_row(&query, params![project_id.as_str()], map_demand)
+                .optional()
+                .map_err(DbError::from)
         })
+    }
+}
+
+fn map_demand(row: &rusqlite::Row<'_>) -> rusqlite::Result<Demand> {
+    Ok(Demand {
+        id: DemandId::new(text(row, "id")?),
+        project_id: ProjectId::new(text(row, "project_id")?),
+        title: text(row, "title")?,
+        raw_text: text(row, "raw_text")?,
+        status: parse_status(&text(row, "status")?),
+        is_current: row.get::<_, i64>("is_current")? == 1,
+    })
+}
+
+fn parse_status(status: &str) -> DemandStatus {
+    match status {
+        "discovering" => DemandStatus::Discovering,
+        "review_ready" => DemandStatus::ReviewReady,
+        "frozen" => DemandStatus::Frozen,
+        "planned" => DemandStatus::Planned,
+        "executing" => DemandStatus::Executing,
+        "awaiting_acceptance" => DemandStatus::AwaitingAcceptance,
+        "accepted" => DemandStatus::Accepted,
+        "rejected" => DemandStatus::Rejected,
+        "backlog" => DemandStatus::Backlog,
+        "change_requested" => DemandStatus::ChangeRequested,
+        "blocked" => DemandStatus::Blocked,
+        "paused" => DemandStatus::Paused,
+        "cancelled" => DemandStatus::Cancelled,
+        _ => DemandStatus::Draft,
     }
 }

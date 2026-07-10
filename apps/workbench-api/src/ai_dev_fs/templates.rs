@@ -30,11 +30,11 @@ pub fn source_of_truth_templates() -> Vec<MarkdownTemplate> {
             file_name: "ACCEPTANCE.md",
             contents: acceptance(),
         },
+        MarkdownTemplate {
+            file_name: "DECISION_BOUNDARY.md",
+            contents: decision_boundary(),
+        },
     ]
-}
-
-fn gate() -> &'static str {
-    "No confirmed Loop Contract means no automated task execution."
 }
 
 fn project_source_of_truth() -> &'static str {
@@ -61,7 +61,6 @@ fn acceptance() -> &'static str {
     "# Acceptance\n\nNo confirmed Loop Contract means no automated task execution.\n\n## Criteria\n\nTBD\n\n## Evidence Required\n\nTBD\n"
 }
 
-#[allow(dead_code)]
-fn _keep_gate_text_obvious() -> &'static str {
-    gate()
+fn decision_boundary() -> &'static str {
+    "# Decision Boundary\n\nNo confirmed Loop Contract means no automated task execution.\n\n## Autonomous Decisions\n\nTBD\n\n## User Decisions\n\nTBD\n\n## Forbidden Actions\n\nTBD\n"
 }

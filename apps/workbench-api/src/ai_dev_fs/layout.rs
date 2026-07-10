@@ -1,12 +1,13 @@
 use std::path::{Path, PathBuf};
 
-const SOURCE_OF_TRUTH_FILES: [&str; 6] = [
+pub const SOURCE_OF_TRUTH_FILES: [&str; 7] = [
     "PROJECT_SOURCE_OF_TRUTH.md",
     "PRD.md",
     "ARCHITECTURE.md",
     "UI_SPEC.md",
     "TEST_PLAN.md",
     "ACCEPTANCE.md",
+    "DECISION_BOUNDARY.md",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,5 +35,19 @@ impl AiDevLayout {
             .iter()
             .map(|file_name| self.source_of_truth_dir().join(file_name))
             .collect()
+    }
+
+    pub fn demand_dir(&self, demand_id: &str) -> PathBuf {
+        self.ai_dev_dir().join("demands").join(demand_id)
+    }
+
+    pub fn demand_source_of_truth_draft_dir(&self, demand_id: &str) -> PathBuf {
+        self.demand_dir(demand_id).join("source-of-truth-draft")
+    }
+
+    pub fn demand_snapshot_dir(&self, demand_id: &str, snapshot_id: &str) -> PathBuf {
+        self.demand_dir(demand_id)
+            .join("source-of-truth-snapshots")
+            .join(snapshot_id)
     }
 }

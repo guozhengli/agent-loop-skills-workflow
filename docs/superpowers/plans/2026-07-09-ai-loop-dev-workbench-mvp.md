@@ -1113,11 +1113,11 @@ Phase 1 should not create:
 
 - [x] Step 1: Create initial schema foundation.
 - [x] Step 2: Add project repository.
-- [ ] Step 3: Replace the initial `active` demand model with separate `is_current` and single-`executing` constraints.
+- [x] Step 3: Replace the initial `active` demand model with separate `is_current` and single-`executing` constraints.
 - [ ] Step 4: Add System Loop Policy, acknowledgement, discovery session, domain status, and confirmation repositories.
-- [ ] Step 5: Extend snapshot, story, task, contract, and run repositories with immutable snapshot/hash bindings.
+- [x] Step 5: Extend snapshot, story, task, contract, and run repositories with immutable snapshot/hash bindings.
 - [x] Step 6: Add initial database invariant tests.
-- [ ] Step 7: Add migration and invariant tests for the revised policy/snapshot model.
+- [x] Step 7: Add migration and invariant tests for the revised policy/snapshot model.
 
 ## Chunk 3: Source of Truth and Contract Gates
 
@@ -1132,7 +1132,7 @@ Phase 1 should not create:
 
 - [x] Step 1: Initialize the initial `.ai-dev` Source of Truth projection in a registered project.
 - [ ] Step 2: Write the fixed discovery demand files and Source of Truth drafts under the demand directory.
-- [ ] Step 3: Freeze an immutable snapshot with manifest and SHA-256 content hash.
+- [x] Step 3: Freeze an immutable snapshot with manifest and SHA-256 content hash.
 - [ ] Step 4: Add tests that SQLite bindings, manifest hashes, immutable files, and current projection agree.
 
 ### Task 8: Implement Fixed Demand Discovery Contract Engine
@@ -1147,8 +1147,8 @@ Phase 1 should not create:
 - Create: `apps/workbench-api/tests/demand_discovery_contract.rs`
 - Package: `docs/contracts/DEMAND_DISCOVERY_LOOP_CONTRACT_V1.json`
 
-- [ ] Step 1: Load and canonicalize the packaged JSON policy, compute its content hash, and expose its id/version/hash.
-- [ ] Step 2: Require a matching project acknowledgement before creating a discovery session.
+- [x] Step 1: Load and canonicalize the packaged JSON policy, compute its content hash, and expose its id/version/hash.
+- [x] Step 2: Require a matching project acknowledgement before creating a discovery session.
 - [ ] Step 3: Enforce the normative discovery state machine and reject invalid transitions.
 - [ ] Step 4: Require every fixed domain to resolve to confirmed, not-applicable-with-reason, or blocked.
 - [ ] Step 5: Enforce the three-attempt critical-domain and three-interaction no-progress limits.
@@ -1165,10 +1165,10 @@ Phase 1 should not create:
 - Create: `apps/workbench-api/src/services/task_service.rs`
 - Create: `apps/workbench-api/src/services/run_service.rs`
 
-- [ ] Step 1: Create Loop Contract draft from a task.
+- [x] Step 1: Create Loop Contract draft from a task.
 - [ ] Step 2: Confirm Loop Contract only after all required fields exist.
-- [ ] Step 3: Reject run creation if contract is missing, draft, rejected, or stale.
-- [ ] Step 4: Add tests for the no-contract-no-run rule.
+- [x] Step 3: Reject run creation if contract is missing, draft, rejected, or stale.
+- [x] Step 4: Add tests for the no-contract-no-run rule.
 
 ## Chunk 4: Workbench UI for the Gate
 

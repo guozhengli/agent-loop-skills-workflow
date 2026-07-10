@@ -21,7 +21,8 @@ fn source_of_truth_paths_use_canonical_file_names() {
             "ARCHITECTURE.md",
             "UI_SPEC.md",
             "TEST_PLAN.md",
-            "ACCEPTANCE.md"
+            "ACCEPTANCE.md",
+            "DECISION_BOUNDARY.md"
         ]
     );
 }
@@ -30,7 +31,7 @@ fn source_of_truth_paths_use_canonical_file_names() {
 fn source_of_truth_templates_include_execution_gate() {
     let templates = source_of_truth_templates();
 
-    assert_eq!(templates.len(), 6);
+    assert_eq!(templates.len(), 7);
     assert!(templates
         .iter()
         .all(|template| template.contents.contains("No confirmed Loop Contract")));
