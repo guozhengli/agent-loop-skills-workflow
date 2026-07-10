@@ -26,10 +26,13 @@ use workbench_api::domain::ids::{DiscoverySessionId, ProjectId, TaskId};
 use workbench_api::domain::task::TaskStatus;
 use workbench_api::orchestration::coordinator::LoopCoordinator;
 use workbench_api::orchestration::disposition::CoordinatorDisposition;
-use workbench_api::orchestration::reviewer::{ReviewerResult, VerificationResult};
+use workbench_api::orchestration::reviewer::{
+    ReviewerResult, VerificationResult, VerificationRunner,
+};
 use workbench_api::policies::demand_discovery::bundled_policy;
 use workbench_api::services::contract_service::ContractService;
 use workbench_api::services::discovery_service::DiscoveryService;
+use workbench_api::verification::runner::LocalVerificationRunner;
 
 #[test]
 fn coordinator_repairs_a_routine_verification_failure_without_user_input() {
@@ -239,6 +242,342 @@ fn codex_cli_fixture_satisfies_the_coordinator_iteration_contract() {
         fixture.coordinator.task_status(&task_id).unwrap(),
         TaskStatus::Passed
     );
+}
+
+#[test]
+fn real_verification_runner_executes_guarded_commands_and_writes_evidence() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task_with_commands(&["make test"]);
+    std::fs::write(
+        fixture.project_root.join("Makefile"),
+        "test:\n\t@test \"$$HOME\" = \"$$TMPDIR\"\n\t@printf 'OPENAI_API_KEY=sk-evidence-secret\\n'\n\t@test -f src/feature.rs\n",
+    )
+    .unwrap();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Implement and verify the bounded backend change",
+            vec![
+                ActionRequest::new(ActionClass::ModifyProjectFiles, "src/feature.rs"),
+                ActionRequest::new(ActionClass::RunVerification, "make test"),
+            ],
+        ),
+        IterationResult::changed("workspace-v1", vec!["src/feature.rs"])
+            .with_summary("Implemented the bounded backend change")
+            .with_change_summary("Created src/feature.rs and verified it with make test")
+            .recommending_completion(),
+    )]);
+    let mut verifier = LocalVerificationRunner::new(fixture.db.clone());
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::approved(
+        "the verified change satisfies the frozen Source of Truth",
+    )]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Passed);
+    let items = verifier.evidence_items(&outcome.run.id).unwrap();
+    assert!(items
+        .iter()
+        .any(|item| item.kind == "verification_command"
+            && item.command.as_deref() == Some("make test")));
+    assert!(items
+        .iter()
+        .any(|item| item.kind == "browser_verification" && item.status == "passed"));
+    let evidence_root = fixture
+        .project_root
+        .join(".ai-dev/evidence")
+        .join(task_id.as_str())
+        .join(outcome.run.id.as_str());
+    assert!(evidence_root.join("evidence.md").is_file());
+    assert!(evidence_root.join("test-output.md").is_file());
+    assert!(evidence_root.join("browser-check.md").is_file());
+    let test_output = std::fs::read_to_string(evidence_root.join("test-output.md")).unwrap();
+    assert!(test_output.contains("make test"));
+    assert!(test_output.contains("passed"));
+    assert!(!test_output.contains("sk-evidence-secret"));
+    assert!(test_output.contains("[REDACTED]"));
+    let verification_item_count = items.len();
+    let review = fixture
+        .contract_repository
+        .review(&outcome.run.loop_contract_id)
+        .unwrap()
+        .unwrap();
+    let context = workbench_api::agent::task_context::VerificationContext {
+        iteration: IterationContext {
+            run_id: outcome.run.id.clone(),
+            task_id: task_id.clone(),
+            sequence: 1,
+            project_root: fixture.project_root.clone(),
+            source_snapshot_id: outcome.run.source_snapshot_id.clone(),
+            source_snapshot_hash: outcome.run.source_snapshot_hash.clone(),
+            task_context_hash: outcome.run.task_context_hash.clone(),
+            task_title: review.task_title,
+            task_body: review.task_body,
+            contract: review.terms,
+            previous_state_hash: None,
+            previous_failure_class: None,
+        },
+        authorized_commands: vec!["make test".to_string()],
+    };
+    let result = IterationResult::changed("workspace-v1", vec!["src/feature.rs"]);
+    verifier.verify(&context, &result).unwrap();
+    assert_eq!(
+        verifier.evidence_items(&outcome.run.id).unwrap().len(),
+        verification_item_count
+    );
+    let repeated_output = std::fs::read_to_string(evidence_root.join("test-output.md")).unwrap();
+    assert_eq!(repeated_output.matches("## Iteration 1").count(), 1);
+}
+
+#[test]
+fn real_verification_failure_is_recorded_as_retryable_evidence() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task_with_commands(&["make test"]);
+    std::fs::write(fixture.project_root.join("Makefile"), "test:\n\t@false\n").unwrap();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Implement and verify a failing bounded change",
+            vec![
+                ActionRequest::new(ActionClass::ModifyProjectFiles, "src/feature.rs"),
+                ActionRequest::new(ActionClass::RunVerification, "make test"),
+            ],
+        ),
+        IterationResult::changed("workspace-v1", vec!["src/feature.rs"])
+            .with_change_summary("Created src/feature.rs"),
+    )]);
+    let mut verifier = LocalVerificationRunner::new(fixture.db.clone());
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::changes_requested(vec![
+        "repair the failing make test command",
+    ])]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Retry);
+    let item = verifier
+        .evidence_items(&outcome.run.id)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.kind == "verification_command")
+        .unwrap();
+    assert_eq!(item.status, "failed");
+    assert_eq!(
+        item.metadata["failure_class"],
+        "verification_command_failed"
+    );
+    assert_eq!(item.metadata["resolution_class"], "retryable");
+}
+
+#[test]
+fn verification_evidence_appends_multiple_iterations_to_one_document() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task_with_commands(&["make test"]);
+    std::fs::write(
+        fixture.project_root.join("Makefile"),
+        "test:\n\t@grep -q 'iteration 2' src/feature.rs\n",
+    )
+    .unwrap();
+    let mut adapter = ScriptedFakeAdapter::new(vec![
+        FakeIteration::new(
+            AgentProposal::new(
+                "Implement the first bounded version",
+                vec![
+                    ActionRequest::new(ActionClass::ModifyProjectFiles, "src/feature.rs"),
+                    ActionRequest::new(ActionClass::RunVerification, "make test"),
+                ],
+            ),
+            IterationResult::changed("workspace-v1", vec!["src/feature.rs"])
+                .with_change_summary("Created the first bounded version"),
+        ),
+        FakeIteration::new(
+            AgentProposal::new(
+                "Repair the deterministic verification failure",
+                vec![
+                    ActionRequest::new(ActionClass::RepairVerificationFailure, "src/feature.rs"),
+                    ActionRequest::new(ActionClass::RunVerification, "make test"),
+                ],
+            ),
+            IterationResult::changed("workspace-v2", vec!["src/feature.rs"])
+                .with_change_summary("Repaired src/feature.rs after verification")
+                .recommending_completion(),
+        ),
+    ]);
+    let mut verifier = LocalVerificationRunner::new(fixture.db.clone());
+    let mut reviewer = ScriptedReviewer::new(vec![
+        ReviewerResult::changes_requested(vec!["repair the failing make test command"]),
+        ReviewerResult::approved("the repaired change satisfies the frozen Source of Truth"),
+    ]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Passed);
+    let evidence_root = fixture
+        .project_root
+        .join(".ai-dev/evidence")
+        .join(task_id.as_str())
+        .join(outcome.run.id.as_str());
+    let output = std::fs::read_to_string(evidence_root.join("test-output.md")).unwrap();
+    assert_eq!(output.matches("# Verification Command Output").count(), 1);
+    assert_eq!(output.matches("## Iteration 1").count(), 1);
+    assert_eq!(output.matches("## Iteration 2").count(), 1);
+}
+
+#[test]
+fn ui_change_waits_for_browser_verification_even_when_commands_pass() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task_with_commands(&["make test"]);
+    std::fs::write(fixture.project_root.join("Makefile"), "test:\n\t@true\n").unwrap();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Implement a bounded UI change",
+            vec![
+                ActionRequest::new(
+                    ActionClass::ModifyProjectFiles,
+                    "apps/workbench-web/src/App.tsx",
+                ),
+                ActionRequest::new(ActionClass::RunVerification, "make test"),
+            ],
+        ),
+        IterationResult::changed("workspace-v1", vec!["apps/workbench-web/src/App.tsx"])
+            .with_change_summary("Updated the bounded UI file")
+            .recommending_completion(),
+    )]);
+    let mut verifier = LocalVerificationRunner::new(fixture.db.clone());
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::changes_requested(vec![
+        "browser verification remains pending",
+    ])]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Retry);
+    let browser = verifier
+        .evidence_items(&outcome.run.id)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.kind == "browser_verification")
+        .unwrap();
+    assert_eq!(browser.status, "pending");
+    assert_eq!(browser.metadata["required"], true);
+
+    let review = fixture
+        .contract_repository
+        .review(&outcome.run.loop_contract_id)
+        .unwrap()
+        .unwrap();
+    let context = workbench_api::agent::task_context::VerificationContext {
+        iteration: IterationContext {
+            run_id: outcome.run.id.clone(),
+            task_id: task_id.clone(),
+            sequence: 1,
+            project_root: fixture.project_root.clone(),
+            source_snapshot_id: outcome.run.source_snapshot_id.clone(),
+            source_snapshot_hash: outcome.run.source_snapshot_hash.clone(),
+            task_context_hash: outcome.run.task_context_hash.clone(),
+            task_title: review.task_title,
+            task_body: review.task_body,
+            contract: review.terms,
+            previous_state_hash: None,
+            previous_failure_class: None,
+        },
+        authorized_commands: vec!["make test".to_string()],
+    };
+    let repeated = verifier
+        .verify(
+            &context,
+            &IterationResult::changed("workspace-v1", vec!["apps/workbench-web/src/App.tsx"]),
+        )
+        .unwrap();
+    assert_eq!(
+        repeated.failure_class.as_deref(),
+        Some("browser_verification_pending")
+    );
+}
+
+#[test]
+fn verification_command_update_rolls_back_when_contract_projection_cannot_be_written() {
+    let fixture = LoopFixture::new();
+    let plan = fixture
+        .plans
+        .find_for_session(&fixture.session_id)
+        .unwrap()
+        .unwrap();
+    let contract_id = plan.contract_ids[0].clone();
+    let contract_directory = fixture.project_root.join(".ai-dev/loop-contracts");
+    std::fs::remove_dir_all(&contract_directory).unwrap();
+    std::fs::write(&contract_directory, "blocks contract projection\n").unwrap();
+
+    assert!(fixture
+        .contracts
+        .set_verification_commands(&contract_id, vec!["make test".to_string()])
+        .is_err());
+
+    let review = fixture
+        .contract_repository
+        .review(&contract_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(review.terms.verification_commands, vec!["cargo test"]);
+}
+
+#[test]
+fn evidence_files_roll_back_when_sqlite_rejects_the_evidence_transaction() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task_with_commands(&["make test"]);
+    std::fs::write(fixture.project_root.join("Makefile"), "test:\n\t@true\n").unwrap();
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER reject_verification_evidence
+             BEFORE INSERT ON evidence_items
+             BEGIN
+               SELECT RAISE(ABORT, 'reject verification evidence');
+             END;",
+        )
+        .unwrap();
+    drop(connection);
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Implement and verify the bounded backend change",
+            vec![
+                ActionRequest::new(ActionClass::ModifyProjectFiles, "src/feature.rs"),
+                ActionRequest::new(ActionClass::RunVerification, "make test"),
+            ],
+        ),
+        IterationResult::changed("workspace-v1", vec!["src/feature.rs"])
+            .with_change_summary("Created src/feature.rs"),
+    )]);
+    let mut verifier = LocalVerificationRunner::new(fixture.db.clone());
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    assert!(fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .is_err());
+
+    let run_id = fixture
+        .coordinator
+        .latest_run(&task_id)
+        .unwrap()
+        .unwrap()
+        .id;
+    let evidence_root = fixture
+        .project_root
+        .join(".ai-dev/evidence")
+        .join(task_id.as_str())
+        .join(run_id.as_str());
+    assert!(!evidence_root.join("evidence.md").exists());
+    assert!(!evidence_root.join("test-output.md").exists());
+    assert!(!evidence_root.join("browser-check.md").exists());
 }
 
 #[test]
@@ -1351,6 +1690,7 @@ struct LoopFixture {
     db: Database,
     project_id: ProjectId,
     project_root: std::path::PathBuf,
+    database_path: std::path::PathBuf,
     demands: DemandRepository,
     contracts: ContractService,
     contract_repository: LoopContractRepository,
@@ -1505,7 +1845,13 @@ impl LoopFixture {
         let temp = tempfile::tempdir().unwrap();
         let project_root = temp.path().join("target-project");
         std::fs::create_dir(&project_root).unwrap();
-        let db = Database::open_in_memory().unwrap();
+        std::fs::write(
+            project_root.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let database_path = temp.path().join("workbench.db");
+        let db = Database::open(&database_path).unwrap();
         let projects = ProjectRepository::new(db.clone());
         let demands = DemandRepository::new(db.clone());
         let acknowledgements = PolicyAcknowledgementRepository::new(db.clone());
@@ -1531,6 +1877,7 @@ impl LoopFixture {
             db: db.clone(),
             project_id: project.id,
             project_root,
+            database_path,
             demands,
             contracts: ContractService::new(db.clone()),
             contract_repository: LoopContractRepository::new(db.clone()),
@@ -1542,6 +1889,30 @@ impl LoopFixture {
 
     fn confirmed_task(&self) -> TaskId {
         self.confirmed_task_at(0)
+    }
+
+    fn confirmed_task_with_commands(&self, commands: &[&str]) -> TaskId {
+        let plan = self
+            .plans
+            .find_for_session(&self.session_id)
+            .unwrap()
+            .unwrap();
+        let contract_id = plan.contract_ids[0].clone();
+        self.contracts
+            .set_verification_commands(
+                &contract_id,
+                commands
+                    .iter()
+                    .map(|command| (*command).to_string())
+                    .collect(),
+            )
+            .unwrap();
+        self.contracts.confirm(&contract_id).unwrap();
+        self.contract_repository
+            .find(&contract_id)
+            .unwrap()
+            .unwrap()
+            .task_id
     }
 
     fn confirmed_task_at(&self, index: usize) -> TaskId {

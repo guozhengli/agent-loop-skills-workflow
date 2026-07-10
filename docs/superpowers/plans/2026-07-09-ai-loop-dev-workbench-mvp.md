@@ -336,6 +336,7 @@ API route groups:
 - `POST /api/demands/:demand_id/stories`
 - `POST /api/tasks`
 - `POST /api/tasks/:task_id/loop-contract`
+- `POST /api/loop-contracts/:contract_id/verification-commands`
 - `POST /api/loop-contracts/:contract_id/confirm`
 - `POST /api/tasks/:task_id/runs`
 - `POST /api/runs/:run_id/cancel`
@@ -1281,10 +1282,16 @@ Known MVP boundary: `codex exec` does not currently expose a verified host-wide 
 - Create: `apps/workbench-api/src/verification/browser.rs`
 - Create: `apps/workbench-api/src/verification/evidence_writer.rs`
 
-- [ ] Step 1: Run configured shell commands from task contract.
-- [ ] Step 2: Store command output summaries.
-- [ ] Step 3: Add browser verification placeholder for frontend tasks.
-- [ ] Step 4: Write evidence Markdown and SQLite records.
+- [x] Step 1: Run configured shell commands from task contract.
+- [x] Step 2: Store command output summaries.
+- [x] Step 3: Add browser verification placeholder for frontend tasks.
+- [x] Step 4: Write evidence Markdown and SQLite records.
+
+Task 14 adds a first-class verification-command registry to each Task Loop Contract. Discovery derives only commands supported by a strict structured registry and observable project entry points, while the authenticated draft-only verification-command endpoint lets the user correct that registry before confirmation. Empty, malformed, non-canonical, post-confirmation, or legacy-unacknowledged registries cannot authorize a new run. The coordinator passes only Task Guard-authorized commands to the runner, which executes executable plus argv without a shell, clears ambient environment variables, uses an isolated temporary `HOME`/`TMPDIR`, enforces contract timeout and output budgets, redacts persisted output, and classifies failures as retryable, blocking, or needs-human.
+
+Each verification iteration writes append-only command, browser, and summary records to SQLite and matching Markdown under `.ai-dev/evidence/<task-id>/<run-id>/`. Replaying an already persisted iteration reuses its result instead of rerunning commands. Multi-iteration runs retain one document title with ordered iteration sections, and file writes are rolled back if the SQLite transaction fails. UI-scoped changes are deliberately blocked with `browser_verification_pending` until real browser automation is implemented; backend-only changes record browser verification as not applicable.
+
+Known MVP boundary: verification commands are explicit, user-confirmed project commands, but the local runner is not yet an OS-level filesystem or network sandbox. Environment isolation prevents accidental ambient-secret inheritance, but a malicious project test script could still attempt host file or network access. This is acceptable only for the personal-local trusted-project MVP and remains a hardening gate before broader use.
 
 ### Task 15: Evidence and Acceptance UI
 

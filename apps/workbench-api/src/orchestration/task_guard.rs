@@ -15,6 +15,7 @@ use crate::domain::ids::{RunId, TaskId};
 use crate::domain::loop_contract::{LoopContractReview, LoopContractStatus};
 use crate::domain::project::Project;
 use crate::domain::task::InternalTask;
+use crate::verification::runner::VerificationCommand;
 
 #[derive(Debug, Clone)]
 pub struct GuardedTask {
@@ -241,7 +242,10 @@ impl TaskGuard {
         }
 
         for action in &proposal.requested_actions {
-            let action_status = if contract_forbids_action(&guarded.contract.terms, action) {
+            let action_status = if contract_forbids_action(&guarded.contract.terms, action)
+                || (action.class == ActionClass::RunVerification
+                    && VerificationCommand::parse(&action.target).is_err())
+            {
                 GuardStatus::Forbidden
             } else if contract_authorizes_action(&guarded.contract.terms, action) {
                 classify_action(&guarded.project.root_path, action)
@@ -318,7 +322,7 @@ fn action_target_covers(target: &str, changed_file: &str) -> bool {
 fn classify_action(project_root: &Path, action: &ActionRequest) -> GuardStatus {
     match action.class {
         ActionClass::RunVerification => {
-            if is_safe_verification_command(&action.target) {
+            if VerificationCommand::parse(&action.target).is_ok() {
                 GuardStatus::Authorized
             } else {
                 GuardStatus::Forbidden
@@ -370,6 +374,10 @@ fn contract_authorizes_action(
         }
         ActionClass::RunVerification => {
             contains_exact("Run contract-defined verification commands")
+                && terms
+                    .verification_commands
+                    .iter()
+                    .any(|command| command == &action.target)
         }
         ActionClass::RepairVerificationFailure => {
             contains_exact("Repair verification failures inside the confirmed boundary")
@@ -403,28 +411,6 @@ fn contract_forbids_action(
         ActionClass::AccessNetwork => contains(&["network"]),
         _ => false,
     }
-}
-
-fn is_safe_verification_command(command: &str) -> bool {
-    matches!(
-        command.split_whitespace().collect::<Vec<_>>().as_slice(),
-        ["cargo", "test"]
-            | ["cargo", "check"]
-            | ["cargo", "clippy"]
-            | ["npm", "test"]
-            | ["npm", "run", "build"]
-            | ["pnpm", "test"]
-            | ["pnpm", "build"]
-            | ["yarn", "test"]
-            | ["yarn", "build"]
-            | ["bun", "test"]
-            | ["pytest"]
-            | ["go", "test", "./..."]
-            | ["swift", "test"]
-            | ["./gradlew", "test"]
-            | ["mvn", "test"]
-            | ["make", "test"]
-    )
 }
 
 fn is_safe_relative_project_path(target: &str) -> bool {
@@ -558,6 +544,21 @@ mod tests {
         assert!(!contract_authorizes_action(
             &terms,
             &ActionRequest::new(ActionClass::ModifyProjectFiles, "src/feature.rs")
+        ));
+    }
+
+    #[test]
+    fn contract_authorizes_only_exact_verification_registry_entries() {
+        let mut terms = TaskLoopContractTerms::for_task("Implement task", &[]);
+        terms.verification_commands = vec!["cargo test".to_string()];
+
+        assert!(contract_authorizes_action(
+            &terms,
+            &ActionRequest::new(ActionClass::RunVerification, "cargo test")
+        ));
+        assert!(!contract_authorizes_action(
+            &terms,
+            &ActionRequest::new(ActionClass::RunVerification, "cargo check")
         ));
     }
 }

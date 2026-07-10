@@ -11,7 +11,9 @@ use crate::agent::adapter::{
     IterationResult,
 };
 use crate::agent::events::AgentEvent;
-use crate::agent::task_context::{IterationContext, ReviewContext, SourceOfTruthDocument};
+use crate::agent::task_context::{
+    IterationContext, ReviewContext, SourceOfTruthDocument, VerificationContext,
+};
 use crate::ai_dev_fs::layout::SOURCE_OF_TRUTH_FILES;
 use crate::ai_dev_fs::path_security::{read_file_within_root, PathAccessError};
 use crate::db::repositories::{InternalTaskRepository, RunRepository};
@@ -247,7 +249,18 @@ impl LoopCoordinator {
                         Some(reason),
                     )
                 } else {
-                    let verification = match verifier.verify(&context, &result) {
+                    let verification_context = VerificationContext {
+                        iteration: context.clone(),
+                        authorized_commands: guard
+                            .authorized_actions
+                            .iter()
+                            .filter(|action| {
+                                action.class == crate::agent::adapter::ActionClass::RunVerification
+                            })
+                            .map(|action| action.target.clone())
+                            .collect(),
+                    };
+                    let verification = match verifier.verify(&verification_context, &result) {
                         Ok(verification) => verification,
                         Err(error) => {
                             self.block_interrupted_iteration(task_id, &run.id, sequence)?;

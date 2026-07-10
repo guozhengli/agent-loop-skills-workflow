@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::agent::adapter::IterationResult;
-use crate::agent::task_context::{IterationContext, ReviewContext};
+use crate::agent::task_context::{ReviewContext, VerificationContext};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -120,7 +120,7 @@ impl ReviewerResult {
 pub trait VerificationRunner {
     fn verify(
         &mut self,
-        context: &IterationContext,
+        context: &VerificationContext,
         result: &IterationResult,
     ) -> Result<VerificationResult, ReviewError>;
 }

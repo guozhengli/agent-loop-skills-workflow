@@ -5,7 +5,7 @@ use crate::orchestration::reviewer::{
 use super::adapter::{
     ActionRequest, AgentAdapter, AgentAdapterError, AgentProposal, IterationResult,
 };
-use super::task_context::{IterationContext, ReviewContext};
+use super::task_context::{IterationContext, ReviewContext, VerificationContext};
 
 #[derive(Debug, Clone)]
 pub struct FakeIteration {
@@ -97,11 +97,11 @@ impl ScriptedVerificationRunner {
 impl VerificationRunner for ScriptedVerificationRunner {
     fn verify(
         &mut self,
-        _context: &IterationContext,
+        context: &VerificationContext,
         _result: &IterationResult,
     ) -> Result<VerificationResult, ReviewError> {
         self.results
-            .get((_context.sequence - 1) as usize)
+            .get((context.iteration.sequence - 1) as usize)
             .cloned()
             .ok_or(ReviewError::ScriptExhausted)
     }

@@ -9,6 +9,7 @@ use crate::db::repositories::{
 use crate::db::{Database, DbError};
 use crate::domain::ids::{DemandId, LoopContractId};
 use crate::domain::loop_contract::{LoopContractReview, LoopContractStatus};
+use crate::verification::runner::VerificationCommand;
 
 #[derive(Clone)]
 pub struct ContractService {
@@ -116,6 +117,47 @@ impl ContractService {
             .ok_or(DbError::NotFound)?;
         review.execution_authorized = true;
         Ok(review)
+    }
+
+    pub fn set_verification_commands(
+        &self,
+        contract_id: &LoopContractId,
+        commands: Vec<String>,
+    ) -> Result<LoopContractReview, DbError> {
+        if commands.is_empty()
+            || commands
+                .iter()
+                .any(|command| VerificationCommand::parse(command).is_err())
+        {
+            return Err(DbError::ContractNotReady);
+        }
+        let contract = self.contracts.find(contract_id)?.ok_or(DbError::NotFound)?;
+        let previous_commands = self
+            .contracts
+            .review(contract_id)?
+            .ok_or(DbError::NotFound)?
+            .terms
+            .verification_commands;
+        let project = self
+            .demands
+            .project_for_demand(&contract.demand_id)?
+            .ok_or(DbError::NotFound)?;
+        self.contracts
+            .set_verification_commands(contract_id, &commands)?;
+        let result = (|| {
+            let bundle = self
+                .plans
+                .execution_artifact_for_task(&contract.task_id)?
+                .ok_or(DbError::StaleContractBinding)?;
+            write_draft_contract_artifact(&project.root_path, &bundle)?;
+            self.contracts.review(contract_id)?.ok_or(DbError::NotFound)
+        })();
+        if result.is_err() {
+            let _ = self
+                .contracts
+                .set_verification_commands(contract_id, &previous_commands);
+        }
+        result
     }
 
     fn execution_files_are_current(&self, demand_id: &DemandId) -> Result<bool, DbError> {

@@ -263,6 +263,63 @@ async fn contract_review_preserves_full_boundary_and_confirmation_gate() {
 }
 
 #[tokio::test]
+async fn draft_contract_verification_commands_can_be_updated_before_confirmation() {
+    let fixture = ApiFixture::completed_discovery();
+    let contracts = fixture
+        .request(
+            Method::GET,
+            &format!("/api/demands/{}/loop-contracts", fixture.demand_id),
+            None,
+            false,
+        )
+        .await;
+    let contract_id = contracts.body[0]["id"].as_str().unwrap();
+
+    let updated = fixture
+        .request(
+            Method::POST,
+            &format!("/api/loop-contracts/{contract_id}/verification-commands"),
+            Some(json!({"commands": ["make test"]})),
+            true,
+        )
+        .await;
+
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(
+        updated.body["terms"]["verification_commands"],
+        json!(["make test"])
+    );
+    let projection = std::fs::read_to_string(
+        fixture
+            .project_root
+            .join(".ai-dev/loop-contracts")
+            .join(format!("{contract_id}.md")),
+    )
+    .unwrap();
+    assert!(projection.contains("## Verification Commands\n\n- make test"));
+
+    let confirmed = fixture
+        .request(
+            Method::POST,
+            &format!("/api/loop-contracts/{contract_id}/confirm"),
+            Some(json!({})),
+            true,
+        )
+        .await;
+    assert_eq!(confirmed.status, StatusCode::OK, "{}", confirmed.body);
+
+    let immutable = fixture
+        .request(
+            Method::POST,
+            &format!("/api/loop-contracts/{contract_id}/verification-commands"),
+            Some(json!({"commands": ["cargo test"]})),
+            true,
+        )
+        .await;
+    assert_eq!(immutable.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
 async fn tampered_confirmed_contract_projection_removes_execution_authority() {
     let fixture = ApiFixture::completed_discovery();
     let contracts = fixture
@@ -517,6 +574,11 @@ impl ApiFixture {
         let temp = tempfile::tempdir().unwrap();
         let project_root = temp.path().join("target-project");
         std::fs::create_dir(&project_root).unwrap();
+        std::fs::write(
+            project_root.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
         let db = Database::open_in_memory().unwrap();
         let state = AppState::new(db.clone(), TOKEN.to_string(), ORIGIN.parse().unwrap()).unwrap();
         let projects = ProjectRepository::new(db.clone());

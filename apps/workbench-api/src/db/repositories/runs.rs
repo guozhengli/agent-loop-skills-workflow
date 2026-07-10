@@ -3,6 +3,7 @@ use rusqlite::{params, OptionalExtension};
 use crate::db::{Database, DbError};
 use crate::domain::ids::{LoopContractId, RunId, SourceOfTruthSnapshotId, TaskId};
 use crate::domain::run::{Run, RunStatus};
+use crate::verification::runner::VerificationCommand;
 
 #[derive(Clone)]
 pub struct RunRepository {
@@ -45,7 +46,8 @@ impl RunRepository {
                     "SELECT t.project_id, t.demand_id, t.source_snapshot_id,
                             t.task_context_hash,
                             c.task_id, c.project_id, c.demand_id, c.source_snapshot_id,
-                            c.source_snapshot_hash, c.task_context_hash, c.status
+                            c.source_snapshot_hash, c.task_context_hash, c.status,
+                            c.verification_commands_json
                      FROM internal_tasks t
                      JOIN loop_contracts c ON c.id = ?2
                      WHERE t.id = ?1",
@@ -63,6 +65,7 @@ impl RunRepository {
                             contract_snapshot_hash: row.get(8)?,
                             contract_task_context_hash: row.get(9)?,
                             contract_status: row.get(10)?,
+                            verification_commands_json: row.get(11)?,
                         })
                     },
                 )
@@ -71,6 +74,15 @@ impl RunRepository {
 
             if binding.contract_status != "confirmed" {
                 return Err(DbError::ContractNotConfirmed);
+            }
+            let verification_commands: Vec<String> =
+                serde_json::from_str(&binding.verification_commands_json)?;
+            if verification_commands.is_empty()
+                || verification_commands
+                    .iter()
+                    .any(|command| !VerificationCommand::is_registered(command))
+            {
+                return Err(DbError::ContractNotReady);
             }
             let current_snapshot = transaction
                 .query_row(
@@ -261,6 +273,7 @@ struct ExecutionBinding {
     contract_snapshot_hash: String,
     contract_task_context_hash: String,
     contract_status: String,
+    verification_commands_json: String,
 }
 
 struct CurrentSnapshotBinding {

@@ -83,6 +83,70 @@ fn incomplete_contract_cannot_be_confirmed() {
 }
 
 #[test]
+fn contract_without_verification_registry_cannot_be_confirmed() {
+    let fixture = Fixture::new();
+    let snapshot = fixture
+        .snapshots
+        .create_current(&fixture.demand.id, "snapshot_hash_1")
+        .unwrap();
+    let story = fixture
+        .stories
+        .create(&fixture.demand.id, &snapshot.id, "Story", "Body")
+        .unwrap();
+    let task = fixture
+        .tasks
+        .create(NewInternalTask::new(
+            &fixture.project.id,
+            &fixture.demand.id,
+            &story.id,
+            &snapshot.id,
+            "task_context_hash_1",
+            "Task",
+            "Body",
+        ))
+        .unwrap();
+    let mut draft = NewLoopContract::for_task(&task, &snapshot, "Implement the task");
+    draft.verification_commands.clear();
+    let contract = fixture.contracts.create_draft(draft).unwrap();
+
+    let error = fixture.contracts.confirm(&contract.id).unwrap_err();
+
+    assert!(error.is_contract_not_ready());
+}
+
+#[test]
+fn contract_with_unstructured_verification_command_cannot_be_confirmed() {
+    let fixture = Fixture::new();
+    let snapshot = fixture
+        .snapshots
+        .create_current(&fixture.demand.id, "snapshot_hash_1")
+        .unwrap();
+    let story = fixture
+        .stories
+        .create(&fixture.demand.id, &snapshot.id, "Story", "Body")
+        .unwrap();
+    let task = fixture
+        .tasks
+        .create(NewInternalTask::new(
+            &fixture.project.id,
+            &fixture.demand.id,
+            &story.id,
+            &snapshot.id,
+            "task_context_hash_1",
+            "Task",
+            "Body",
+        ))
+        .unwrap();
+    let mut draft = NewLoopContract::for_task(&task, &snapshot, "Implement the task");
+    draft.verification_commands = vec!["cargo test; rm -rf /".to_string()];
+    let contract = fixture.contracts.create_draft(draft).unwrap();
+
+    let error = fixture.contracts.confirm(&contract.id).unwrap_err();
+
+    assert!(error.is_contract_not_ready());
+}
+
+#[test]
 fn stale_snapshot_rejects_contract_confirmation() {
     let fixture = Fixture::new();
     let first_snapshot = fixture
@@ -268,6 +332,51 @@ fn current_confirmed_binding_allows_run_creation() {
     assert_eq!(run.source_snapshot_id, snapshot.id);
     assert_eq!(run.source_snapshot_hash, snapshot.content_hash);
     assert_eq!(run.task_context_hash, task.task_context_hash);
+}
+
+#[test]
+fn verification_commands_are_immutable_after_contract_confirmation() {
+    let fixture = Fixture::new();
+    let snapshot = fixture
+        .snapshots
+        .create_current(&fixture.demand.id, "snapshot_hash_1")
+        .unwrap();
+    let story = fixture
+        .stories
+        .create(&fixture.demand.id, &snapshot.id, "Story", "Body")
+        .unwrap();
+    let task = fixture
+        .tasks
+        .create(NewInternalTask::new(
+            &fixture.project.id,
+            &fixture.demand.id,
+            &story.id,
+            &snapshot.id,
+            "task_context_hash_1",
+            "Task",
+            "Body",
+        ))
+        .unwrap();
+    let contract = fixture
+        .contracts
+        .create_draft(NewLoopContract::for_task(
+            &task,
+            &snapshot,
+            "Implement the task",
+        ))
+        .unwrap();
+    fixture.contracts.confirm(&contract.id).unwrap();
+
+    let error = fixture
+        .contracts
+        .set_verification_commands(&contract.id, &["make test".to_string()])
+        .unwrap_err();
+
+    assert!(error.is_contract_not_ready());
+    let review = fixture.contracts.review(&contract.id).unwrap().unwrap();
+    assert_eq!(review.task_id, task.id);
+    assert_eq!(review.terms.verification_commands, vec!["cargo test"]);
+    assert!(!review.execution_authorized);
 }
 
 #[test]

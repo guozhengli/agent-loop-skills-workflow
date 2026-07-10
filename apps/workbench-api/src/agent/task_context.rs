@@ -21,6 +21,12 @@ pub struct IterationContext {
     pub previous_failure_class: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerificationContext {
+    pub iteration: IterationContext,
+    pub authorized_commands: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceOfTruthDocument {
     pub name: String,

@@ -116,6 +116,7 @@ impl DeliveryPlanRepository {
         &self,
         session: &DiscoverySession,
         confirmed_plan_hash: &str,
+        verification_commands: &[String],
     ) -> Result<DeliveryPlan, DbError> {
         self.db.with_connection(|connection| {
             let transaction = connection.unchecked_transaction()?;
@@ -144,10 +145,11 @@ impl DeliveryPlanRepository {
             if existing_contracts == 0 {
                 let tasks = load_planned_tasks(&transaction, &plan.id)?;
                 for task in tasks {
-                    let terms = TaskLoopContractTerms::for_task(
+                    let mut terms = TaskLoopContractTerms::for_task(
                         &task.contract_goal,
                         &task.acceptance_criteria,
                     );
+                    terms.verification_commands = verification_commands.to_vec();
                     let contract = insert_draft(
                         &transaction,
                         NewLoopContract {
@@ -167,6 +169,7 @@ impl DeliveryPlanRepository {
                             violation_conditions: terms.violation_conditions,
                             retry_policy: terms.retry_policy,
                             human_decision_points: terms.human_decision_points,
+                            verification_commands: terms.verification_commands,
                             evidence_required: terms.evidence_required,
                             downstream_effects: terms.downstream_effects,
                             decision_boundary: terms.decision_boundary,
@@ -266,6 +269,7 @@ impl DeliveryPlanRepository {
                                   OR json_type(c.retry_policy_json) <> 'object'
                                   OR c.retry_policy_json = '{}'
                                   OR json_array_length(c.human_decision_points_json) = 0
+                                  OR json_array_length(c.verification_commands_json) = 0
                                   OR json_array_length(c.evidence_required_json) = 0
                                   OR json_array_length(c.downstream_effects_json) = 0
                                   OR json_extract(c.decision_boundary_json, '$.allows_execution') <> 1
@@ -325,7 +329,8 @@ impl DeliveryPlanRepository {
                         c.allowed_actions_json, c.forbidden_actions_json,
                         c.success_criteria_json, c.stop_conditions_json,
                         c.violation_conditions_json, c.retry_policy_json,
-                        c.human_decision_points_json, c.evidence_required_json,
+                        c.human_decision_points_json, c.verification_commands_json,
+                        c.evidence_required_json,
                         c.downstream_effects_json, c.decision_boundary_json,
                         c.max_attempts, c.max_wall_clock_seconds,
                         c.no_progress_attempts, c.command_timeout_seconds,
@@ -360,12 +365,13 @@ impl DeliveryPlanRepository {
                     row.get::<_, String>(18)?,
                     row.get::<_, String>(19)?,
                     row.get::<_, String>(20)?,
-                    row.get::<_, i64>(21)?,
+                    row.get::<_, String>(21)?,
                     row.get::<_, i64>(22)?,
                     row.get::<_, i64>(23)?,
                     row.get::<_, i64>(24)?,
                     row.get::<_, i64>(25)?,
                     row.get::<_, i64>(26)?,
+                    row.get::<_, i64>(27)?,
                 ))
             })?;
             rows.map(|row| {
@@ -388,6 +394,7 @@ impl DeliveryPlanRepository {
                     violation_json,
                     retry_json,
                     human_json,
+                    verification_json,
                     evidence_json,
                     downstream_json,
                     boundary_json,
@@ -418,6 +425,7 @@ impl DeliveryPlanRepository {
                         violation_conditions: serde_json::from_str(&violation_json)?,
                         retry_policy: serde_json::from_str(&retry_json)?,
                         human_decision_points: serde_json::from_str(&human_json)?,
+                        verification_commands: serde_json::from_str(&verification_json)?,
                         evidence_required: serde_json::from_str(&evidence_json)?,
                         downstream_effects: serde_json::from_str(&downstream_json)?,
                         decision_boundary: serde_json::from_str::<DecisionBoundary>(

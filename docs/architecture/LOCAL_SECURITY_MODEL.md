@@ -41,6 +41,14 @@ Startup token handoff:
 - cap runtime and captured output;
 - record exit code and redacted output summaries.
 
+Verification runner MVP boundary:
+
+- verification commands must be exact, canonical entries in the user-confirmed Task Loop Contract registry;
+- the runner invokes executable plus argv directly, clears inherited environment variables, and uses a temporary isolated `HOME` and `TMPDIR`;
+- toolchain locations may be passed through from an explicit allowlist so installed local runtimes remain usable;
+- the runner currently has no OS-enforced host filesystem allowlist or network sandbox, so contract verification is limited to trusted personal-local projects;
+- do not describe this boundary as protection against malicious project scripts; stronger process isolation is required before the trust model expands.
+
 ## Secrets and Environment
 
 - never read `.env`, keys, token files, credential stores, or certificates without explicit per-action confirmation;

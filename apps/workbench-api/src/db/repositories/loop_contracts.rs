@@ -6,6 +6,7 @@ use crate::domain::loop_contract::{
     DecisionBoundary, ExecutionBudgets, LoopContract, LoopContractReview, LoopContractStatus,
     NewLoopContract, TaskLoopContractTerms,
 };
+use crate::verification::runner::VerificationCommand;
 
 use super::text;
 
@@ -99,6 +100,7 @@ impl LoopContractRepository {
                         AND json_type(retry_policy_json) = 'object'
                         AND retry_policy_json <> '{}'
                         AND json_array_length(human_decision_points_json) > 0
+                        AND json_array_length(verification_commands_json) > 0
                         AND json_array_length(evidence_required_json) > 0
                         AND json_array_length(downstream_effects_json) > 0
                         AND json_extract(decision_boundary_json, '$.allows_execution') = 1
@@ -116,6 +118,18 @@ impl LoopContractRepository {
                 |row| row.get::<_, bool>(0),
             )?;
             if !contract_is_ready {
+                return Err(DbError::ContractNotReady);
+            }
+            let verification_json = transaction.query_row(
+                "SELECT verification_commands_json FROM loop_contracts WHERE id = ?1",
+                params![contract_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )?;
+            let verification_commands: Vec<String> = serde_json::from_str(&verification_json)?;
+            if verification_commands
+                .iter()
+                .any(|command| !VerificationCommand::is_registered(command))
+            {
                 return Err(DbError::ContractNotReady);
             }
 
@@ -221,6 +235,24 @@ impl LoopContractRepository {
         })
     }
 
+    pub fn set_verification_commands(
+        &self,
+        contract_id: &LoopContractId,
+        commands: &[String],
+    ) -> Result<(), DbError> {
+        self.db.with_connection(|connection| {
+            let changed = connection.execute(
+                "UPDATE loop_contracts SET verification_commands_json = ?1
+                 WHERE id = ?2 AND status = 'draft'",
+                params![serde_json::to_string(commands)?, contract_id.as_str()],
+            )?;
+            if changed == 0 {
+                return Err(DbError::ContractNotReady);
+            }
+            Ok(())
+        })
+    }
+
     fn list_reviews(
         &self,
         predicate: &str,
@@ -234,12 +266,13 @@ impl LoopContractRepository {
                         c.allowed_actions_json, c.forbidden_actions_json,
                         c.success_criteria_json, c.stop_conditions_json,
                         c.violation_conditions_json, c.retry_policy_json,
-                        c.human_decision_points_json, c.evidence_required_json,
+                        c.human_decision_points_json, c.verification_commands_json,
+                        c.evidence_required_json,
                         c.downstream_effects_json, c.decision_boundary_json,
                         c.max_attempts, c.max_wall_clock_seconds,
                         c.no_progress_attempts, c.command_timeout_seconds,
                         c.max_output_bytes, c.max_agent_turns,
-                        c.status = 'confirmed'
+                        COALESCE(c.status = 'confirmed'
                           AND t.loop_contract_id = c.id
                           AND t.project_id = c.project_id
                           AND t.demand_id = c.demand_id
@@ -247,7 +280,8 @@ impl LoopContractRepository {
                           AND t.task_context_hash = c.task_context_hash
                           AND s.status = 'current'
                           AND s.demand_id = c.demand_id
-                          AND s.content_hash = c.source_snapshot_hash
+                          AND json_array_length(c.verification_commands_json) > 0
+                          AND s.content_hash = c.source_snapshot_hash, 0)
                  FROM loop_contracts c
                  JOIN internal_tasks t ON t.id = c.task_id
                  JOIN source_of_truth_snapshots s ON s.id = c.source_snapshot_id
@@ -278,13 +312,14 @@ impl LoopContractRepository {
                     row.get::<_, String>(18)?,
                     row.get::<_, String>(19)?,
                     row.get::<_, String>(20)?,
-                    row.get::<_, i64>(21)?,
+                    row.get::<_, String>(21)?,
                     row.get::<_, i64>(22)?,
                     row.get::<_, i64>(23)?,
                     row.get::<_, i64>(24)?,
                     row.get::<_, i64>(25)?,
                     row.get::<_, i64>(26)?,
-                    row.get::<_, bool>(27)?,
+                    row.get::<_, i64>(27)?,
+                    row.get::<_, bool>(28)?,
                 ))
             })?;
             rows.map(|row| {
@@ -307,6 +342,7 @@ impl LoopContractRepository {
                     violation_json,
                     retry_json,
                     human_json,
+                    verification_json,
                     evidence_json,
                     downstream_json,
                     boundary_json,
@@ -318,6 +354,7 @@ impl LoopContractRepository {
                     max_agent_turns,
                     execution_authorized,
                 ) = row?;
+                let verification_commands: Vec<String> = serde_json::from_str(&verification_json)?;
                 Ok(LoopContractReview {
                     id: LoopContractId::new(contract_id),
                     task_id: TaskId::new(task_id),
@@ -338,6 +375,7 @@ impl LoopContractRepository {
                         violation_conditions: serde_json::from_str(&violation_json)?,
                         retry_policy: serde_json::from_str(&retry_json)?,
                         human_decision_points: serde_json::from_str(&human_json)?,
+                        verification_commands: verification_commands.clone(),
                         evidence_required: serde_json::from_str(&evidence_json)?,
                         downstream_effects: serde_json::from_str(&downstream_json)?,
                         decision_boundary: serde_json::from_str::<DecisionBoundary>(
@@ -352,7 +390,10 @@ impl LoopContractRepository {
                             max_agent_turns,
                         },
                     },
-                    execution_authorized,
+                    execution_authorized: execution_authorized
+                        && verification_commands
+                            .iter()
+                            .all(|command| VerificationCommand::is_registered(command)),
                 })
             })
             .collect()
@@ -382,13 +423,14 @@ pub(super) fn insert_draft(
           source_snapshot_hash, task_context_hash, version, status, loop_type, goal,
           inputs_json, allowed_actions_json, forbidden_actions_json,
           success_criteria_json, stop_conditions_json, violation_conditions_json,
-          retry_policy_json, human_decision_points_json, evidence_required_json,
+          retry_policy_json, human_decision_points_json, verification_commands_json,
+          evidence_required_json,
           downstream_effects_json, decision_boundary_json, max_attempts,
           max_wall_clock_seconds, no_progress_attempts, command_timeout_seconds,
           max_output_bytes, max_agent_turns)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 'draft', ?8, ?9, ?10,
                  ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
-                 ?22, ?23, ?24, ?25, ?26)",
+                 ?22, ?23, ?24, ?25, ?26, ?27)",
         params![
             contract.id.as_str(),
             contract.project_id.as_str(),
@@ -407,6 +449,7 @@ pub(super) fn insert_draft(
             serde_json::to_string(&draft.violation_conditions)?,
             serde_json::to_string(&draft.retry_policy)?,
             serde_json::to_string(&draft.human_decision_points)?,
+            serde_json::to_string(&draft.verification_commands)?,
             serde_json::to_string(&draft.evidence_required)?,
             serde_json::to_string(&draft.downstream_effects)?,
             serde_json::to_string(&draft.decision_boundary)?,

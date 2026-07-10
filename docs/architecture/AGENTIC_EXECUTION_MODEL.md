@@ -78,7 +78,7 @@ It does not own contract confirmation, success declaration, retry policy, or hum
 
 ### Verification Runner
 
-The Verification Runner executes deterministic evidence checks defined by the contract. Agent statements such as "tests pass" are never evidence by themselves.
+The Verification Runner executes deterministic evidence checks defined by the confirmed contract. The coordinator supplies only exact Task Guard-authorized registry entries; the runner does not infer commands from maker-agent prose. Agent statements such as "tests pass" are never evidence by themselves. Frontend changes remain incomplete while browser verification is pending.
 
 ### Change Reviewer
 

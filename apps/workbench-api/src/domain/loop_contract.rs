@@ -25,6 +25,7 @@ pub struct ContractReadiness {
     pub has_violation_conditions: bool,
     pub has_retry_policy: bool,
     pub has_human_decision_points: bool,
+    pub has_verification_commands: bool,
     pub has_evidence_required: bool,
     pub has_downstream_effects: bool,
     pub has_decision_boundary: bool,
@@ -42,6 +43,7 @@ impl ContractReadiness {
             && self.has_violation_conditions
             && self.has_retry_policy
             && self.has_human_decision_points
+            && self.has_verification_commands
             && self.has_evidence_required
             && self.has_downstream_effects
             && self.has_decision_boundary
@@ -92,6 +94,7 @@ pub struct TaskLoopContractTerms {
     pub violation_conditions: Vec<String>,
     pub retry_policy: Value,
     pub human_decision_points: Vec<String>,
+    pub verification_commands: Vec<String>,
     pub evidence_required: Vec<String>,
     pub downstream_effects: Vec<String>,
     pub decision_boundary: DecisionBoundary,
@@ -152,6 +155,7 @@ impl TaskLoopContractTerms {
                 "Security, destructive recovery, publication, or deployment is required"
                     .to_string(),
             ],
+            verification_commands: vec!["cargo test".to_string()],
             evidence_required: vec![
                 "Verification command results".to_string(),
                 "Changed-file summary".to_string(),
@@ -229,6 +233,7 @@ pub struct NewLoopContract {
     pub violation_conditions: Vec<String>,
     pub retry_policy: Value,
     pub human_decision_points: Vec<String>,
+    pub verification_commands: Vec<String>,
     pub evidence_required: Vec<String>,
     pub downstream_effects: Vec<String>,
     pub decision_boundary: DecisionBoundary,
@@ -268,6 +273,7 @@ impl NewLoopContract {
             violation_conditions: terms.violation_conditions,
             retry_policy: terms.retry_policy,
             human_decision_points: terms.human_decision_points,
+            verification_commands: terms.verification_commands,
             evidence_required: terms.evidence_required,
             downstream_effects: terms.downstream_effects,
             decision_boundary: terms.decision_boundary,

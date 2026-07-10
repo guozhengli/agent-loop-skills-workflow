@@ -1277,6 +1277,11 @@ impl Fixture {
         let policies = SystemLoopPolicyRepository::new(db.clone());
         let acknowledgements = PolicyAcknowledgementRepository::new(db.clone());
         let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
         let project = projects.create("Demo", root.path()).unwrap();
         let demand = demands
             .create(&project.id, "Demand", "Build a local workbench")

@@ -172,7 +172,7 @@ fn render_contract(bundle: &ExecutionArtifactBundle, status: ContractProjectionS
         }
     };
     format!(
-        "# Task Loop Contract\n\n## Identity\n\n- Contract id: `{}`\n- Task id: `{}`\n- Status: `{}`\n- Loop type: `{}`\n\n## Goal\n\n{}\n\n## Inputs\n\n{}\n\n## Allowed Actions\n\n{}\n\n## Forbidden Actions\n\n{}\n\n## Success Criteria\n\n{}\n\n## Stop Conditions\n\n{}\n\n## Violation Conditions\n\n{}\n\n## Retry Policy\n\n```json\n{}\n```\n\n## Human Decision Points\n\n{}\n\n## Evidence Required\n\n{}\n\n## Downstream Effects\n\n{}\n\n## Decision Boundary\n\n- Allows execution after user confirmation: `{}`\n\n### Autonomous Decisions\n\n{}\n\n### Requires Human\n\n{}\n\n### Always Forbidden\n\n{}\n\n## Source of Truth Binding\n\n- Snapshot id: `{}`\n- Snapshot hash: `{}`\n- Task-context hash: `{}`\n\n## Execution Budgets\n\n- Max attempts: {}\n- Max wall-clock seconds: {}\n- No-progress attempts: {}\n- Command timeout seconds: {}\n- Max output bytes: {}\n- Max agent turns: {}\n\n## Confirmation Gate\n\n{}\n",
+        "# Task Loop Contract\n\n## Identity\n\n- Contract id: `{}`\n- Task id: `{}`\n- Status: `{}`\n- Loop type: `{}`\n\n## Goal\n\n{}\n\n## Inputs\n\n{}\n\n## Allowed Actions\n\n{}\n\n## Forbidden Actions\n\n{}\n\n## Success Criteria\n\n{}\n\n## Stop Conditions\n\n{}\n\n## Violation Conditions\n\n{}\n\n## Retry Policy\n\n```json\n{}\n```\n\n## Human Decision Points\n\n{}\n\n## Verification Commands\n\n{}\n\n## Evidence Required\n\n{}\n\n## Downstream Effects\n\n{}\n\n## Decision Boundary\n\n- Allows execution after user confirmation: `{}`\n\n### Autonomous Decisions\n\n{}\n\n### Requires Human\n\n{}\n\n### Always Forbidden\n\n{}\n\n## Source of Truth Binding\n\n- Snapshot id: `{}`\n- Snapshot hash: `{}`\n- Task-context hash: `{}`\n\n## Execution Budgets\n\n- Max attempts: {}\n- Max wall-clock seconds: {}\n- No-progress attempts: {}\n- Command timeout seconds: {}\n- Max output bytes: {}\n- Max agent turns: {}\n\n## Confirmation Gate\n\n{}\n",
         bundle.contract_id,
         bundle.task_id,
         status.as_str(),
@@ -186,6 +186,7 @@ fn render_contract(bundle: &ExecutionArtifactBundle, status: ContractProjectionS
         bullets(&contract.violation_conditions),
         serde_json::to_string_pretty(&contract.retry_policy).unwrap_or_else(|_| "{}".to_string()),
         bullets(&contract.human_decision_points),
+        bullets(&contract.verification_commands),
         bullets(&contract.evidence_required),
         bullets(&contract.downstream_effects),
         contract.decision_boundary.allows_execution,

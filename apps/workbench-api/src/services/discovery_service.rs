@@ -25,6 +25,7 @@ use crate::domain::policy::PolicyReference;
 use crate::domain::source_of_truth::SourceOfTruthSnapshot;
 use crate::domain::{demand::Demand, demand::DemandStatus};
 use crate::policies::demand_discovery::{bundled_policy, bundled_rules, PolicyLoadError};
+use crate::verification::runner::infer_verification_commands;
 
 #[derive(Clone)]
 pub struct DiscoveryService {
@@ -644,13 +645,19 @@ impl DiscoveryService {
         {
             return Err(DbError::DiscoveryGateNotSatisfied.into());
         }
-        let plan = self
-            .delivery_plans
-            .generate_contracts(&session, &confirmation.subject_hash)?;
         let project = self
             .demands
             .project_for_demand(&session.demand_id)?
             .ok_or(DiscoveryServiceError::Database(DbError::NotFound))?;
+        let verification_commands = infer_verification_commands(&project.root_path);
+        if verification_commands.is_empty() {
+            return Err(DbError::DiscoveryGateNotSatisfied.into());
+        }
+        let plan = self.delivery_plans.generate_contracts(
+            &session,
+            &confirmation.subject_hash,
+            &verification_commands,
+        )?;
         let bundles = self.delivery_plans.execution_artifacts(session_id)?;
         write_execution_artifacts(&project.root_path, &bundles)?;
         Ok(plan)

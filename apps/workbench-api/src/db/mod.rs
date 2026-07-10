@@ -27,6 +27,19 @@ impl Database {
     fn from_connection(connection: Connection) -> Result<Self, DbError> {
         connection.execute_batch(include_str!("../../migrations/0001_initial.sql"))?;
         connection.execute_batch(include_str!("../../migrations/0002_agentic_loop.sql"))?;
+        let has_verification_registry = connection.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM pragma_table_info('loop_contracts')
+               WHERE name = 'verification_commands_json'
+             )",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_verification_registry {
+            connection.execute_batch(include_str!(
+                "../../migrations/0003_verification_registry.sql"
+            ))?;
+        }
 
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
