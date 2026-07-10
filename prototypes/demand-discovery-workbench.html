@@ -1,0 +1,1250 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23131516'/%3E%3Cpath d='M9 9h6v14H9zm8 0h6v6h-6zm0 8h6v6h-6z' fill='%235dd39e'/%3E%3C/svg%3E">
+  <title>AI Loop Dev Workbench — Demand Discovery</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d0f10;
+      --sidebar: #121516;
+      --surface: #171a1c;
+      --surface-2: #1d2123;
+      --surface-3: #24292c;
+      --line: #303638;
+      --line-soft: #252a2c;
+      --text: #f1f3f2;
+      --muted: #9ca6a3;
+      --faint: #68716f;
+      --green: #5dd39e;
+      --green-bg: #17352a;
+      --amber: #e8bd62;
+      --amber-bg: #392f1c;
+      --red: #f17777;
+      --red-bg: #3b2022;
+      --blue: #73a9e6;
+      --blue-bg: #1d3044;
+      --white-button: #e7eae8;
+      --white-button-text: #151817;
+      --radius: 7px;
+      --sidebar-width: 248px;
+      --inspector-width: 376px;
+      font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      letter-spacing: 0;
+    }
+
+    button, input, textarea { font: inherit; letter-spacing: 0; }
+    button { color: inherit; }
+    button:focus-visible, input:focus-visible, textarea:focus-visible {
+      outline: 2px solid var(--blue);
+      outline-offset: 2px;
+    }
+
+    .app {
+      display: grid;
+      grid-template-columns: var(--sidebar-width) minmax(520px, 1fr) var(--inspector-width);
+      grid-template-rows: 46px minmax(0, 1fr);
+      width: 100vw;
+      height: 100vh;
+    }
+
+    .topbar {
+      grid-column: 1 / -1;
+      display: grid;
+      grid-template-columns: var(--sidebar-width) minmax(520px, 1fr) var(--inspector-width);
+      align-items: center;
+      border-bottom: 1px solid var(--line);
+      background: #101213;
+      min-width: 0;
+    }
+
+    .topbar-brand, .topbar-center, .topbar-actions {
+      min-width: 0;
+      height: 100%;
+      display: flex;
+      align-items: center;
+    }
+
+    .topbar-brand {
+      gap: 9px;
+      padding: 0 14px;
+      border-right: 1px solid var(--line);
+      font-weight: 650;
+    }
+
+    .brand-mark {
+      width: 22px;
+      height: 22px;
+      display: grid;
+      place-items: center;
+      border: 1px solid #4b5350;
+      border-radius: 6px;
+      color: var(--green);
+      font-weight: 800;
+      font-size: 11px;
+    }
+
+    .topbar-center {
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 16px;
+      border-right: 1px solid var(--line);
+    }
+
+    .breadcrumb {
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+    }
+
+    .breadcrumb strong {
+      color: var(--text);
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .topbar-actions {
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 0 12px;
+    }
+
+    .icon-btn, .text-btn, .primary-btn, .secondary-btn, .seg-btn {
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--surface-2);
+      cursor: pointer;
+    }
+
+    .icon-btn {
+      width: 30px;
+      height: 30px;
+      display: grid;
+      place-items: center;
+      padding: 0;
+      color: var(--muted);
+    }
+
+    .icon-btn:hover, .text-btn:hover, .secondary-btn:hover, .seg-btn:hover {
+      background: var(--surface-3);
+      color: var(--text);
+    }
+
+    .text-btn, .secondary-btn, .primary-btn {
+      min-height: 30px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      padding: 0 10px;
+    }
+
+    .primary-btn {
+      border-color: var(--white-button);
+      background: var(--white-button);
+      color: var(--white-button-text);
+      font-weight: 650;
+    }
+
+    .primary-btn:hover { background: #fff; }
+    .primary-btn:disabled, .secondary-btn:disabled {
+      cursor: not-allowed;
+      opacity: .42;
+    }
+
+    .sidebar {
+      grid-column: 1;
+      grid-row: 2;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      border-right: 1px solid var(--line);
+      background: var(--sidebar);
+    }
+
+    .sidebar-scroll {
+      min-height: 0;
+      overflow-y: auto;
+      padding: 10px;
+    }
+
+    .section-label {
+      margin: 12px 8px 7px;
+      color: var(--faint);
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+
+    .project-row, .nav-row, .demand-row {
+      width: 100%;
+      min-height: 34px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 7px 8px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted);
+      text-align: left;
+      cursor: pointer;
+    }
+
+    .project-row:hover, .nav-row:hover, .demand-row:hover { background: var(--surface-2); color: var(--text); }
+    .project-row.active, .nav-row.active { background: var(--surface-3); color: var(--text); }
+
+    .project-icon {
+      width: 24px;
+      height: 24px;
+      display: grid;
+      flex: 0 0 auto;
+      place-items: center;
+      border-radius: 5px;
+      background: #22352e;
+      color: var(--green);
+      font-size: 11px;
+      font-weight: 750;
+    }
+
+    .row-copy { min-width: 0; flex: 1; }
+    .row-title { display: block; color: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .row-sub { display: block; margin-top: 2px; color: var(--faint); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      flex: 0 0 auto;
+      border-radius: 50%;
+      background: var(--faint);
+    }
+    .status-dot.running { background: var(--green); box-shadow: 0 0 0 3px rgba(93, 211, 158, .12); }
+    .status-dot.waiting { background: var(--amber); }
+
+    .sidebar-footer {
+      margin-top: auto;
+      padding: 10px;
+      border-top: 1px solid var(--line);
+    }
+
+    .permission-chip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px;
+      border: 1px solid var(--line-soft);
+      border-radius: 6px;
+      background: #151819;
+    }
+
+    .permission-copy strong { display: block; font-size: 11px; }
+    .permission-copy span { display: block; margin-top: 3px; color: var(--faint); font-size: 10px; }
+    .lock-mark { color: var(--amber); font-size: 14px; }
+
+    .workspace {
+      grid-column: 2;
+      grid-row: 2;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+    }
+
+    .stagebar {
+      height: 46px;
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--line-soft);
+      overflow-x: auto;
+    }
+
+    .stage {
+      min-width: 108px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding-right: 10px;
+      color: var(--faint);
+      white-space: nowrap;
+    }
+
+    .stage + .stage::before {
+      content: "›";
+      margin-right: 3px;
+      color: #4b5250;
+    }
+
+    .stage-num {
+      width: 19px;
+      height: 19px;
+      display: grid;
+      place-items: center;
+      border: 1px solid var(--line);
+      border-radius: 50%;
+      font-size: 10px;
+    }
+
+    .stage.complete { color: var(--green); }
+    .stage.current { color: var(--text); }
+    .stage.complete .stage-num { border-color: var(--green); background: var(--green-bg); }
+    .stage.current .stage-num { border-color: var(--amber); background: var(--amber-bg); color: var(--amber); }
+
+    .workspace-body {
+      min-height: 0;
+      flex: 1;
+      display: grid;
+      grid-template-columns: 232px minmax(0, 1fr);
+    }
+
+    .domain-panel {
+      min-height: 0;
+      overflow-y: auto;
+      border-right: 1px solid var(--line-soft);
+      background: #101213;
+      padding: 10px 8px 14px;
+    }
+
+    .policy-summary {
+      margin: 0 3px 10px;
+      padding: 10px;
+      border: 1px solid #3a423f;
+      border-radius: 6px;
+      background: #161a19;
+    }
+
+    .policy-summary-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .policy-id { min-width: 0; color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .verified { color: var(--green); font-size: 10px; font-weight: 700; }
+    .policy-summary p { margin: 7px 0 0; color: var(--muted); font-size: 11px; line-height: 1.45; }
+
+    .domain-row {
+      width: 100%;
+      min-height: 38px;
+      display: grid;
+      grid-template-columns: 19px minmax(0, 1fr) 16px;
+      align-items: center;
+      gap: 7px;
+      margin: 2px 0;
+      padding: 6px 7px;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      text-align: left;
+      cursor: pointer;
+      color: var(--muted);
+    }
+
+    .domain-row:hover { background: var(--surface-2); color: var(--text); }
+    .domain-row.active { border-color: var(--line); background: var(--surface-2); color: var(--text); }
+
+    .domain-index { color: var(--faint); font-size: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .domain-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .domain-state {
+      width: 14px;
+      height: 14px;
+      display: grid;
+      place-items: center;
+      border: 1px solid var(--line);
+      border-radius: 50%;
+      color: var(--faint);
+      font-size: 9px;
+    }
+    .domain-state.confirmed { border-color: var(--green); background: var(--green-bg); color: var(--green); }
+    .domain-state.review { border-color: var(--amber); background: var(--amber-bg); color: var(--amber); }
+    .domain-state.blocked { border-color: var(--red); background: var(--red-bg); color: var(--red); }
+
+    .conversation {
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .conversation-head {
+      min-height: 67px;
+      flex: 0 0 auto;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 13px 18px 12px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+
+    .conversation-title { min-width: 0; }
+    .conversation-title h1 { margin: 0; font-size: 16px; font-weight: 650; }
+    .conversation-title p { margin: 5px 0 0; color: var(--muted); line-height: 1.35; }
+
+    .authority-badge {
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 7px;
+      border: 1px solid #50452c;
+      border-radius: 5px;
+      background: var(--amber-bg);
+      color: var(--amber);
+      font-size: 10px;
+      font-weight: 700;
+    }
+
+    .messages {
+      min-height: 0;
+      flex: 1;
+      overflow-y: auto;
+      padding: 19px clamp(20px, 5vw, 64px) 24px;
+    }
+
+    .message {
+      max-width: 760px;
+      margin: 0 auto 18px;
+    }
+
+    .message-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 7px;
+      color: var(--faint);
+      font-size: 10px;
+    }
+
+    .avatar {
+      width: 20px;
+      height: 20px;
+      display: grid;
+      place-items: center;
+      border-radius: 5px;
+      background: var(--surface-3);
+      color: var(--text);
+      font-size: 10px;
+      font-weight: 750;
+    }
+    .avatar.ai { background: #20362e; color: var(--green); }
+
+    .message-body {
+      padding-left: 28px;
+      color: #d8dddb;
+      line-height: 1.65;
+    }
+
+    .message-body p { margin: 0 0 9px; }
+
+    .question-card {
+      margin-top: 11px;
+      padding: 13px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+    }
+
+    .question-label {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      color: var(--amber);
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+
+    .question-card h2 { margin: 8px 0 5px; font-size: 14px; font-weight: 650; line-height: 1.45; }
+    .question-card > p { margin: 0; color: var(--muted); font-size: 12px; }
+
+    .option-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 7px;
+      margin-top: 12px;
+    }
+
+    .option-btn {
+      min-height: 52px;
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 9px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: #141718;
+      color: var(--muted);
+      text-align: left;
+      cursor: pointer;
+    }
+
+    .option-btn:hover { border-color: #505958; color: var(--text); }
+    .option-btn.selected { border-color: var(--blue); background: var(--blue-bg); color: var(--text); }
+    .option-letter {
+      width: 20px;
+      height: 20px;
+      display: grid;
+      flex: 0 0 auto;
+      place-items: center;
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      color: var(--faint);
+      font-size: 10px;
+      font-weight: 700;
+    }
+    .option-btn.selected .option-letter { border-color: var(--blue); color: var(--blue); }
+    .option-copy strong { display: block; color: inherit; font-size: 11px; }
+    .option-copy span { display: block; margin-top: 3px; color: var(--faint); font-size: 10px; line-height: 1.35; }
+
+    .draft-update {
+      margin-top: 12px;
+      padding: 10px;
+      border-left: 2px solid var(--green);
+      background: #131a17;
+      color: var(--muted);
+      font-size: 11px;
+    }
+    .draft-update strong { color: var(--green); }
+
+    .composer {
+      flex: 0 0 auto;
+      padding: 12px clamp(20px, 5vw, 64px) 15px;
+      border-top: 1px solid var(--line-soft);
+      background: #0f1112;
+    }
+
+    .composer-box {
+      max-width: 760px;
+      margin: 0 auto;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface);
+      overflow: hidden;
+    }
+
+    .composer textarea {
+      width: 100%;
+      min-height: 66px;
+      max-height: 130px;
+      resize: vertical;
+      border: 0;
+      padding: 11px 12px;
+      background: transparent;
+      color: var(--text);
+      outline: 0;
+    }
+
+    .composer textarea::placeholder { color: var(--faint); }
+
+    .composer-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px;
+      border-top: 1px solid var(--line-soft);
+    }
+
+    .composer-tools { display: flex; align-items: center; gap: 5px; }
+    .composer-hint { color: var(--faint); font-size: 10px; }
+
+    .inspector {
+      grid-column: 3;
+      grid-row: 2;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      border-left: 1px solid var(--line);
+      background: var(--sidebar);
+    }
+
+    .inspector-tabs {
+      height: 43px;
+      flex: 0 0 auto;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      padding: 5px;
+      border-bottom: 1px solid var(--line-soft);
+      gap: 4px;
+    }
+
+    .seg-btn {
+      border-color: transparent;
+      background: transparent;
+      color: var(--faint);
+      font-size: 11px;
+    }
+    .seg-btn.active { border-color: var(--line); background: var(--surface-2); color: var(--text); }
+
+    .inspector-content {
+      min-height: 0;
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px;
+    }
+
+    .inspect-view { display: none; }
+    .inspect-view.active { display: block; }
+
+    .panel-section {
+      margin-bottom: 15px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+    .panel-section:last-child { border-bottom: 0; }
+    .panel-section h2 { margin: 0 0 9px; font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--faint); }
+
+    .readiness-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 9px;
+    }
+    .readiness-head strong { font-size: 12px; }
+    .readiness-head span { color: var(--amber); font-size: 11px; }
+
+    .readiness-bar {
+      height: 5px;
+      display: flex;
+      gap: 2px;
+      margin-bottom: 9px;
+    }
+    .readiness-bar span { flex: 1; border-radius: 2px; background: var(--surface-3); }
+    .readiness-bar span.done { background: var(--green); }
+    .readiness-bar span.current { background: var(--amber); }
+
+    .readiness-note { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.45; }
+
+    .file-list { display: flex; flex-direction: column; gap: 3px; }
+    .file-row {
+      width: 100%;
+      min-height: 32px;
+      display: grid;
+      grid-template-columns: 18px minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 7px;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--muted);
+      text-align: left;
+      cursor: pointer;
+    }
+    .file-row:hover { background: var(--surface-2); color: var(--text); }
+    .file-row.active { border-color: var(--line); background: var(--surface-2); color: var(--text); }
+    .file-icon { color: var(--faint); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; }
+    .file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file-state { color: var(--green); font-size: 9px; }
+    .file-state.draft { color: var(--amber); }
+
+    .doc-preview {
+      margin-top: 10px;
+      padding: 11px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: #111415;
+      min-height: 170px;
+    }
+    .doc-preview h3 { margin: 0 0 9px; font-size: 13px; }
+    .doc-preview h4 { margin: 12px 0 5px; color: var(--muted); font-size: 10px; text-transform: uppercase; }
+    .doc-preview p, .doc-preview li { color: #b7bfbc; font-size: 11px; line-height: 1.5; }
+    .doc-preview ul { margin: 5px 0; padding-left: 17px; }
+
+    .gate-list { display: flex; flex-direction: column; gap: 7px; }
+    .gate-row {
+      display: grid;
+      grid-template-columns: 22px minmax(0, 1fr) auto;
+      gap: 8px;
+      align-items: center;
+      padding: 8px;
+      border: 1px solid var(--line-soft);
+      border-radius: 6px;
+      background: #151819;
+    }
+    .gate-num {
+      width: 22px;
+      height: 22px;
+      display: grid;
+      place-items: center;
+      border: 1px solid var(--line);
+      border-radius: 50%;
+      color: var(--faint);
+      font-size: 9px;
+    }
+    .gate-row.done .gate-num { border-color: var(--green); background: var(--green-bg); color: var(--green); }
+    .gate-row.current .gate-num { border-color: var(--amber); background: var(--amber-bg); color: var(--amber); }
+    .gate-copy strong { display: block; font-size: 11px; }
+    .gate-copy span { display: block; margin-top: 3px; color: var(--faint); font-size: 10px; }
+    .gate-status { color: var(--faint); font-size: 9px; }
+    .gate-row.done .gate-status { color: var(--green); }
+    .gate-row.current .gate-status { color: var(--amber); }
+
+    .execution-lock {
+      padding: 10px;
+      border: 1px solid #4b3d24;
+      border-radius: 6px;
+      background: var(--amber-bg);
+    }
+    .execution-lock strong { display: flex; align-items: center; gap: 7px; color: var(--amber); font-size: 11px; }
+    .execution-lock p { margin: 6px 0 0; color: #c9b98f; font-size: 10px; line-height: 1.45; }
+
+    .policy-table { width: 100%; border-collapse: collapse; }
+    .policy-table td { padding: 7px 0; border-bottom: 1px solid var(--line-soft); vertical-align: top; font-size: 10px; }
+    .policy-table td:first-child { width: 102px; color: var(--faint); }
+    .policy-table td:last-child { color: var(--muted); }
+
+    .operation-list { display: flex; flex-wrap: wrap; gap: 5px; }
+    .op-chip {
+      padding: 4px 6px;
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      color: var(--muted);
+      font-size: 9px;
+    }
+    .op-chip.allow { border-color: #2f5545; color: var(--green); }
+    .op-chip.forbid { border-color: #5d3336; color: var(--red); }
+
+    .board-summary { display: grid; gap: 8px; }
+    .story-mini {
+      padding: 10px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: #151819;
+    }
+    .story-mini-head { display: flex; justify-content: space-between; gap: 8px; }
+    .story-mini strong { font-size: 11px; }
+    .story-mini span { color: var(--faint); font-size: 9px; }
+    .task-strip { display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px; margin-top: 9px; }
+    .task-strip i { display: block; height: 4px; border-radius: 2px; background: var(--surface-3); }
+    .task-strip i.done { background: var(--green); }
+    .task-strip i.wait { background: var(--amber); }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: rgba(4, 5, 5, .72);
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: min(620px, 96vw);
+      max-height: 82vh;
+      display: flex;
+      flex-direction: column;
+      border: 1px solid #464e4b;
+      border-radius: 8px;
+      background: var(--surface);
+      box-shadow: 0 24px 80px rgba(0,0,0,.55);
+    }
+    .modal-head, .modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; }
+    .modal-head { border-bottom: 1px solid var(--line); }
+    .modal-head h2 { margin: 0; font-size: 14px; }
+    .modal-body { min-height: 0; overflow-y: auto; padding: 14px; }
+    .modal-foot { border-top: 1px solid var(--line); }
+    .modal-body p { color: var(--muted); line-height: 1.55; }
+
+    .toast {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      z-index: 80;
+      max-width: 340px;
+      display: none;
+      padding: 10px 12px;
+      border: 1px solid #416353;
+      border-radius: 6px;
+      background: #183128;
+      color: #bcead5;
+      box-shadow: 0 14px 40px rgba(0,0,0,.35);
+      font-size: 11px;
+    }
+    .toast.show { display: block; }
+
+    @media (max-width: 1150px) {
+      :root { --sidebar-width: 216px; --inspector-width: 330px; }
+      .workspace-body { grid-template-columns: 205px minmax(0, 1fr); }
+      .option-grid { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 880px) {
+      body { overflow: auto; }
+      .app { display: block; height: auto; min-height: 100vh; }
+      .topbar { position: sticky; top: 0; z-index: 20; display: flex; height: 46px; }
+      .topbar-brand { border-right: 0; }
+      .topbar-center { flex: 1; border-right: 0; }
+      .topbar-actions { display: none; }
+      .sidebar { display: none; }
+      .workspace { min-height: calc(100vh - 46px); }
+      .workspace-body { display: block; }
+      .domain-panel { display: flex; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: 7px; }
+      .policy-summary { min-width: 210px; margin: 0 5px 0 0; }
+      .domain-row { min-width: 150px; }
+      .inspector { min-height: 620px; border-left: 0; border-top: 1px solid var(--line); }
+      .messages, .composer { padding-left: 14px; padding-right: 14px; }
+      .stagebar { padding-left: 10px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="topbar-brand">
+        <span class="brand-mark">AL</span>
+        <span>Loop Workbench</span>
+      </div>
+      <div class="topbar-center">
+        <div class="breadcrumb"><span>Projects</span><span>/</span><strong>Habit Atlas</strong><span>/</span><span>DEMAND-0001</span></div>
+        <button class="text-btn" type="button" onclick="openPolicy()" title="查看固定 Discovery Contract">Policy v1.0.0</button>
+      </div>
+      <div class="topbar-actions">
+        <button class="icon-btn" type="button" title="搜索">⌕</button>
+        <button class="icon-btn" type="button" title="通知">◉</button>
+        <button class="icon-btn" type="button" title="设置">⚙</button>
+      </div>
+    </header>
+
+    <aside class="sidebar" aria-label="项目导航">
+      <div class="sidebar-scroll">
+        <div class="section-label">Projects</div>
+        <button class="project-row active" type="button">
+          <span class="project-icon">HA</span>
+          <span class="row-copy"><span class="row-title">Habit Atlas</span><span class="row-sub">Local · React / Rust</span></span>
+          <span class="status-dot running" title="Discovery running"></span>
+        </button>
+        <button class="project-row" type="button">
+          <span class="project-icon" style="background:#302b42;color:#b8a8e6">NB</span>
+          <span class="row-copy"><span class="row-title">Notes Bridge</span><span class="row-sub">Backlog · 2 demands</span></span>
+        </button>
+
+        <div class="section-label">Current project</div>
+        <button class="nav-row active" type="button" onclick="showWorkspace('discovery')"><span>◫</span><span class="row-copy"><span class="row-title">Demand Discovery</span><span class="row-sub">4 confirmed · 2 review</span></span></button>
+        <button class="nav-row" type="button" onclick="showWorkspace('board')"><span>▦</span><span class="row-copy"><span class="row-title">Engineering Board</span><span class="row-sub">Locked until plan confirmed</span></span></button>
+        <button class="nav-row" type="button" onclick="showInspector('source')"><span>≡</span><span class="row-copy"><span class="row-title">Source of Truth</span><span class="row-sub">7 draft files</span></span></button>
+        <button class="nav-row" type="button" onclick="showInspector('gates')"><span>✓</span><span class="row-copy"><span class="row-title">Confirmations</span><span class="row-sub">2 / 5 confirmed</span></span></button>
+        <button class="nav-row" type="button"><span>◇</span><span class="row-copy"><span class="row-title">Decisions</span><span class="row-sub">1 open</span></span></button>
+
+        <div class="section-label">Demands</div>
+        <button class="demand-row" type="button">
+          <span class="status-dot running"></span>
+          <span class="row-copy"><span class="row-title">Personal habit tracker</span><span class="row-sub">Discovering · current</span></span>
+        </button>
+        <button class="demand-row" type="button">
+          <span class="status-dot waiting"></span>
+          <span class="row-copy"><span class="row-title">Calendar integration</span><span class="row-sub">Backlog</span></span>
+        </button>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="permission-chip">
+          <div class="permission-copy"><strong>Planning authority</strong><span>Project execution disabled</span></div>
+          <span class="lock-mark">▣</span>
+        </div>
+      </div>
+    </aside>
+
+    <main class="workspace" id="discoveryWorkspace">
+      <div class="stagebar" aria-label="Discovery checkpoints">
+        <div class="stage complete"><span class="stage-num">✓</span><span>Policy</span></div>
+        <div class="stage complete"><span class="stage-num">✓</span><span>Scope</span></div>
+        <div class="stage current"><span class="stage-num">3</span><span>Design</span></div>
+        <div class="stage"><span class="stage-num">4</span><span>Freeze</span></div>
+        <div class="stage"><span class="stage-num">5</span><span>Delivery plan</span></div>
+        <div class="stage"><span class="stage-num">6</span><span>Task contract</span></div>
+      </div>
+
+      <div class="workspace-body">
+        <nav class="domain-panel" aria-label="固定访谈领域">
+          <div class="policy-summary">
+            <div class="policy-summary-top"><span class="policy-id">system.demand-discovery@1</span><span class="verified">ACK</span></div>
+            <p>11 个领域必须全部确认、说明不适用，或进入阻塞决策。</p>
+          </div>
+          <div id="domainList"></div>
+        </nav>
+
+        <section class="conversation">
+          <div class="conversation-head">
+            <div class="conversation-title">
+              <h1 id="domainTitle">Architecture</h1>
+              <p id="domainSubtitle">确认系统边界、数据所有权、接口与失败处理。</p>
+            </div>
+            <span class="authority-badge">▣ Planning only</span>
+          </div>
+
+          <div class="messages" id="messages">
+            <div class="message">
+              <div class="message-meta"><span class="avatar">U</span><span>You · 10:42</span></div>
+              <div class="message-body"><p>我想做一个给自己用的习惯追踪工具。每天能快速打卡，看一周趋势，不想做社交，也不想把它搞得很复杂。</p></div>
+            </div>
+
+            <div class="message">
+              <div class="message-meta"><span class="avatar ai">AI</span><span>Discovery Agent · fixed policy</span></div>
+              <div class="message-body">
+                <p>产品目标和 MVP 范围已经确认：个人本地使用、快速打卡、周趋势、无社交。现在需要锁定数据与模块边界，否则后续 Task Loop 会自行猜测持久化方式。</p>
+                <div class="question-card">
+                  <div class="question-label"><span>◆</span><span id="questionDomain">Architecture · focused question 1 / 3</span></div>
+                  <h2 id="questionText">第一版的习惯数据应该只保存在本机，还是需要为未来同步预留服务端边界？</h2>
+                  <p id="questionReason">这个决定会影响 API、数据模型、测试范围以及任务拆分。</p>
+                  <div class="option-grid" id="optionGrid"></div>
+                  <div class="draft-update" id="draftUpdate"><strong>Draft impact</strong> · 选择后将更新 ARCHITECTURE.md、TEST_PLAN.md 和 DECISION_BOUNDARY.md。</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="composer">
+            <div class="composer-box">
+              <textarea id="answerInput" placeholder="补充你的判断、约束或希望 AI 代为决策的范围…"></textarea>
+              <div class="composer-actions">
+                <div class="composer-tools">
+                  <button class="icon-btn" type="button" title="附加文件">＋</button>
+                  <button class="icon-btn" type="button" title="引用项目文件">#</button>
+                  <span class="composer-hint">本轮只写 .ai-dev 草稿</span>
+                </div>
+                <button class="primary-btn" type="button" onclick="submitAnswer()">回答并更新草稿 <span>↵</span></button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <main class="workspace" id="boardWorkspace" style="display:none">
+      <div class="stagebar">
+        <div class="stage complete"><span class="stage-num">✓</span><span>Discovery</span></div>
+        <div class="stage current"><span class="stage-num">2</span><span>Plan review</span></div>
+        <div class="stage"><span class="stage-num">3</span><span>Task contracts</span></div>
+        <div class="stage"><span class="stage-num">4</span><span>Execution</span></div>
+        <div class="stage"><span class="stage-num">5</span><span>Acceptance</span></div>
+      </div>
+      <div style="padding:22px;overflow:auto;min-height:0">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:20px">
+          <div><h1 style="margin:0;font-size:18px">Engineering Board</h1><p style="margin:6px 0 0;color:var(--muted)">Generated from SOT-0001 · plan awaiting confirmation</p></div>
+          <button class="primary-btn" type="button" disabled>Start task loop</button>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(3,minmax(220px,1fr));gap:12px;min-width:760px">
+          <section>
+            <div class="section-label" style="margin-left:0">Story 1 · Core tracking</div>
+            <div class="story-mini"><div class="story-mini-head"><strong>TASK-001 · Habit model</strong><span>Awaiting contract</span></div><p style="color:var(--muted);font-size:11px;line-height:1.5">Define habit, check-in and weekly aggregation model.</p><div class="task-strip"><i class="done"></i><i class="wait"></i><i></i><i></i><i></i></div></div>
+            <div class="story-mini" style="margin-top:8px"><div class="story-mini-head"><strong>TASK-002 · Local persistence</strong><span>Draft</span></div><p style="color:var(--muted);font-size:11px;line-height:1.5">SQLite repository and migration boundary.</p><div class="task-strip"><i></i><i></i><i></i><i></i><i></i></div></div>
+          </section>
+          <section>
+            <div class="section-label" style="margin-left:0">Story 2 · Daily check-in</div>
+            <div class="story-mini"><div class="story-mini-head"><strong>TASK-003 · Today view</strong><span>Blocked by TASK-001</span></div><p style="color:var(--muted);font-size:11px;line-height:1.5">Fast check-in, undo and empty states.</p><div class="task-strip"><i></i><i></i><i></i><i></i><i></i></div></div>
+          </section>
+          <section>
+            <div class="section-label" style="margin-left:0">Story 3 · Weekly trend</div>
+            <div class="story-mini"><div class="story-mini-head"><strong>TASK-004 · Trend summary</strong><span>Draft</span></div><p style="color:var(--muted);font-size:11px;line-height:1.5">Seven-day completion view with browser evidence.</p><div class="task-strip"><i></i><i></i><i></i><i></i><i></i></div></div>
+          </section>
+        </div>
+        <div class="execution-lock" style="margin-top:18px"><strong>▣ Execution locked</strong><p>Delivery plan and TASK-001 Loop Contract must be separately confirmed before Codex can modify project files or run commands.</p></div>
+      </div>
+    </main>
+
+    <aside class="inspector" aria-label="Source of Truth 和确认状态">
+      <div class="inspector-tabs">
+        <button class="seg-btn active" type="button" data-tab="source" onclick="showInspector('source')">Source</button>
+        <button class="seg-btn" type="button" data-tab="gates" onclick="showInspector('gates')">Gates</button>
+        <button class="seg-btn" type="button" data-tab="policy" onclick="showInspector('policy')">Policy</button>
+      </div>
+
+      <div class="inspector-content">
+        <div class="inspect-view active" id="view-source">
+          <section class="panel-section">
+            <div class="readiness-head"><strong>Discovery readiness</strong><span id="readinessText">6 / 11 resolved</span></div>
+            <div class="readiness-bar" id="readinessBar"></div>
+            <p class="readiness-note">硬门禁：所有领域必须解决，关键假设必须清零，文件必须通过交叉一致性检查。</p>
+          </section>
+          <section class="panel-section">
+            <h2>Source of Truth draft</h2>
+            <div class="file-list" id="fileList"></div>
+            <div class="doc-preview" id="docPreview"></div>
+          </section>
+          <section class="panel-section">
+            <div class="execution-lock"><strong>▣ Project execution disabled</strong><p>当前 authority 为 planning_read + planning_write。冻结、Task Contract 与项目执行都需要用户单独确认。</p></div>
+          </section>
+        </div>
+
+        <div class="inspect-view" id="view-gates">
+          <section class="panel-section">
+            <h2>Required confirmations</h2>
+            <div class="gate-list">
+              <div class="gate-row done"><span class="gate-num">✓</span><span class="gate-copy"><strong>Policy acknowledgement</strong><span>v1.0.0 · hash 42f8…91ad</span></span><span class="gate-status">Confirmed</span></div>
+              <div class="gate-row done"><span class="gate-num">✓</span><span class="gate-copy"><strong>Scope confirmation</strong><span>MVP and non-goals locked</span></span><span class="gate-status">Confirmed</span></div>
+              <div class="gate-row current"><span class="gate-num">3</span><span class="gate-copy"><strong>Design confirmation</strong><span>Architecture and UI still open</span></span><span class="gate-status">In review</span></div>
+              <div class="gate-row"><span class="gate-num">4</span><span class="gate-copy"><strong>Source freeze</strong><span>Requires all readiness gates</span></span><span class="gate-status">Locked</span></div>
+              <div class="gate-row"><span class="gate-num">5</span><span class="gate-copy"><strong>Delivery plan</strong><span>Generated after freeze</span></span><span class="gate-status">Locked</span></div>
+            </div>
+          </section>
+          <section class="panel-section">
+            <h2>Open decision</h2>
+            <div class="story-mini"><div class="story-mini-head"><strong>DECISION-0003</strong><span style="color:var(--amber)">Architecture</span></div><p style="color:var(--muted);font-size:11px;line-height:1.5">Local-only persistence or reserve sync boundary?</p></div>
+          </section>
+          <button class="primary-btn" type="button" style="width:100%" disabled>Confirm design checkpoint</button>
+        </div>
+
+        <div class="inspect-view" id="view-policy">
+          <section class="panel-section">
+            <h2>System Loop Contract</h2>
+            <table class="policy-table">
+              <tr><td>Policy</td><td>system.demand-discovery</td></tr>
+              <tr><td>Version</td><td>1.0.0</td></tr>
+              <tr><td>Authority</td><td>planning_read + planning_write</td></tr>
+              <tr><td>Execution</td><td style="color:var(--red)">Forbidden</td></tr>
+              <tr><td>Required</td><td>11 domains · 5 checkpoints · 7 Source files</td></tr>
+              <tr><td>No progress</td><td>3 focused attempts / 3 interactions</td></tr>
+            </table>
+          </section>
+          <section class="panel-section">
+            <h2>Allowed operations</h2>
+            <div class="operation-list"><span class="op-chip allow">read context</span><span class="op-chip allow">ask questions</span><span class="op-chip allow">write .ai-dev drafts</span><span class="op-chip allow">validate artifacts</span><span class="op-chip allow">generate task drafts</span></div>
+          </section>
+          <section class="panel-section">
+            <h2>Forbidden operations</h2>
+            <div class="operation-list"><span class="op-chip forbid">write product files</span><span class="op-chip forbid">run commands</span><span class="op-chip forbid">read secrets</span><span class="op-chip forbid">confirm for user</span><span class="op-chip forbid">expand scope</span></div>
+          </section>
+          <button class="secondary-btn" type="button" style="width:100%" onclick="openPolicy()">Open full contract</button>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <div class="modal-backdrop" id="policyModal" role="dialog" aria-modal="true" aria-label="Demand Discovery Loop Contract">
+    <div class="modal">
+      <div class="modal-head"><h2>Demand Discovery Loop Contract v1</h2><button class="icon-btn" type="button" onclick="closePolicy()" title="关闭">×</button></div>
+      <div class="modal-body">
+        <div class="execution-lock"><strong>Fixed product policy</strong><p>单个 demand 不能修改必谈领域、产出文件、确认门、禁止动作或完成条件。</p></div>
+        <table class="policy-table" style="margin-top:12px">
+          <tr><td>Goal</td><td>把模糊需求变成可由后续 Task Loop 清晰实现和验证的执行包。</td></tr>
+          <tr><td>Success</td><td>所有 readiness gate 通过、五个确认记录存在、不可变 snapshot 与 hash 已生成、任务计划绑定同一 snapshot。</td></tr>
+          <tr><td>Writes</td><td>仅限当前 demand 的 `.ai-dev` 草稿、审计和快照文件。</td></tr>
+          <tr><td>Always stops</td><td>安全或权限决策、关键领域阻塞、三轮无进展、范围需要拆分、任何 policy violation。</td></tr>
+        </table>
+        <h3 style="font-size:12px;margin:17px 0 8px">Required domains</h3>
+        <div class="operation-list" id="modalDomains"></div>
+        <h3 style="font-size:12px;margin:17px 0 8px">Required files</h3>
+        <div class="operation-list"><span class="op-chip">PROJECT_SOURCE_OF_TRUTH.md</span><span class="op-chip">PRD.md</span><span class="op-chip">ARCHITECTURE.md</span><span class="op-chip">UI_SPEC.md</span><span class="op-chip">TEST_PLAN.md</span><span class="op-chip">ACCEPTANCE.md</span><span class="op-chip">DECISION_BOUNDARY.md</span></div>
+      </div>
+      <div class="modal-foot"><span style="color:var(--faint);font-size:10px">Acknowledged · 2026-07-10 10:31</span><button class="primary-btn" type="button" onclick="closePolicy()">Close</button></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const domains = [
+      { name: 'Product intent', zh: '产品目标', state: 'confirmed', subtitle: '问题、用户、目标结果与成功信号。' },
+      { name: 'Scope', zh: '范围与非目标', state: 'confirmed', subtitle: 'MVP 包含、排除与未来事项。' },
+      { name: 'User flows', zh: '用户流程', state: 'confirmed', subtitle: '主流程、空状态、错误与恢复。' },
+      { name: 'Functional requirements', zh: '功能需求', state: 'confirmed', subtitle: '输入、输出、状态迁移与边界情况。' },
+      { name: 'Architecture', zh: '架构', state: 'review', subtitle: '系统边界、数据所有权、接口与失败处理。' },
+      { name: 'UI / UX', zh: 'UI / UX', state: 'review', subtitle: '页面、导航、交互状态、响应式与可访问性。' },
+      { name: 'Testing', zh: '测试与证据', state: 'pending', subtitle: '单测、集成、E2E、浏览器与验收证据。' },
+      { name: 'Security & permissions', zh: '安全与权限', state: 'pending', subtitle: '秘密、文件范围、网络、依赖与破坏性操作。' },
+      { name: 'Execution boundary', zh: '执行边界', state: 'pending', subtitle: 'AI 自决策、用户决策、重试与失败阈值。' },
+      { name: 'Delivery plan', zh: '交付计划', state: 'pending', subtitle: 'Stories、tasks、依赖、顺序与完成定义。' },
+      { name: 'Risks & assumptions', zh: '风险与假设', state: 'pending', subtitle: '未确认事实、委托选择、权衡与迁移风险。' }
+    ];
+
+    const questions = {
+      'Architecture': {
+        text: '第一版的习惯数据应该只保存在本机，还是需要为未来同步预留服务端边界？',
+        reason: '这个决定会影响 API、数据模型、测试范围以及任务拆分。',
+        impact: 'ARCHITECTURE.md、TEST_PLAN.md 和 DECISION_BOUNDARY.md',
+        options: [
+          ['A', 'Local-only', 'SQLite 为唯一数据源，不设计同步协议。'],
+          ['B', 'Local-first, reserve boundary', 'MVP 仍本地，但通过 repository 接口隔离未来同步。'],
+          ['C', 'Sync in MVP', '现在就加入账户、远端 API 与冲突策略。'],
+          ['D', 'Delegate', '由 AI 根据 MVP 约束推荐并记录理由。']
+        ]
+      },
+      'UI / UX': {
+        text: '每天打开应用时，第一屏应该优先完成打卡，还是先展示趋势和提醒？',
+        reason: '这决定主导航、信息密度和最关键的浏览器验收路径。',
+        impact: 'UI_SPEC.md、PRD.md 和 ACCEPTANCE.md',
+        options: [
+          ['A', 'Check-in first', '今天的习惯与快速打卡占据第一屏。'],
+          ['B', 'Overview first', '趋势、提醒和今日任务组成总览。'],
+          ['C', 'Remember last view', '首次默认打卡，之后记住用户选择。'],
+          ['D', 'Delegate', '由 AI 按“最快完成核心任务”原则推荐。']
+        ]
+      },
+      'Testing': {
+        text: '对于周趋势，什么证据足以证明功能完成并没有算错？',
+        reason: 'Acceptance 必须先定义可观察证据，Task Loop 才知道何时停止。',
+        impact: 'TEST_PLAN.md 和 ACCEPTANCE.md',
+        options: [
+          ['A', 'Unit + browser', '聚合单测加一条浏览器交互验证。'],
+          ['B', 'E2E fixtures', '用固定七天数据跑完整 E2E。'],
+          ['C', 'Manual acceptance', '自动测试后保留人工趋势检查。'],
+          ['D', 'Delegate', '由 AI 选择最小充分证据组合。']
+        ]
+      }
+    };
+
+    const files = [
+      ['PROJECT_SOURCE_OF_TRUTH.md', 'ready'],
+      ['PRD.md', 'ready'],
+      ['ARCHITECTURE.md', 'draft'],
+      ['UI_SPEC.md', 'draft'],
+      ['TEST_PLAN.md', 'draft'],
+      ['ACCEPTANCE.md', 'draft'],
+      ['DECISION_BOUNDARY.md', 'draft']
+    ];
+
+    const previews = {
+      'PROJECT_SOURCE_OF_TRUTH.md': ['Habit Atlas', '个人本地 Web 应用。核心原则是低摩擦打卡、明确趋势、无社交。', ['本地单用户', '数据不可隐式上传', 'MVP 只支持 Web']],
+      'PRD.md': ['MVP Product Requirements', '用户希望在十秒内完成每日打卡，并看到最近七天的完成趋势。', ['创建与归档习惯', '今日快速打卡与撤销', '七日趋势', '无社交、无账户、无云同步']],
+      'ARCHITECTURE.md': ['Architecture Draft', 'React / TypeScript 前端，Rust / Axum 本地 API，SQLite 持久化。', ['待确认：是否通过 repository boundary 预留未来同步', '模块：habits / check-ins / trends', '所有业务时间按本地时区解释']],
+      'UI_SPEC.md': ['UI Specification Draft', '安静、紧凑、以今日打卡为主的工作界面。', ['Today', 'Habits', 'Weekly trend', 'Settings']],
+      'TEST_PLAN.md': ['Test Plan Draft', '每条 acceptance criterion 必须映射到自动测试或明确人工证据。', ['Domain unit tests', 'SQLite integration tests', 'Primary browser flow', 'Console error check']],
+      'ACCEPTANCE.md': ['Acceptance Draft', '完成需要功能、证据与用户最终确认三者同时成立。', ['10 秒内完成打卡', '刷新后状态仍存在', '周趋势计算正确', '无阻塞 console error']],
+      'DECISION_BOUNDARY.md': ['Decision Boundary Draft', '执行期 AI 可决定普通实现细节，但不能改变产品范围和数据权限。', ['可自决：组件拆分、内部命名、测试结构', '必须询问：schema 变化、权限扩大、新依赖', '禁止：读 secrets、发布、删除用户数据']]
+    };
+
+    let activeDomain = 4;
+    let selectedOption = null;
+    let activeFile = files[2][0];
+
+    function renderDomains() {
+      const list = document.getElementById('domainList');
+      list.innerHTML = domains.map((d, i) => {
+        const mark = d.state === 'confirmed' ? '✓' : d.state === 'review' ? '•' : d.state === 'blocked' ? '!' : '';
+        return `<button class="domain-row ${i === activeDomain ? 'active' : ''}" type="button" onclick="selectDomain(${i})"><span class="domain-index">${String(i + 1).padStart(2, '0')}</span><span class="domain-name">${d.name}</span><span class="domain-state ${d.state}">${mark}</span></button>`;
+      }).join('');
+      renderReadiness();
+    }
+
+    function renderReadiness() {
+      const resolved = domains.filter(d => d.state === 'confirmed').length;
+      document.getElementById('readinessText').textContent = `${resolved} / 11 confirmed`;
+      document.getElementById('readinessBar').innerHTML = domains.map(d => `<span class="${d.state === 'confirmed' ? 'done' : d.state === 'review' ? 'current' : ''}"></span>`).join('');
+    }
+
+    function selectDomain(index) {
+      activeDomain = index;
+      selectedOption = null;
+      const d = domains[index];
+      document.getElementById('domainTitle').textContent = d.name;
+      document.getElementById('domainSubtitle').textContent = d.subtitle;
+      const q = questions[d.name] || {
+        text: `需要完成 ${d.zh} 的固定检查项。当前哪些约束已经确定，哪些必须由你决定？`,
+        reason: '该领域是固定 Discovery Contract 的硬门禁，不能直接跳过。',
+        impact: 'readiness.md、assumptions.md 和相关 Source of Truth 文件',
+        options: [
+          ['A', 'I will decide', '由我明确给出本领域约束。'],
+          ['B', 'Use recommendation', 'AI 给出推荐，我确认或修改。'],
+          ['C', 'Not applicable', '记录不适用原因并进入验证。'],
+          ['D', 'Blocked', '创建阻塞决策，暂停该领域。']
+        ]
+      };
+      document.getElementById('questionDomain').textContent = `${d.name} · focused question 1 / 3`;
+      document.getElementById('questionText').textContent = q.text;
+      document.getElementById('questionReason').textContent = q.reason;
+      document.getElementById('draftUpdate').innerHTML = `<strong>Draft impact</strong> · 选择后将更新 ${q.impact}。`;
+      document.getElementById('optionGrid').innerHTML = q.options.map((o, i) => `<button class="option-btn" type="button" onclick="selectOption(${i}, this)"><span class="option-letter">${o[0]}</span><span class="option-copy"><strong>${o[1]}</strong><span>${o[2]}</span></span></button>`).join('');
+      renderDomains();
+    }
+
+    function selectOption(index, element) {
+      selectedOption = index;
+      document.querySelectorAll('.option-btn').forEach(btn => btn.classList.remove('selected'));
+      element.classList.add('selected');
+    }
+
+    function submitAnswer() {
+      const d = domains[activeDomain];
+      const input = document.getElementById('answerInput');
+      if (selectedOption === null && !input.value.trim()) {
+        showToast('请选择一个方向，或补充你的具体判断。');
+        return;
+      }
+      d.state = 'confirmed';
+      input.value = '';
+      showToast(`${d.name} 已记录为 confirmed，并更新相关草稿。`);
+      renderDomains();
+      const next = domains.findIndex((item, i) => i > activeDomain && item.state !== 'confirmed');
+      if (next >= 0) selectDomain(next);
+    }
+
+    function renderFiles() {
+      document.getElementById('fileList').innerHTML = files.map(([name, state]) => `<button class="file-row ${name === activeFile ? 'active' : ''}" type="button" onclick="selectFile('${name}')"><span class="file-icon">md</span><span class="file-name">${name}</span><span class="file-state ${state === 'draft' ? 'draft' : ''}">${state}</span></button>`).join('');
+      renderPreview();
+    }
+
+    function selectFile(name) {
+      activeFile = name;
+      renderFiles();
+    }
+
+    function renderPreview() {
+      const [title, intro, bullets] = previews[activeFile];
+      document.getElementById('docPreview').innerHTML = `<h3>${title}</h3><p>${intro}</p><h4>Current decisions</h4><ul>${bullets.map(b => `<li>${b}</li>`).join('')}</ul>`;
+    }
+
+    function showInspector(tab) {
+      document.querySelectorAll('.seg-btn').forEach(btn => btn.classList.toggle('active', btn.dataset.tab === tab));
+      document.querySelectorAll('.inspect-view').forEach(view => view.classList.remove('active'));
+      document.getElementById(`view-${tab}`).classList.add('active');
+    }
+
+    function showWorkspace(type) {
+      document.getElementById('discoveryWorkspace').style.display = type === 'discovery' ? 'flex' : 'none';
+      document.getElementById('boardWorkspace').style.display = type === 'board' ? 'flex' : 'none';
+      document.querySelectorAll('.nav-row').forEach(row => row.classList.remove('active'));
+      const rows = document.querySelectorAll('.nav-row');
+      if (type === 'discovery') rows[0].classList.add('active');
+      if (type === 'board') rows[1].classList.add('active');
+    }
+
+    function openPolicy() { document.getElementById('policyModal').classList.add('open'); }
+    function closePolicy() { document.getElementById('policyModal').classList.remove('open'); }
+
+    function showToast(message) {
+      const toast = document.getElementById('toast');
+      toast.textContent = message;
+      toast.classList.add('show');
+      window.clearTimeout(showToast.timer);
+      showToast.timer = window.setTimeout(() => toast.classList.remove('show'), 2400);
+    }
+
+    document.getElementById('policyModal').addEventListener('click', (event) => {
+      if (event.target.id === 'policyModal') closePolicy();
+    });
+
+    document.getElementById('modalDomains').innerHTML = domains.map(d => `<span class="op-chip">${d.name}</span>`).join('');
+    renderDomains();
+    selectDomain(activeDomain);
+    renderFiles();
+  </script>
+</body>
+</html>

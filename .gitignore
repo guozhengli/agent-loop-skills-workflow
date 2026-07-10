@@ -2,6 +2,7 @@
 
 # Local assistant / brainstorm runtime artifacts
 .superpowers/
+.artifacts/
 
 # Local workbench runtime state
 data/
