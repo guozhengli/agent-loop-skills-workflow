@@ -251,6 +251,124 @@ async fn contract_review_preserves_full_boundary_and_confirmation_gate() {
     assert_eq!(confirmed.status, StatusCode::OK, "{}", confirmed.body);
     assert_eq!(confirmed.body["status"], "confirmed");
     assert_eq!(confirmed.body["execution_authorized"], true);
+    let contract_projection = std::fs::read_to_string(
+        fixture
+            .project_root
+            .join(".ai-dev/loop-contracts")
+            .join(format!("{contract_id}.md")),
+    )
+    .unwrap();
+    assert!(contract_projection.contains("- Status: `confirmed`"));
+    assert!(contract_projection.contains("User confirmation recorded"));
+}
+
+#[tokio::test]
+async fn tampered_confirmed_contract_projection_removes_execution_authority() {
+    let fixture = ApiFixture::completed_discovery();
+    let contracts = fixture
+        .request(
+            Method::GET,
+            &format!("/api/demands/{}/loop-contracts", fixture.demand_id),
+            None,
+            false,
+        )
+        .await;
+    let contract_id = contracts.body[0]["id"].as_str().unwrap();
+    fixture
+        .request(
+            Method::POST,
+            &format!("/api/loop-contracts/{contract_id}/confirm"),
+            Some(json!({})),
+            true,
+        )
+        .await;
+    std::fs::write(
+        fixture
+            .project_root
+            .join(".ai-dev/loop-contracts")
+            .join(format!("{contract_id}.md")),
+        "# Tampered contract\n",
+    )
+    .unwrap();
+
+    let after = fixture
+        .request(
+            Method::GET,
+            &format!("/api/demands/{}/loop-contracts", fixture.demand_id),
+            None,
+            false,
+        )
+        .await;
+
+    assert_eq!(after.body[0]["execution_authorized"], false);
+}
+
+#[tokio::test]
+async fn retrying_contract_confirmation_is_idempotent_and_keeps_the_confirmed_projection() {
+    let fixture = ApiFixture::completed_discovery();
+    let contracts = fixture
+        .request(
+            Method::GET,
+            &format!("/api/demands/{}/loop-contracts", fixture.demand_id),
+            None,
+            false,
+        )
+        .await;
+    let contract_id = contracts.body[0]["id"].as_str().unwrap();
+    for _ in 0..2 {
+        let response = fixture
+            .request(
+                Method::POST,
+                &format!("/api/loop-contracts/{contract_id}/confirm"),
+                Some(json!({})),
+                true,
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    }
+    let projection = std::fs::read_to_string(
+        fixture
+            .project_root
+            .join(".ai-dev/loop-contracts")
+            .join(format!("{contract_id}.md")),
+    )
+    .unwrap();
+    assert!(projection.contains("- Status: `confirmed`"));
+}
+
+#[tokio::test]
+async fn tampered_task_context_prevents_contract_confirmation() {
+    let fixture = ApiFixture::completed_discovery();
+    let contracts = fixture
+        .request(
+            Method::GET,
+            &format!("/api/demands/{}/loop-contracts", fixture.demand_id),
+            None,
+            false,
+        )
+        .await;
+    let contract_id = contracts.body[0]["id"].as_str().unwrap();
+    let task_id = contracts.body[0]["task_id"].as_str().unwrap();
+    std::fs::write(
+        fixture
+            .project_root
+            .join(".ai-dev/tasks")
+            .join(task_id)
+            .join("task-context.md"),
+        "# Tampered task context\n",
+    )
+    .unwrap();
+
+    let response = fixture
+        .request(
+            Method::POST,
+            &format!("/api/loop-contracts/{contract_id}/confirm"),
+            Some(json!({})),
+            true,
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::CONFLICT);
 }
 
 #[tokio::test]

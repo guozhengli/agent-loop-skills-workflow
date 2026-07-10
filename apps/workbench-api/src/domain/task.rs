@@ -60,3 +60,17 @@ impl NewInternalTask {
         }
     }
 }
+
+impl TaskStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotStarted => "not_started",
+            Self::Ready => "ready",
+            Self::Running => "running",
+            Self::Passed => "passed",
+            Self::Warning => "warning",
+            Self::Failed => "failed",
+            Self::Blocked => "blocked",
+        }
+    }
+}

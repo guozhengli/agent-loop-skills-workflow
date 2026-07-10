@@ -26,6 +26,7 @@ impl Database {
 
     fn from_connection(connection: Connection) -> Result<Self, DbError> {
         connection.execute_batch(include_str!("../../migrations/0001_initial.sql"))?;
+        connection.execute_batch(include_str!("../../migrations/0002_agentic_loop.sql"))?;
 
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
@@ -57,6 +58,8 @@ pub enum DbError {
     ContractNotReady,
     #[error("another demand is already executing for this project")]
     ExecutingDemandExists,
+    #[error("another task run is already active for this project")]
+    ActiveRunExists,
     #[error("the required system loop policy has not been acknowledged")]
     PolicyNotAcknowledged,
     #[error("the task or contract is bound to stale execution context")]
@@ -77,6 +80,10 @@ pub enum DbError {
     ActiveDiscoveryExists,
     #[error("required record was not found")]
     NotFound,
+    #[error("the task status does not allow this operation")]
+    InvalidTaskStatus,
+    #[error("injected persistence failure")]
+    InjectedPersistenceFailure,
 }
 
 impl DbError {

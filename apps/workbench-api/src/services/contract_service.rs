@@ -1,14 +1,21 @@
+use crate::ai_dev_fs::execution_context::{
+    confirmed_execution_authority_matches, draft_execution_authority_matches,
+    write_confirmed_contract_artifact, write_draft_contract_artifact,
+};
 use crate::ai_dev_fs::snapshot::{current_projection_matches, verify_snapshot};
-use crate::db::repositories::{DemandRepository, LoopContractRepository, SourceOfTruthRepository};
+use crate::db::repositories::{
+    DeliveryPlanRepository, DemandRepository, LoopContractRepository, SourceOfTruthRepository,
+};
 use crate::db::{Database, DbError};
 use crate::domain::ids::{DemandId, LoopContractId};
-use crate::domain::loop_contract::LoopContractReview;
+use crate::domain::loop_contract::{LoopContractReview, LoopContractStatus};
 
 #[derive(Clone)]
 pub struct ContractService {
     contracts: LoopContractRepository,
     demands: DemandRepository,
     snapshots: SourceOfTruthRepository,
+    plans: DeliveryPlanRepository,
 }
 
 impl ContractService {
@@ -16,7 +23,8 @@ impl ContractService {
         Self {
             contracts: LoopContractRepository::new(db.clone()),
             demands: DemandRepository::new(db.clone()),
-            snapshots: SourceOfTruthRepository::new(db),
+            snapshots: SourceOfTruthRepository::new(db.clone()),
+            plans: DeliveryPlanRepository::new(db),
         }
     }
 
@@ -30,7 +38,20 @@ impl ContractService {
         }
         let files_are_current = self.execution_files_are_current(demand_id)?;
         for review in &mut reviews {
-            review.execution_authorized &= files_are_current;
+            if !review.execution_authorized || !files_are_current {
+                review.execution_authorized = false;
+                continue;
+            }
+            let project = self
+                .demands
+                .project_for_demand(demand_id)?
+                .ok_or(DbError::NotFound)?;
+            let bundle = self
+                .plans
+                .execution_artifact_for_task(&review.task_id)?
+                .ok_or(DbError::StaleContractBinding)?;
+            review.execution_authorized =
+                confirmed_execution_authority_matches(&project.root_path, &bundle).unwrap_or(false);
         }
         Ok(reviews)
     }
@@ -46,7 +67,49 @@ impl ContractService {
         if !self.execution_files_are_current(&contract.demand_id)? {
             return Err(DbError::StaleContractBinding);
         }
-        self.contracts.confirm(contract_id)?;
+        let project = self
+            .demands
+            .project_for_demand(&contract.demand_id)?
+            .ok_or(DbError::NotFound)?;
+        let bundle = self
+            .plans
+            .execution_artifact_for_task(&contract.task_id)?
+            .ok_or(DbError::StaleContractBinding)?;
+        let draft_projection_matches =
+            draft_execution_authority_matches(&project.root_path, &bundle)?;
+        let confirmed_projection_matches =
+            confirmed_execution_authority_matches(&project.root_path, &bundle)?;
+        if !draft_projection_matches && !confirmed_projection_matches {
+            return Err(DbError::StaleContractBinding);
+        }
+        if contract.status == LoopContractStatus::Confirmed {
+            write_confirmed_contract_artifact(&project.root_path, &bundle)?;
+            let mut review = self
+                .contracts
+                .review(contract_id)?
+                .ok_or(DbError::NotFound)?;
+            review.execution_authorized = true;
+            return Ok(review);
+        }
+        if contract.status != LoopContractStatus::Draft {
+            return Err(DbError::ContractNotReady);
+        }
+        write_confirmed_contract_artifact(&project.root_path, &bundle)?;
+        if let Err(error) = self.contracts.confirm(contract_id) {
+            let current = self.contracts.find(contract_id)?.ok_or(DbError::NotFound)?;
+            if current.status == LoopContractStatus::Confirmed {
+                write_confirmed_contract_artifact(&project.root_path, &bundle)?;
+                let mut review = self
+                    .contracts
+                    .review(contract_id)?
+                    .ok_or(DbError::NotFound)?;
+                review.execution_authorized = true;
+                return Ok(review);
+            } else {
+                write_draft_contract_artifact(&project.root_path, &bundle)?;
+            }
+            return Err(error);
+        }
         let mut review = self
             .contracts
             .review(contract_id)?

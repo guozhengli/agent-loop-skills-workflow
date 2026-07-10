@@ -1,9 +1,11 @@
+pub mod agent;
 pub mod ai_dev_fs;
 pub mod app;
 pub mod config;
 pub mod db;
 pub mod domain;
 pub mod error;
+pub mod orchestration;
 pub mod policies;
 pub mod routes;
 pub mod services;

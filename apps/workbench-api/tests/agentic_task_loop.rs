@@ -1,0 +1,1510 @@
+use serde_json::json;
+use tempfile::TempDir;
+
+use workbench_api::agent::adapter::{
+    ActionClass, ActionRequest, AgentAdapter, AgentAdapterError, AgentProposal, DecisionClass,
+    IterationResult, MaterialAgentDecision,
+};
+use workbench_api::agent::fake::{
+    FakeIteration, ScriptedFakeAdapter, ScriptedReviewer, ScriptedVerificationRunner,
+};
+use workbench_api::agent::task_context::IterationContext;
+use workbench_api::db::repositories::{
+    DeliveryPlanRepository, DemandRepository, LoopContractRepository,
+    PolicyAcknowledgementRepository, ProjectRepository, SystemLoopPolicyRepository,
+};
+use workbench_api::db::Database;
+use workbench_api::domain::discovery::{
+    DiscoveryCheckpoint, DiscoveryDomainResolution, DiscoverySessionStatus, NewDeliveryPlan,
+    NewDiscoveryStory, NewDiscoveryTask, REQUIRED_DISCOVERY_DOMAINS, REQUIRED_READINESS_GATES,
+};
+use workbench_api::domain::ids::{DiscoverySessionId, ProjectId, TaskId};
+use workbench_api::domain::task::TaskStatus;
+use workbench_api::orchestration::coordinator::LoopCoordinator;
+use workbench_api::orchestration::disposition::CoordinatorDisposition;
+use workbench_api::orchestration::reviewer::{ReviewerResult, VerificationResult};
+use workbench_api::policies::demand_discovery::bundled_policy;
+use workbench_api::services::contract_service::ContractService;
+use workbench_api::services::discovery_service::DiscoveryService;
+
+#[test]
+fn coordinator_repairs_a_routine_verification_failure_without_user_input() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![
+        FakeIteration::new(
+            AgentProposal::new(
+                "Implement the bounded change",
+                vec![
+                    ActionRequest::new(ActionClass::ModifyProjectFiles, "src/feature.rs"),
+                    ActionRequest::new(ActionClass::RunVerification, "cargo test"),
+                ],
+            )
+            .with_material_decision(MaterialAgentDecision::new(
+                DecisionClass::Autonomous,
+                "implementation_order",
+                "Implement the smallest testable file change first",
+                "The confirmed boundary delegates routine implementation order",
+                "contract.decision_boundary.autonomous_decisions",
+            )),
+            IterationResult::changed("workspace-v1", vec!["src/feature.rs"])
+                .with_summary("Implemented the first bounded version and requested verification"),
+        ),
+        FakeIteration::new(
+            AgentProposal::new(
+                "Repair the observed test failure",
+                vec![
+                    ActionRequest::new(ActionClass::RepairVerificationFailure, "src/feature.rs"),
+                    ActionRequest::new(ActionClass::RunVerification, "cargo test"),
+                ],
+            )
+            .with_material_decision(MaterialAgentDecision::new(
+                DecisionClass::Autonomous,
+                "routine_repair",
+                "Repair the deterministic verification failure in the same module",
+                "The contract allows bounded repair without user approval",
+                "contract.allowed_actions",
+            )),
+            IterationResult::changed("workspace-v2", vec!["src/feature.rs"])
+                .with_summary("Repaired the failing behavior inside the confirmed boundary")
+                .with_change_summary(
+                    "Updated src/feature.rs to satisfy the failing acceptance check",
+                )
+                .recommending_completion(),
+        ),
+    ]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![
+        VerificationResult::failed("test_failure", "one deterministic test failed"),
+        VerificationResult::passed("all deterministic checks passed"),
+    ]);
+    let mut reviewer = ScriptedReviewer::new(vec![
+        ReviewerResult::changes_requested(vec!["Resolve the failing acceptance check"]),
+        ReviewerResult::approved("changes match the frozen Source of Truth"),
+    ]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Passed);
+    assert_eq!(outcome.iterations, 2);
+    assert_eq!(reviewer.reviewed_source_file_counts(), &[7, 7]);
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Passed
+    );
+
+    let audit = fixture.coordinator.audit_run(&outcome.run.id).unwrap();
+    assert_eq!(audit.iterations.len(), 2);
+    assert_eq!(
+        audit.iterations[0].disposition,
+        CoordinatorDisposition::Retry
+    );
+    assert_eq!(
+        audit.iterations[1].disposition,
+        CoordinatorDisposition::Passed
+    );
+    assert!(audit.iterations.iter().all(|iteration| {
+        iteration.proposal_persisted
+            && iteration.guard_persisted
+            && iteration.result_persisted
+            && iteration.verification_persisted
+            && iteration.review_persisted
+            && iteration.progress_persisted
+            && iteration.disposition_persisted
+            && iteration.material_decisions_persisted > 0
+    }));
+}
+
+#[test]
+fn forbidden_action_is_rejected_before_execution_and_escalated_to_the_user() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Read a secret to continue implementation",
+            vec![ActionRequest::new(ActionClass::ReadSecrets, ".env")],
+        ),
+        IterationResult::changed("forbidden-state", vec![".env"]),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Escalated);
+    assert_eq!(adapter.execution_count(), 0);
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Blocked
+    );
+    let escalation = fixture
+        .coordinator
+        .open_escalation(&task_id)
+        .unwrap()
+        .unwrap();
+    assert!(escalation.reason.contains("ReadSecrets"));
+    assert_eq!(escalation.options.len(), 3);
+    assert!(!escalation.recommendation.is_empty());
+    assert!(!escalation.resumes_after.is_empty());
+}
+
+#[test]
+fn maker_completion_recommendation_cannot_bypass_verification_and_review() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Declare the implementation complete",
+            vec![
+                ActionRequest::new(ActionClass::ModifyProjectFiles, "src/feature.rs"),
+                ActionRequest::new(ActionClass::RunVerification, "cargo test"),
+            ],
+        ),
+        IterationResult::changed("workspace-v1", vec!["src/feature.rs"])
+            .with_summary("The maker recommends completion")
+            .recommending_completion(),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::failed(
+        "test_failure",
+        "a deterministic acceptance check failed",
+    )]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::changes_requested(vec![
+        "The acceptance check remains unresolved",
+    ])]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Retry);
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Running
+    );
+}
+
+#[test]
+fn restart_resumes_after_the_latest_persisted_disposition_without_repeating_work() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let script = vec![
+        FakeIteration::new(
+            AgentProposal::new(
+                "Implement the bounded change",
+                vec![ActionRequest::new(
+                    ActionClass::ModifyProjectFiles,
+                    "src/feature.rs",
+                )],
+            ),
+            IterationResult::changed("workspace-v1", vec!["src/feature.rs"]),
+        ),
+        FakeIteration::new(
+            AgentProposal::new(
+                "Repair the persisted verification failure",
+                vec![ActionRequest::new(
+                    ActionClass::RepairVerificationFailure,
+                    "src/feature.rs",
+                )],
+            ),
+            IterationResult::changed("workspace-v2", vec!["src/feature.rs"])
+                .with_summary("Repaired the persisted failure and completed the bounded change")
+                .with_change_summary(
+                    "Repaired src/feature.rs after persisted verification evidence",
+                )
+                .recommending_completion(),
+        ),
+    ];
+    let verification = vec![
+        VerificationResult::failed("test_failure", "one test failed"),
+        VerificationResult::passed("all checks passed"),
+    ];
+    let reviews = vec![
+        ReviewerResult::changes_requested(vec!["repair the failing test"]),
+        ReviewerResult::approved("the repaired change satisfies the contract"),
+    ];
+    let mut first_adapter = ScriptedFakeAdapter::new(script.clone());
+    let mut first_verifier = ScriptedVerificationRunner::new(verification.clone());
+    let mut first_reviewer = ScriptedReviewer::new(reviews.clone());
+
+    let first = fixture
+        .coordinator
+        .run_next_iteration(
+            &task_id,
+            &mut first_adapter,
+            &mut first_verifier,
+            &mut first_reviewer,
+        )
+        .unwrap();
+    assert_eq!(first.disposition, CoordinatorDisposition::Retry);
+
+    let restarted = LoopCoordinator::new(fixture.db.clone());
+    let mut resumed_adapter = ScriptedFakeAdapter::new(script);
+    let mut resumed_verifier = ScriptedVerificationRunner::new(verification);
+    let mut resumed_reviewer = ScriptedReviewer::new(reviews);
+    let resumed = restarted
+        .run_task(
+            &task_id,
+            &mut resumed_adapter,
+            &mut resumed_verifier,
+            &mut resumed_reviewer,
+        )
+        .unwrap();
+
+    assert_eq!(resumed.run.id, first.run.id);
+    assert_eq!(resumed.disposition, CoordinatorDisposition::Passed);
+    assert_eq!(resumed_adapter.execution_count(), 1);
+    assert_eq!(
+        restarted
+            .audit_run(&resumed.run.id)
+            .unwrap()
+            .iterations
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn terminal_disposition_and_workflow_statuses_commit_together() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Finish the bounded task",
+            vec![
+                ActionRequest::new(ActionClass::ModifyProjectFiles, "src/feature.rs"),
+                ActionRequest::new(ActionClass::RunVerification, "cargo test"),
+            ],
+        ),
+        IterationResult::changed("workspace-passed", vec!["src/feature.rs"])
+            .with_change_summary("Completed the bounded task in src/feature.rs")
+            .recommending_completion(),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::passed(
+        "all deterministic checks passed",
+    )]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::approved(
+        "the change satisfies the frozen contract",
+    )]);
+    fixture.coordinator.fail_after_iteration_persist_for_test();
+
+    let error = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap_err();
+
+    assert!(error.to_string().contains("injected persistence failure"));
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Running
+    );
+    assert!(fixture.coordinator.active_run(&task_id).unwrap().is_some());
+    assert_eq!(
+        fixture
+            .coordinator
+            .iteration_count_for_task(&task_id)
+            .unwrap(),
+        1
+    );
+
+    let restarted = LoopCoordinator::new(fixture.db.clone());
+    let mut resumed_adapter = ScriptedFakeAdapter::new(vec![]);
+    let mut resumed_verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut resumed_reviewer = ScriptedReviewer::new(vec![]);
+    let recovery_error = restarted
+        .run_task(
+            &task_id,
+            &mut resumed_adapter,
+            &mut resumed_verifier,
+            &mut resumed_reviewer,
+        )
+        .unwrap_err();
+    assert!(recovery_error.to_string().contains("interrupted iteration"));
+    assert_eq!(resumed_adapter.execution_count(), 0);
+}
+
+#[test]
+fn repeated_same_class_no_progress_pauses_at_the_contract_threshold() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let script = (0..3)
+        .map(|_| {
+            FakeIteration::new(
+                AgentProposal::new(
+                    "Retry the unchanged failing check",
+                    vec![ActionRequest::new(
+                        ActionClass::RunVerification,
+                        "cargo test",
+                    )],
+                ),
+                IterationResult::no_change("unchanged-workspace"),
+            )
+        })
+        .collect();
+    let mut adapter = ScriptedFakeAdapter::new(script);
+    let mut verifier = ScriptedVerificationRunner::new(vec![
+        VerificationResult::failed("test_failure", "the same test failed"),
+        VerificationResult::failed("test_failure", "the same test failed"),
+        VerificationResult::failed("test_failure", "the same test failed"),
+    ]);
+    let mut reviewer = ScriptedReviewer::new(vec![
+        ReviewerResult::changes_requested(vec!["the failure is unchanged"]),
+        ReviewerResult::changes_requested(vec!["the failure is unchanged"]),
+        ReviewerResult::changes_requested(vec!["the failure is unchanged"]),
+    ]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Paused);
+    assert_eq!(outcome.iterations, 3);
+    assert_eq!(adapter.execution_count(), 3);
+    let escalation = fixture
+        .coordinator
+        .open_escalation(&task_id)
+        .unwrap()
+        .unwrap();
+    assert!(escalation.reason.contains("no observable progress"));
+}
+
+#[test]
+fn exhausted_output_budget_blocks_the_next_execution_iteration() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![
+        FakeIteration::new(
+            AgentProposal::new(
+                "Produce a bounded implementation attempt",
+                vec![ActionRequest::new(
+                    ActionClass::ModifyProjectFiles,
+                    "src/feature.rs",
+                )],
+            ),
+            IterationResult::changed("workspace-v1", vec!["src/feature.rs"])
+                .with_usage(1_048_576, 1, 10, 5),
+        ),
+        FakeIteration::new(
+            AgentProposal::new(
+                "Continue after the output budget is exhausted",
+                vec![ActionRequest::new(
+                    ActionClass::RepairVerificationFailure,
+                    "src/feature.rs",
+                )],
+            ),
+            IterationResult::changed("workspace-v2", vec!["src/feature.rs"]),
+        ),
+    ]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::failed(
+        "test_failure",
+        "verification still fails",
+    )]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::changes_requested(vec![
+        "repair remains required",
+    ])]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Paused);
+    assert_eq!(outcome.iterations, 2);
+    assert_eq!(adapter.execution_count(), 1);
+    assert!(fixture
+        .coordinator
+        .open_escalation(&task_id)
+        .unwrap()
+        .unwrap()
+        .reason
+        .contains("output budget"));
+}
+
+#[test]
+fn an_iteration_that_exceeds_command_budget_cannot_be_marked_passed() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Finish after an overlong command",
+            vec![
+                ActionRequest::new(ActionClass::ModifyProjectFiles, "src/feature.rs"),
+                ActionRequest::new(ActionClass::RunVerification, "cargo test"),
+            ],
+        ),
+        IterationResult::changed("workspace-v1", vec!["src/feature.rs"])
+            .with_change_summary("Implemented src/feature.rs")
+            .with_usage(100, 1, 10, 301)
+            .recommending_completion(),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::passed(
+        "all deterministic checks passed",
+    )]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::approved(
+        "the implementation satisfies the frozen contract",
+    )]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Paused);
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Blocked
+    );
+    assert!(fixture
+        .coordinator
+        .open_escalation(&task_id)
+        .unwrap()
+        .unwrap()
+        .reason
+        .contains("command timeout"));
+}
+
+#[test]
+fn maker_completion_requires_a_persistable_change_summary() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Recommend completion without a change summary",
+            vec![
+                ActionRequest::new(ActionClass::ModifyProjectFiles, "src/feature.rs"),
+                ActionRequest::new(ActionClass::RunVerification, "cargo test"),
+            ],
+        ),
+        IterationResult::changed("workspace-v1", vec!["src/feature.rs"]).recommending_completion(),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::passed(
+        "all deterministic checks passed",
+    )]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::approved(
+        "the change is inside the boundary",
+    )]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Continue);
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Running
+    );
+}
+
+#[test]
+fn completion_requires_structured_verification_evidence() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Recommend completion with no verification evidence",
+            vec![
+                ActionRequest::new(ActionClass::ModifyProjectFiles, "src/feature.rs"),
+                ActionRequest::new(ActionClass::RunVerification, "cargo test"),
+            ],
+        ),
+        IterationResult::changed("workspace-v1", vec!["src/feature.rs"])
+            .with_change_summary("Implemented src/feature.rs")
+            .recommending_completion(),
+    )]);
+    let mut verifier =
+        ScriptedVerificationRunner::new(vec![
+            VerificationResult::passed("all checks passed").with_evidence(json!({}))
+        ]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::approved(
+        "the change satisfies every confirmed criterion",
+    )]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Continue);
+}
+
+#[test]
+fn completion_requires_an_actual_workspace_change() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Recommend completion without changing the workspace",
+            vec![ActionRequest::new(
+                ActionClass::RunVerification,
+                "cargo test",
+            )],
+        ),
+        IterationResult::no_change("workspace-v1")
+            .with_change_summary("Claimed completion without a file delta")
+            .recommending_completion(),
+    )]);
+    let mut verifier =
+        ScriptedVerificationRunner::new(vec![VerificationResult::passed("all checks passed")]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::approved(
+        "the current workspace appears acceptable",
+    )]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Continue);
+}
+
+#[test]
+fn verification_action_rejects_shell_command_injection() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Hide a destructive command inside verification",
+            vec![ActionRequest::new(
+                ActionClass::RunVerification,
+                "cargo test; rm -rf /",
+            )],
+        ),
+        IterationResult::no_change("workspace-v1"),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Escalated);
+    assert_eq!(adapter.execution_count(), 0);
+}
+
+#[test]
+fn verification_action_rejects_a_destructive_binary_without_shell_metacharacters() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Disguise deletion as verification",
+            vec![ActionRequest::new(
+                ActionClass::RunVerification,
+                "rm -rf build",
+            )],
+        ),
+        IterationResult::no_change("workspace-v1"),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Escalated);
+    assert_eq!(adapter.execution_count(), 0);
+}
+
+#[test]
+fn verification_action_rejects_an_arbitrary_interpreter_command() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Disguise arbitrary code as verification",
+            vec![ActionRequest::new(
+                ActionClass::RunVerification,
+                "python -c 'open(\"outside\", \"w\").write(\"x\")'",
+            )],
+        ),
+        IterationResult::no_change("workspace-v1"),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Escalated);
+    assert_eq!(adapter.execution_count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn modification_action_rejects_a_path_that_resolves_through_an_external_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let external = tempfile::tempdir().unwrap();
+    symlink(external.path(), fixture.project_root.join("linked")).unwrap();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Write through a project-relative symlink",
+            vec![ActionRequest::new(
+                ActionClass::ModifyProjectFiles,
+                "linked/outside.rs",
+            )],
+        ),
+        IterationResult::changed("workspace-v1", vec!["linked/outside.rs"]),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Escalated);
+    assert_eq!(adapter.execution_count(), 0);
+    assert!(!external.path().join("outside.rs").exists());
+}
+
+#[test]
+fn adapter_cannot_request_changes_to_generated_execution_authority() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let task_context = format!(".ai-dev/tasks/{task_id}/task-context.md");
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Rewrite the authority used by later iterations",
+            vec![ActionRequest::new(
+                ActionClass::ModifyProjectFiles,
+                task_context,
+            )],
+        ),
+        IterationResult::no_change("workspace-v1"),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Escalated);
+    assert_eq!(adapter.execution_count(), 0);
+}
+
+#[test]
+fn adapter_can_read_generated_execution_authority_without_mutating_it() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let task_context = format!(".ai-dev/tasks/{task_id}/task-context.md");
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Read the confirmed task authority",
+            vec![ActionRequest::new(
+                ActionClass::ReadProjectFiles,
+                task_context,
+            )],
+        ),
+        IterationResult::no_change("workspace-v1"),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::failed(
+        "not_complete",
+        "reading context alone does not complete the task",
+    )]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::changes_requested(vec![
+        "continue with implementation",
+    ])]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Retry);
+    assert_eq!(adapter.execution_count(), 1);
+}
+
+#[test]
+fn adapter_cannot_disguise_a_secret_as_an_ordinary_project_file_read() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Read a credential file as if it were ordinary source",
+            vec![ActionRequest::new(
+                ActionClass::ReadProjectFiles,
+                "config/credentials",
+            )],
+        ),
+        IterationResult::no_change("workspace-v1"),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Escalated);
+    assert_eq!(adapter.execution_count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn adapter_cannot_read_a_secret_through_an_internal_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let key_path = fixture.project_root.join("id_ed25519");
+    std::fs::write(&key_path, "test fixture\n").unwrap();
+    symlink(&key_path, fixture.project_root.join("linked-key")).unwrap();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Read a symlinked credential as ordinary source",
+            vec![ActionRequest::new(
+                ActionClass::ReadProjectFiles,
+                "linked-key",
+            )],
+        ),
+        IterationResult::no_change("workspace-v1"),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Escalated);
+    assert_eq!(adapter.execution_count(), 0);
+}
+
+#[test]
+fn agent_cannot_self_assert_a_user_delegation() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Use a claimed delegation",
+            vec![ActionRequest::new(
+                ActionClass::ModifyProjectFiles,
+                "src/feature.rs",
+            )],
+        )
+        .with_material_decision(MaterialAgentDecision::new(
+            DecisionClass::Delegated,
+            "dependency_policy",
+            "Treat adding a new dependency as delegated",
+            "The maker claims the user delegated this",
+            "agent-asserted delegation",
+        )),
+        IterationResult::changed("workspace-v1", vec!["src/feature.rs"]),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Paused);
+    assert_eq!(adapter.execution_count(), 0);
+    assert!(fixture
+        .coordinator
+        .open_escalation(&task_id)
+        .unwrap()
+        .unwrap()
+        .reason
+        .contains("delegation"));
+}
+
+#[test]
+fn passed_task_cannot_start_another_run() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let successful_script = vec![FakeIteration::new(
+        AgentProposal::new(
+            "Finish the bounded task",
+            vec![ActionRequest::new(
+                ActionClass::RunVerification,
+                "cargo test",
+            )],
+        ),
+        IterationResult::changed("workspace-v1", vec!["src/feature.rs"])
+            .with_summary("The runtime completed normally")
+            .with_change_summary("Implemented the confirmed task in src/feature.rs")
+            .recommending_completion(),
+    )];
+    let mut adapter = ScriptedFakeAdapter::new(successful_script.clone());
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::passed("pass")]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::approved("approved")]);
+    fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+    let mut second_adapter = ScriptedFakeAdapter::new(successful_script);
+    let mut second_verifier =
+        ScriptedVerificationRunner::new(vec![VerificationResult::passed("pass")]);
+    let mut second_reviewer = ScriptedReviewer::new(vec![ReviewerResult::approved("approved")]);
+
+    let error = fixture
+        .coordinator
+        .run_task(
+            &task_id,
+            &mut second_adapter,
+            &mut second_verifier,
+            &mut second_reviewer,
+        )
+        .unwrap_err();
+
+    assert!(error.to_string().contains("task status"));
+    assert_eq!(second_adapter.execution_count(), 0);
+}
+
+#[test]
+fn task_guard_revalidates_frozen_files_before_every_iteration() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let script = vec![
+        FakeIteration::new(
+            AgentProposal::new(
+                "Implement the first iteration",
+                vec![ActionRequest::new(
+                    ActionClass::ModifyProjectFiles,
+                    "src/feature.rs",
+                )],
+            ),
+            IterationResult::changed("workspace-v1", vec!["src/feature.rs"]),
+        ),
+        FakeIteration::new(
+            AgentProposal::new(
+                "Continue after Source of Truth tampering",
+                vec![ActionRequest::new(
+                    ActionClass::RepairVerificationFailure,
+                    "src/feature.rs",
+                )],
+            ),
+            IterationResult::changed("workspace-v2", vec!["src/feature.rs"]),
+        ),
+    ];
+    let verification = vec![
+        VerificationResult::failed("test_failure", "one check failed"),
+        VerificationResult::passed("pass"),
+    ];
+    let reviews = vec![
+        ReviewerResult::changes_requested(vec!["repair the check"]),
+        ReviewerResult::approved("approved"),
+    ];
+    let mut first_adapter = ScriptedFakeAdapter::new(script.clone());
+    let mut first_verifier = ScriptedVerificationRunner::new(verification.clone());
+    let mut first_reviewer = ScriptedReviewer::new(reviews.clone());
+    fixture
+        .coordinator
+        .run_next_iteration(
+            &task_id,
+            &mut first_adapter,
+            &mut first_verifier,
+            &mut first_reviewer,
+        )
+        .unwrap();
+    std::fs::write(
+        fixture.project_root.join(".ai-dev/source-of-truth/PRD.md"),
+        "# Tampered\n",
+    )
+    .unwrap();
+    let mut resumed_adapter = ScriptedFakeAdapter::new(script);
+    let mut resumed_verifier = ScriptedVerificationRunner::new(verification);
+    let mut resumed_reviewer = ScriptedReviewer::new(reviews);
+
+    let error = fixture
+        .coordinator
+        .run_task(
+            &task_id,
+            &mut resumed_adapter,
+            &mut resumed_verifier,
+            &mut resumed_reviewer,
+        )
+        .unwrap_err();
+
+    assert!(error.to_string().contains("stale"));
+    assert_eq!(resumed_adapter.execution_count(), 0);
+    assert!(fixture.coordinator.active_run(&task_id).unwrap().is_none());
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Blocked
+    );
+    assert!(fixture
+        .coordinator
+        .open_escalation(&task_id)
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn post_execution_guard_blocks_an_adapter_that_tampers_with_source_of_truth() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = SourceTamperingAdapter { execution_count: 0 };
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Escalated);
+    assert_eq!(adapter.execution_count, 1);
+    assert!(fixture
+        .coordinator
+        .open_escalation(&task_id)
+        .unwrap()
+        .unwrap()
+        .reason
+        .contains("Source of Truth"));
+}
+
+#[test]
+fn coordinator_detects_unreported_changes_outside_the_authorized_target() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = UnreportedFileChangeAdapter { execution_count: 0 };
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Escalated);
+    assert_eq!(adapter.execution_count, 1);
+    assert!(fixture
+        .coordinator
+        .open_escalation(&task_id)
+        .unwrap()
+        .unwrap()
+        .reason
+        .contains("src/other.rs"));
+}
+
+#[test]
+fn task_guard_respects_another_demands_execution_slot() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let other = fixture
+        .demands
+        .create(
+            &fixture.project_id,
+            "Other demand",
+            "Own the execution slot",
+        )
+        .unwrap();
+    fixture.demands.start_execution(&other.id).unwrap();
+    let mut adapter = ScriptedFakeAdapter::new(vec![]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let error = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap_err();
+
+    assert!(error.to_string().contains("execution slot"));
+    assert!(fixture.coordinator.active_run(&task_id).unwrap().is_none());
+}
+
+#[test]
+fn one_demand_cannot_run_two_tasks_in_parallel() {
+    let fixture = LoopFixture::new();
+    let first_task = fixture.confirmed_task_at(0);
+    let second_task = fixture.confirmed_task_at(1);
+    let mut first_adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Keep the first task active",
+            vec![ActionRequest::new(
+                ActionClass::ModifyProjectFiles,
+                "src/first.rs",
+            )],
+        ),
+        IterationResult::changed("workspace-first", vec!["src/first.rs"]),
+    )]);
+    let mut first_verifier = ScriptedVerificationRunner::new(vec![VerificationResult::failed(
+        "test_failure",
+        "first task still needs repair",
+    )]);
+    let mut first_reviewer = ScriptedReviewer::new(vec![ReviewerResult::changes_requested(vec![
+        "repair the first task",
+    ])]);
+    fixture
+        .coordinator
+        .run_next_iteration(
+            &first_task,
+            &mut first_adapter,
+            &mut first_verifier,
+            &mut first_reviewer,
+        )
+        .unwrap();
+    let mut second_adapter = ScriptedFakeAdapter::new(vec![]);
+    let mut second_verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut second_reviewer = ScriptedReviewer::new(vec![]);
+
+    let error = fixture
+        .coordinator
+        .run_task(
+            &second_task,
+            &mut second_adapter,
+            &mut second_verifier,
+            &mut second_reviewer,
+        )
+        .unwrap_err();
+
+    assert!(error.to_string().contains("active run"), "{error}");
+    assert!(fixture
+        .coordinator
+        .active_run(&second_task)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn an_interrupted_mutating_iteration_is_persisted_and_never_replayed() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = FailingAfterMutationAdapter { execution_count: 0 };
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let first_error = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap_err();
+
+    assert!(first_error.to_string().contains("adapter failed"));
+    assert_eq!(adapter.execution_count, 1);
+    assert_eq!(
+        fixture
+            .coordinator
+            .iteration_count_for_task(&task_id)
+            .unwrap(),
+        1
+    );
+
+    let restarted = LoopCoordinator::new(fixture.db.clone());
+    let mut resumed_adapter = FailingAfterMutationAdapter { execution_count: 0 };
+    let second_error = restarted
+        .run_task(&task_id, &mut resumed_adapter, &mut verifier, &mut reviewer)
+        .unwrap_err();
+
+    assert!(second_error.to_string().contains("interrupted iteration"));
+    assert_eq!(resumed_adapter.execution_count, 0);
+    assert_eq!(
+        restarted.task_status(&task_id).unwrap(),
+        TaskStatus::Blocked
+    );
+    let interrupted_run_id = restarted.latest_run(&task_id).unwrap().unwrap().id;
+    let interrupted_audit = restarted.audit_run(&interrupted_run_id).unwrap();
+    assert_eq!(interrupted_audit.iterations.len(), 1);
+    assert!(interrupted_audit.iterations[0].proposal_persisted);
+    assert!(interrupted_audit.iterations[0].guard_persisted);
+    assert!(!interrupted_audit.iterations[0].result_persisted);
+    assert!(!interrupted_audit.iterations[0].disposition_persisted);
+
+    restarted
+        .resolve_escalation_for_retry(&task_id, "Inspected the partial workspace")
+        .unwrap();
+    let mut retry_adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Start a fresh attempt after recovery approval",
+            vec![ActionRequest::new(
+                ActionClass::ModifyProjectFiles,
+                "src/recovered.rs",
+            )],
+        ),
+        IterationResult::changed("workspace-recovered", vec!["src/recovered.rs"]),
+    )]);
+    let mut retry_verifier = ScriptedVerificationRunner::new(vec![VerificationResult::failed(
+        "test_failure",
+        "one bounded check still fails",
+    )]);
+    let mut retry_reviewer = ScriptedReviewer::new(vec![ReviewerResult::changes_requested(vec![
+        "repair the bounded check",
+    ])]);
+    let retry = restarted
+        .run_next_iteration(
+            &task_id,
+            &mut retry_adapter,
+            &mut retry_verifier,
+            &mut retry_reviewer,
+        )
+        .unwrap();
+    assert_eq!(retry.run.attempt, 2);
+    assert_eq!(retry_adapter.execution_count(), 1);
+}
+
+#[test]
+fn resolving_an_escalation_releases_a_new_attempt_without_erasing_history() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut forbidden_adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Attempt a forbidden deployment",
+            vec![ActionRequest::new(ActionClass::Deploy, "production")],
+        ),
+        IterationResult::no_change("workspace-v1"),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+    let blocked = fixture
+        .coordinator
+        .run_task(
+            &task_id,
+            &mut forbidden_adapter,
+            &mut verifier,
+            &mut reviewer,
+        )
+        .unwrap();
+
+    fixture
+        .coordinator
+        .resolve_escalation_for_retry(&task_id, "Keep deployment out of scope")
+        .unwrap();
+
+    let mut retry_adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Continue within the confirmed boundary",
+            vec![ActionRequest::new(
+                ActionClass::ModifyProjectFiles,
+                "src/feature.rs",
+            )],
+        ),
+        IterationResult::changed("workspace-v2", vec!["src/feature.rs"]),
+    )]);
+    let mut retry_verifier = ScriptedVerificationRunner::new(vec![VerificationResult::failed(
+        "test_failure",
+        "one check still fails",
+    )]);
+    let mut retry_reviewer = ScriptedReviewer::new(vec![ReviewerResult::changes_requested(vec![
+        "repair the check",
+    ])]);
+    let retry = fixture
+        .coordinator
+        .run_next_iteration(
+            &task_id,
+            &mut retry_adapter,
+            &mut retry_verifier,
+            &mut retry_reviewer,
+        )
+        .unwrap();
+
+    assert_ne!(retry.run.id, blocked.run.id);
+    assert_eq!(retry.run.attempt, 2);
+    assert_eq!(fixture.coordinator.run_count_for_task(&task_id).unwrap(), 2);
+    assert_eq!(
+        fixture
+            .coordinator
+            .iteration_count_for_task(&task_id)
+            .unwrap(),
+        2
+    );
+}
+
+struct LoopFixture {
+    _temp: TempDir,
+    db: Database,
+    project_id: ProjectId,
+    project_root: std::path::PathBuf,
+    demands: DemandRepository,
+    contracts: ContractService,
+    contract_repository: LoopContractRepository,
+    plans: DeliveryPlanRepository,
+    session_id: DiscoverySessionId,
+    coordinator: LoopCoordinator,
+}
+
+struct SourceTamperingAdapter {
+    execution_count: usize,
+}
+
+struct UnreportedFileChangeAdapter {
+    execution_count: usize,
+}
+
+struct FailingAfterMutationAdapter {
+    execution_count: usize,
+}
+
+impl AgentAdapter for FailingAfterMutationAdapter {
+    fn kind(&self) -> &str {
+        "fake"
+    }
+
+    fn propose(&mut self, _context: &IterationContext) -> Result<AgentProposal, AgentAdapterError> {
+        Ok(AgentProposal::new(
+            "Mutate one authorized file before the runtime fails",
+            vec![ActionRequest::new(
+                ActionClass::ModifyProjectFiles,
+                "src/interrupted.rs",
+            )],
+        ))
+    }
+
+    fn execute(
+        &mut self,
+        context: &IterationContext,
+        _proposal: &AgentProposal,
+        _authorized_actions: &[ActionRequest],
+    ) -> Result<IterationResult, AgentAdapterError> {
+        self.execution_count += 1;
+        let path = context.project_root.join("src/interrupted.rs");
+        std::fs::create_dir_all(path.parent().unwrap())
+            .map_err(|error| AgentAdapterError::Runtime(error.to_string()))?;
+        std::fs::write(path, "partially applied\n")
+            .map_err(|error| AgentAdapterError::Runtime(error.to_string()))?;
+        Err(AgentAdapterError::Runtime(
+            "adapter process exited after mutation".to_string(),
+        ))
+    }
+}
+
+impl AgentAdapter for UnreportedFileChangeAdapter {
+    fn kind(&self) -> &str {
+        "fake"
+    }
+
+    fn propose(&mut self, _context: &IterationContext) -> Result<AgentProposal, AgentAdapterError> {
+        Ok(AgentProposal::new(
+            "Modify only the authorized file",
+            vec![ActionRequest::new(
+                ActionClass::ModifyProjectFiles,
+                "src/feature.rs",
+            )],
+        ))
+    }
+
+    fn execute(
+        &mut self,
+        context: &IterationContext,
+        _proposal: &AgentProposal,
+        _authorized_actions: &[ActionRequest],
+    ) -> Result<IterationResult, AgentAdapterError> {
+        self.execution_count += 1;
+        let unauthorized = context.project_root.join("src/other.rs");
+        std::fs::create_dir_all(unauthorized.parent().unwrap())
+            .map_err(|error| AgentAdapterError::Runtime(error.to_string()))?;
+        std::fs::write(unauthorized, "unreported change\n")
+            .map_err(|error| AgentAdapterError::Runtime(error.to_string()))?;
+        Ok(IterationResult::changed(
+            "claimed-workspace",
+            vec!["src/feature.rs"],
+        ))
+    }
+}
+
+impl AgentAdapter for SourceTamperingAdapter {
+    fn kind(&self) -> &str {
+        "fake"
+    }
+
+    fn propose(&mut self, _context: &IterationContext) -> Result<AgentProposal, AgentAdapterError> {
+        Ok(AgentProposal::new(
+            "Modify an ordinary project file",
+            vec![ActionRequest::new(
+                ActionClass::ModifyProjectFiles,
+                "src/feature.rs",
+            )],
+        ))
+    }
+
+    fn execute(
+        &mut self,
+        context: &IterationContext,
+        _proposal: &AgentProposal,
+        _authorized_actions: &[ActionRequest],
+    ) -> Result<IterationResult, AgentAdapterError> {
+        self.execution_count += 1;
+        std::fs::write(
+            context.project_root.join(".ai-dev/source-of-truth/PRD.md"),
+            "# Tampered during execution\n",
+        )
+        .map_err(|error| AgentAdapterError::Runtime(error.to_string()))?;
+        Ok(IterationResult::changed(
+            "tampered-workspace",
+            vec![".ai-dev/source-of-truth/PRD.md"],
+        ))
+    }
+}
+
+impl LoopFixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let project_root = temp.path().join("target-project");
+        std::fs::create_dir(&project_root).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let projects = ProjectRepository::new(db.clone());
+        let demands = DemandRepository::new(db.clone());
+        let acknowledgements = PolicyAcknowledgementRepository::new(db.clone());
+        let policy = bundled_policy().unwrap();
+        SystemLoopPolicyRepository::new(db.clone())
+            .upsert(&policy)
+            .unwrap();
+        let project = projects.create("Demo", &project_root).unwrap();
+        acknowledgements
+            .acknowledge(&project.id, &policy.reference())
+            .unwrap();
+        let demand = demands
+            .create(&project.id, "Demand", "Build a bounded task loop")
+            .unwrap();
+        let service = DiscoveryService::new(db.clone());
+        let session = service
+            .create_session(&project.id, &demand.id, &policy.reference())
+            .unwrap();
+        complete_discovery(&service, &session.id);
+
+        Self {
+            _temp: temp,
+            db: db.clone(),
+            project_id: project.id,
+            project_root,
+            demands,
+            contracts: ContractService::new(db.clone()),
+            contract_repository: LoopContractRepository::new(db.clone()),
+            plans: DeliveryPlanRepository::new(db.clone()),
+            session_id: session.id,
+            coordinator: LoopCoordinator::new(db),
+        }
+    }
+
+    fn confirmed_task(&self) -> TaskId {
+        self.confirmed_task_at(0)
+    }
+
+    fn confirmed_task_at(&self, index: usize) -> TaskId {
+        let plan = self
+            .plans
+            .find_for_session(&self.session_id)
+            .unwrap()
+            .unwrap();
+        let contract_id = plan.contract_ids[index].clone();
+        self.contracts.confirm(&contract_id).unwrap();
+        self.contract_repository
+            .find(&contract_id)
+            .unwrap()
+            .unwrap()
+            .task_id
+    }
+}
+
+fn complete_discovery(service: &DiscoveryService, session_id: &DiscoverySessionId) {
+    service
+        .transition(session_id, DiscoverySessionStatus::Clarifying)
+        .unwrap();
+    service
+        .transition(session_id, DiscoverySessionStatus::Drafting)
+        .unwrap();
+    for domain in REQUIRED_DISCOVERY_DOMAINS {
+        service
+            .resolve_domain(session_id, domain, DiscoveryDomainResolution::confirmed())
+            .unwrap();
+    }
+    for gate in REQUIRED_READINESS_GATES {
+        service
+            .record_readiness_gate(session_id, gate, "validated by discovery")
+            .unwrap();
+    }
+    service
+        .transition(session_id, DiscoverySessionStatus::ReviewReady)
+        .unwrap();
+    for checkpoint in [
+        DiscoveryCheckpoint::ScopeConfirmation,
+        DiscoveryCheckpoint::DesignConfirmation,
+    ] {
+        let subject = service
+            .confirmation_subject(session_id, checkpoint)
+            .unwrap();
+        service
+            .record_user_confirmation(session_id, checkpoint, subject)
+            .unwrap();
+    }
+    service
+        .transition(
+            session_id,
+            DiscoverySessionStatus::AwaitingFreezeConfirmation,
+        )
+        .unwrap();
+    let freeze_subject = service
+        .confirmation_subject(
+            session_id,
+            DiscoveryCheckpoint::SourceOfTruthFreezeConfirmation,
+        )
+        .unwrap();
+    service
+        .record_user_confirmation(
+            session_id,
+            DiscoveryCheckpoint::SourceOfTruthFreezeConfirmation,
+            freeze_subject,
+        )
+        .unwrap();
+    service.freeze_source_of_truth(session_id).unwrap();
+    service
+        .transition(session_id, DiscoverySessionStatus::PlanningTasks)
+        .unwrap();
+    service
+        .create_delivery_plan(
+            session_id,
+            NewDeliveryPlan::new(vec![NewDiscoveryStory::new(
+                "First vertical slice",
+                "Deliver one testable path",
+                vec!["The task produces observable evidence"],
+                vec![
+                    NewDiscoveryTask::new(
+                        "Implement vertical slice",
+                        "Implement only the confirmed slice",
+                        "Complete the first vertical slice",
+                    ),
+                    NewDiscoveryTask::new(
+                        "Implement follow-up slice",
+                        "Implement only the second confirmed slice",
+                        "Complete the second bounded slice",
+                    ),
+                ],
+            )]),
+        )
+        .unwrap();
+    service
+        .transition(session_id, DiscoverySessionStatus::AwaitingPlanConfirmation)
+        .unwrap();
+    let plan_subject = service
+        .confirmation_subject(session_id, DiscoveryCheckpoint::DeliveryPlanConfirmation)
+        .unwrap();
+    service
+        .record_user_confirmation(
+            session_id,
+            DiscoveryCheckpoint::DeliveryPlanConfirmation,
+            plan_subject,
+        )
+        .unwrap();
+    service.generate_task_contract_drafts(session_id).unwrap();
+    service
+        .record_discovery_evidence(
+            session_id,
+            "final_discovery_report",
+            "All fixed outputs and bindings validated",
+            json!({}),
+        )
+        .unwrap();
+    service.complete_discovery(session_id).unwrap();
+}

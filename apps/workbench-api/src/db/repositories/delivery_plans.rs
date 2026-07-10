@@ -438,6 +438,31 @@ impl DeliveryPlanRepository {
         })
     }
 
+    pub fn execution_artifact_for_task(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Option<ExecutionArtifactBundle>, DbError> {
+        let session_id = self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT p.session_id FROM internal_tasks t
+                     JOIN delivery_plans p ON p.id = t.delivery_plan_id
+                     WHERE t.id = ?1",
+                    params![task_id.as_str()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(DbError::from)
+        })?;
+        let Some(session_id) = session_id else {
+            return Ok(None);
+        };
+        Ok(self
+            .execution_artifacts(&crate::domain::ids::DiscoverySessionId::new(session_id))?
+            .into_iter()
+            .find(|bundle| bundle.task_id == *task_id))
+    }
+
     fn count_for_session(
         &self,
         session_id: &crate::domain::ids::DiscoverySessionId,

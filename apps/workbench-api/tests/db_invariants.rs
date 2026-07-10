@@ -48,6 +48,118 @@ fn file_database_reopens_with_migrations_and_preserves_projects() {
 }
 
 #[test]
+fn legacy_database_is_upgraded_with_agentic_loop_tables() {
+    let root = tempfile::tempdir().unwrap();
+    let database_path = root.path().join("state/workbench.db");
+    std::fs::create_dir_all(database_path.parent().unwrap()).unwrap();
+    let connection = rusqlite::Connection::open(&database_path).unwrap();
+    connection
+        .execute_batch(include_str!("../migrations/0001_initial.sql"))
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO projects (id, name, root_path, ai_dev_path, status)
+             VALUES ('project_legacy', 'Legacy', '/tmp/legacy', '/tmp/legacy/.ai-dev', 'active')",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+
+    let database = Database::open(&database_path).unwrap();
+    drop(database);
+    let connection = rusqlite::Connection::open(&database_path).unwrap();
+    let project_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM projects WHERE id = 'project_legacy'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let new_table_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name IN (
+               'run_iterations', 'agent_proposals', 'guard_decisions',
+               'material_agent_decisions', 'iteration_results',
+               'verification_results', 'reviewer_results',
+               'progress_evaluations', 'coordinator_dispositions'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    assert_eq!(project_count, 1);
+    assert_eq!(new_table_count, 9);
+}
+
+#[test]
+fn legacy_duplicate_active_runs_are_preserved_but_only_the_latest_remains_active() {
+    let root = tempfile::tempdir().unwrap();
+    let database_path = root.path().join("state/workbench.db");
+    std::fs::create_dir_all(database_path.parent().unwrap()).unwrap();
+    let connection = rusqlite::Connection::open(&database_path).unwrap();
+    connection
+        .execute_batch(include_str!("../migrations/0001_initial.sql"))
+        .unwrap();
+    seed_legacy_task_with_two_queued_runs(&connection);
+    drop(connection);
+
+    let database = Database::open(&database_path).unwrap();
+    drop(database);
+    let connection = rusqlite::Connection::open(&database_path).unwrap();
+    let total: i64 = connection
+        .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
+        .unwrap();
+    let active: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM runs WHERE status IN ('queued', 'preparing', 'running', 'verifying', 'reviewing')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    assert_eq!(total, 2);
+    assert_eq!(active, 1);
+}
+
+fn seed_legacy_task_with_two_queued_runs(connection: &rusqlite::Connection) {
+    connection
+        .execute_batch(
+            "INSERT INTO projects (id, name, root_path, ai_dev_path, status)
+             VALUES ('project_legacy_runs', 'Legacy Runs', '/tmp/legacy-runs', '/tmp/legacy-runs/.ai-dev', 'active');
+             INSERT INTO demands (id, project_id, title, raw_text, status)
+             VALUES ('demand_legacy_runs', 'project_legacy_runs', 'Demand', 'Description', 'planned');
+             INSERT INTO source_of_truth_snapshots
+               (id, demand_id, version, status, content_hash, manifest_path,
+                project_sot_path, prd_path, architecture_path, ui_spec_path,
+                test_plan_path, acceptance_path)
+             VALUES ('snapshot_legacy_runs', 'demand_legacy_runs', 1, 'current', 'hash',
+                     '/tmp/manifest.json', '/tmp/project.md', '/tmp/prd.md',
+                     '/tmp/architecture.md', '/tmp/ui.md', '/tmp/test.md', '/tmp/acceptance.md');
+             INSERT INTO user_stories
+               (id, demand_id, source_snapshot_id, title, body, status)
+             VALUES ('story_legacy_runs', 'demand_legacy_runs', 'snapshot_legacy_runs', 'Story', 'Body', 'ready');
+             INSERT INTO internal_tasks
+               (id, story_id, project_id, demand_id, source_snapshot_id, title, body, status, task_context_hash)
+             VALUES ('task_legacy_runs', 'story_legacy_runs', 'project_legacy_runs', 'demand_legacy_runs', 'snapshot_legacy_runs', 'Task', 'Body', 'ready', 'context-hash');
+             INSERT INTO loop_contracts
+               (id, project_id, demand_id, task_id, source_snapshot_id, source_snapshot_hash,
+                task_context_hash, version, status, loop_type, goal)
+             VALUES ('contract_legacy_runs', 'project_legacy_runs', 'demand_legacy_runs', 'task_legacy_runs',
+                     'snapshot_legacy_runs', 'hash', 'context-hash', 1, 'confirmed', 'task_development', 'Goal');
+             UPDATE internal_tasks SET loop_contract_id = 'contract_legacy_runs' WHERE id = 'task_legacy_runs';
+             INSERT INTO runs
+               (id, task_id, loop_contract_id, source_snapshot_id, source_snapshot_hash,
+                task_context_hash, adapter_kind, status, attempt)
+             VALUES
+               ('run_legacy_1', 'task_legacy_runs', 'contract_legacy_runs', 'snapshot_legacy_runs', 'hash', 'context-hash', 'fake', 'queued', 1),
+               ('run_legacy_2', 'task_legacy_runs', 'contract_legacy_runs', 'snapshot_legacy_runs', 'hash', 'context-hash', 'fake', 'queued', 2);",
+        )
+        .unwrap();
+}
+
+#[test]
 fn only_one_demand_per_project_can_execute() {
     let db = Database::open_in_memory().unwrap();
     let projects = ProjectRepository::new(db.clone());

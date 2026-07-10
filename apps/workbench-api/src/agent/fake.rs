@@ -1,0 +1,166 @@
+use crate::orchestration::reviewer::{
+    ChangeReviewer, ReviewError, ReviewerResult, VerificationResult, VerificationRunner,
+};
+
+use super::adapter::{
+    ActionRequest, AgentAdapter, AgentAdapterError, AgentProposal, IterationResult,
+};
+use super::task_context::{IterationContext, ReviewContext};
+
+#[derive(Debug, Clone)]
+pub struct FakeIteration {
+    proposal: AgentProposal,
+    result: IterationResult,
+}
+
+impl FakeIteration {
+    pub fn new(proposal: AgentProposal, result: IterationResult) -> Self {
+        Self { proposal, result }
+    }
+}
+
+pub struct ScriptedFakeAdapter {
+    script: Vec<FakeIteration>,
+    pending_result: Option<IterationResult>,
+    execution_count: usize,
+}
+
+impl ScriptedFakeAdapter {
+    pub fn new(script: Vec<FakeIteration>) -> Self {
+        Self {
+            script,
+            pending_result: None,
+            execution_count: 0,
+        }
+    }
+
+    pub fn execution_count(&self) -> usize {
+        self.execution_count
+    }
+}
+
+impl AgentAdapter for ScriptedFakeAdapter {
+    fn kind(&self) -> &str {
+        "fake"
+    }
+
+    fn propose(&mut self, _context: &IterationContext) -> Result<AgentProposal, AgentAdapterError> {
+        let iteration = self
+            .script
+            .get((_context.sequence - 1) as usize)
+            .cloned()
+            .ok_or(AgentAdapterError::ScriptExhausted)?;
+        self.pending_result = Some(iteration.result);
+        Ok(iteration.proposal)
+    }
+
+    fn execute(
+        &mut self,
+        context: &IterationContext,
+        _proposal: &AgentProposal,
+        _authorized_actions: &[ActionRequest],
+    ) -> Result<IterationResult, AgentAdapterError> {
+        self.execution_count += 1;
+        let result = self
+            .pending_result
+            .take()
+            .ok_or(AgentAdapterError::MissingPendingProposal)?;
+        for changed_file in &result.changed_files {
+            let path = context.project_root.join(changed_file);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| AgentAdapterError::Runtime(error.to_string()))?;
+            }
+            std::fs::write(
+                path,
+                format!(
+                    "scripted fake adapter state {} for iteration {}\n",
+                    result.observed_state_hash, context.sequence
+                ),
+            )
+            .map_err(|error| AgentAdapterError::Runtime(error.to_string()))?;
+        }
+        Ok(result)
+    }
+}
+
+pub struct ScriptedVerificationRunner {
+    results: Vec<VerificationResult>,
+}
+
+impl ScriptedVerificationRunner {
+    pub fn new(results: Vec<VerificationResult>) -> Self {
+        Self { results }
+    }
+}
+
+impl VerificationRunner for ScriptedVerificationRunner {
+    fn verify(
+        &mut self,
+        _context: &IterationContext,
+        _result: &IterationResult,
+    ) -> Result<VerificationResult, ReviewError> {
+        self.results
+            .get((_context.sequence - 1) as usize)
+            .cloned()
+            .ok_or(ReviewError::ScriptExhausted)
+    }
+}
+
+pub struct ScriptedReviewer {
+    results: Vec<ReviewerResult>,
+    reviewed_source_file_counts: Vec<usize>,
+}
+
+impl ScriptedReviewer {
+    pub fn new(results: Vec<ReviewerResult>) -> Self {
+        Self {
+            results,
+            reviewed_source_file_counts: Vec::new(),
+        }
+    }
+
+    pub fn reviewed_source_file_counts(&self) -> &[usize] {
+        &self.reviewed_source_file_counts
+    }
+}
+
+impl ChangeReviewer for ScriptedReviewer {
+    fn review(
+        &mut self,
+        context: &ReviewContext,
+        _result: &IterationResult,
+        _verification: &VerificationResult,
+    ) -> Result<ReviewerResult, ReviewError> {
+        self.reviewed_source_file_counts
+            .push(context.source_of_truth.len());
+        let mut result = self
+            .results
+            .get((context.iteration.sequence - 1) as usize)
+            .cloned()
+            .ok_or(ReviewError::ScriptExhausted)?;
+        if result.status == crate::orchestration::reviewer::ReviewerStatus::Approved {
+            if result.criterion_results.is_empty() {
+                result.criterion_results = context
+                    .iteration
+                    .contract
+                    .success_criteria
+                    .iter()
+                    .cloned()
+                    .map(|criterion| (criterion, true))
+                    .collect();
+            }
+            if result.evidence_results.is_empty() {
+                result.evidence_results = context
+                    .iteration
+                    .contract
+                    .evidence_required
+                    .iter()
+                    .cloned()
+                    .map(|evidence| (evidence, true))
+                    .collect();
+            }
+        }
+        Ok(result)
+    }
+}

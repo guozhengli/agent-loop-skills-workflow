@@ -1238,17 +1238,19 @@ Task 11 exposes only the fixed seven Source of Truth files, binds freeze confirm
 - Create: `apps/workbench-api/src/agent/fake.rs`
 - Create: `apps/workbench-api/tests/agentic_task_loop.rs`
 
-- [ ] Step 1: Define structured proposal, action class, guard decision, iteration result, reviewer result, progress signal, and coordinator disposition types.
-- [ ] Step 2: Define the adapter trait as a planning/execution runtime bridge, not the completion authority.
-- [ ] Step 3: Implement Task Guard validation for contract, snapshot/context hashes, authority, budgets, blockers, and execution slot.
-- [ ] Step 4: Implement append-only iteration persistence before loop continuation.
-- [ ] Step 5: Implement observable progress and same-class no-progress evaluation.
-- [ ] Step 6: Implement independent reviewer protocol against Source of Truth and evidence.
-- [ ] Step 7: Add a scripted fake adapter that proposes, changes state, fails verification, repairs, and recommends completion.
-- [ ] Step 8: Verify the coordinator automatically continues through routine decisions and one repair cycle without user input.
-- [ ] Step 9: Verify the coordinator rejects a forbidden action and pauses with a structured human escalation packet.
-- [ ] Step 10: Verify only the coordinator marks the task passed after verification and reviewer gates.
-- [ ] Step 11: Verify restart/resume continues from the latest persisted disposition without repeating completed iterations.
+- [x] Step 1: Define structured proposal, action class, guard decision, iteration result, reviewer result, progress signal, and coordinator disposition types.
+- [x] Step 2: Define the adapter trait as a planning/execution runtime bridge, not the completion authority.
+- [x] Step 3: Implement Task Guard validation for contract, snapshot/context hashes, authority, budgets, blockers, and execution slot.
+- [x] Step 4: Implement append-only iteration persistence before loop continuation.
+- [x] Step 5: Implement observable progress and same-class no-progress evaluation.
+- [x] Step 6: Implement independent reviewer protocol against Source of Truth and evidence.
+- [x] Step 7: Add a scripted fake adapter that proposes, changes state, fails verification, repairs, and recommends completion.
+- [x] Step 8: Verify the coordinator automatically continues through routine decisions and one repair cycle without user input.
+- [x] Step 9: Verify the coordinator rejects a forbidden action and pauses with a structured human escalation packet.
+- [x] Step 10: Verify only the coordinator marks the task passed after verification and reviewer gates.
+- [x] Step 11: Verify restart/resume continues from the latest persisted disposition without repeating completed iterations.
+
+Task 12 now provides a durable fake-backed agentic loop rather than an in-memory simulation. The coordinator records a guarded `prepared` iteration before any mutation, atomically persists result/verification/review/progress/disposition afterward, and converts interrupted mutating iterations into a human-reviewed recovery decision instead of replaying them. Task Guard revalidates frozen Source of Truth and generated execution-authority files on every iteration, rejects `.ai-dev` mutation, secret reads, external-symlink escape, unreported file changes, self-asserted delegation, and commands outside the initial strict verification templates. Contract confirmation synchronizes the database and the confirmed Markdown projection, and either side becoming stale removes execution authority. Completion requires an actual workspace delta, change summary, structured verification evidence, independent per-criterion and required-evidence approval, current bindings, and coordinator authority. Blocked runs retain their audit history; a resolved decision releases a fresh run attempt. Migration `0002` preserves legacy run rows while retiring duplicate active runs before adding the active-run uniqueness constraint.
 
 ### Task 13: Add Codex CLI Adapter
 

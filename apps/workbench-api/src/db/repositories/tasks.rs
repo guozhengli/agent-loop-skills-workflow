@@ -85,6 +85,19 @@ impl InternalTaskRepository {
         })
     }
 
+    pub fn set_status(&self, task_id: &TaskId, status: TaskStatus) -> Result<(), DbError> {
+        self.db.with_connection(|connection| {
+            let changed = connection.execute(
+                "UPDATE internal_tasks SET status = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
+                params![status.as_str(), task_id.as_str()],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound);
+            }
+            Ok(())
+        })
+    }
+
     pub fn find(&self, task_id: &TaskId) -> Result<Option<InternalTask>, DbError> {
         self.db.with_connection(|connection| {
             let mut statement = connection.prepare(
@@ -110,10 +123,22 @@ impl InternalTaskRepository {
                         task_context_hash: text(row, "task_context_hash")?,
                         title: text(row, "title")?,
                         body: text(row, "body")?,
-                        status: TaskStatus::NotStarted,
+                        status: parse_status(&text(row, "status")?),
                     })
                 })
                 .transpose()
         })
+    }
+}
+
+fn parse_status(status: &str) -> TaskStatus {
+    match status {
+        "ready" => TaskStatus::Ready,
+        "running" => TaskStatus::Running,
+        "passed" => TaskStatus::Passed,
+        "warning" => TaskStatus::Warning,
+        "failed" => TaskStatus::Failed,
+        "blocked" => TaskStatus::Blocked,
+        _ => TaskStatus::NotStarted,
     }
 }
