@@ -177,11 +177,11 @@ Deliverables:
 - demand-level evidence summary;
 - knowledge candidate extraction placeholder;
 - +1/-1 feedback on a candidate;
-- accepted/rejected demand state.
+- accepted/change-requested demand state.
 
 Done when:
 
-- a user can approve or reject the completed slice;
+- a user can accept the completed slice or request changes with a reason;
 - a knowledge candidate is recorded with source project/task and feedback;
 - the workbench can show the whole chain from demand to evidence.
 
@@ -1302,7 +1302,7 @@ Known MVP boundary: verification commands are explicit, user-confirmed project c
 - [ ] Step 1: Show run console via SSE.
 - [ ] Step 2: Show evidence list and artifacts.
 - [ ] Step 3: Show change summary thread.
-- [ ] Step 4: Add accept/reject controls.
+- [ ] Step 4: Add Accept / Request changes controls.
 - [ ] Step 5: Add one knowledge candidate card with +1/-1 feedback.
 
 ## Explicit Deferrals
