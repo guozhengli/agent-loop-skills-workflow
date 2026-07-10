@@ -4,7 +4,7 @@
 
 **Goal:** Build a personal local Web workbench that turns a vague demand into a confirmed Source of Truth, Loop Contract, Codex-backed task loop, verification evidence, and final acceptance record.
 
-**Architecture:** A local React/Vite frontend talks to a Rust/Axum backend over HTTP and Server-Sent Events. SQLite stores policy acknowledgements, workflow state, indexes, comments, runs, and knowledge metadata, while versioned Markdown under each target project's `.ai-dev/` directory remains the execution-facing audit trail. Fixed System Loop Contracts govern control-plane loops such as Demand Discovery; task-specific Loop Contracts bind agent execution to an immutable Source of Truth snapshot. Agent execution is isolated behind an `AgentAdapter` trait, with a Codex CLI adapter as the first MVP implementation.
+**Architecture:** A local React/Vite frontend talks to a Rust/Axum backend over HTTP and Server-Sent Events. SQLite stores policy acknowledgements, workflow state, autonomous iterations, decisions, evidence, indexes, and knowledge metadata, while versioned Markdown under each target project's `.ai-dev/` directory remains the execution-facing audit trail. Fixed System Loop Contracts govern control-plane loops such as Demand Discovery; task-specific Loop Contracts bind execution to an immutable Source of Truth snapshot. A backend `LoopCoordinator` owns the durable agentic outer loop and uses `AgentAdapter` implementations to invoke Codex CLI or future runtimes.
 
 **Tech Stack:** Rust, Axum, Tokio, rusqlite, SQLite, React, TypeScript, Vite, TanStack Query, SSE, Markdown files, SHA-256 content hashes, Codex CLI.
 
@@ -122,6 +122,9 @@ Purpose: run one Codex-backed task loop behind a stable adapter interface.
 
 Deliverables:
 
+- `LoopCoordinator` durable iteration state machine.
+- `TaskGuard` contract, snapshot, permission, and budget validator.
+- structured agent proposal and guard decision protocol.
 - `AgentAdapter` trait.
 - `CodexCliAdapter`.
 - task context writer.
@@ -130,14 +133,19 @@ Deliverables:
 - run summary collector.
 - file change collector.
 - retry/stop policy evaluator.
+- progress/no-progress evaluator.
+- independent Change Reviewer input/output protocol.
 
 Done when:
 
 - the backend can prepare a task workspace/context;
+- execute multiple autonomous iterations without routine user prompts;
+- automatically authorize ordinary decisions inside the contract and record their rationale;
 - run Codex CLI for one internal task;
 - stream run output to the UI;
 - persist run state transitions;
 - stop on success, failure threshold, cancel, or contract violation.
+- only the coordinator can mark the task passed after verification and independent review.
 
 ### Phase 5: Verification Runner and Evidence
 
@@ -200,6 +208,7 @@ Target Project
 Backend responsibilities:
 
 - enforce workflow invariants;
+- own the durable agentic `LoopCoordinator` and `TaskGuard`;
 - own SQLite migrations and repositories;
 - write and read `.ai-dev/` files;
 - adapt Codex CLI process execution;
@@ -252,6 +261,10 @@ apps/workbench-api/
       run.rs
       evidence.rs
       decision.rs
+      iteration.rs
+      agent_proposal.rs
+      guard_decision.rs
+      reviewer_result.rs
       knowledge.rs
     db/
       mod.rs
@@ -280,6 +293,13 @@ apps/workbench-api/
       task_context.rs
       process.rs
       events.rs
+    orchestration/
+      mod.rs
+      coordinator.rs
+      task_guard.rs
+      progress.rs
+      disposition.rs
+      reviewer.rs
     verification/
       mod.rs
       runner.rs
@@ -504,6 +524,71 @@ runs
   token_usage_json
   metadata_json
 
+run_iterations
+  id
+  run_id
+  sequence
+  status
+  observed_state_hash
+  started_at
+  finished_at
+
+agent_proposals
+  id
+  iteration_id
+  goal
+  understanding_json
+  planned_steps_json
+  expected_files_json
+  requested_actions_json
+  verification_intent_json
+  uncertainty_json
+  contract_clauses_json
+  created_at
+
+guard_decisions
+  id
+  iteration_id
+  status
+  authorized_actions_json
+  rejected_actions_json
+  reason_json
+  created_at
+
+material_agent_decisions
+  id
+  iteration_id
+  decision_class
+  category
+  decision
+  rationale
+  authority_source
+  created_at
+
+reviewer_results
+  id
+  iteration_id
+  status
+  findings_json
+  source_snapshot_id
+  source_snapshot_hash
+  created_at
+
+progress_evaluations
+  id
+  iteration_id
+  progress_status
+  signals_json
+  no_progress_class
+  created_at
+
+coordinator_dispositions
+  id
+  iteration_id
+  disposition
+  reason_json
+  created_at
+
 run_events
   id
   run_id
@@ -606,6 +691,8 @@ Critical constraints:
 - run creation rejects stale snapshot or task-context bindings;
 - `internal_tasks.loop_contract_id` must point to the confirmed contract used for execution;
 - evidence is append-only for completed runs.
+- each coordinator iteration persists proposal, guard, action/result, verification, reviewer, progress, and disposition before another iteration begins;
+- maker-agent completion claims never transition a task to passed without coordinator evidence gates.
 
 ## React/Vite Frontend Plan
 
@@ -713,6 +800,8 @@ AgentAdapter
   collect_file_changes(PreparedWorkspace) -> FileChangeSummary
   cancel(RunId) -> CancelResult
 ```
+
+The adapter is a runtime bridge, not the outer-loop owner. The `LoopCoordinator` follows `docs/architecture/AGENTIC_EXECUTION_MODEL.md` and persists each observe/propose/guard/act/inspect/verify/review/decide iteration. If Codex CLI cannot reliably produce a structured proposal before mutation in one invocation, MVP uses a read-only planning call followed by a guard-approved execution call.
 
 Codex CLI MVP behavior:
 
@@ -1108,20 +1197,35 @@ Phase 1 should not create:
 
 ## Chunk 5: Codex-Backed Task Loop
 
-### Task 12: Add AgentAdapter
+### Task 12: Implement Agentic Loop Coordinator with Fake Adapter
 
 **Files:**
 
+- Create: `apps/workbench-api/src/orchestration/mod.rs`
+- Create: `apps/workbench-api/src/orchestration/coordinator.rs`
+- Create: `apps/workbench-api/src/orchestration/task_guard.rs`
+- Create: `apps/workbench-api/src/orchestration/progress.rs`
+- Create: `apps/workbench-api/src/orchestration/disposition.rs`
+- Create: `apps/workbench-api/src/orchestration/reviewer.rs`
 - Create: `apps/workbench-api/src/agent/mod.rs`
 - Create: `apps/workbench-api/src/agent/adapter.rs`
 - Create: `apps/workbench-api/src/agent/task_context.rs`
 - Create: `apps/workbench-api/src/agent/events.rs`
 - Create: `apps/workbench-api/src/agent/process.rs`
+- Create: `apps/workbench-api/src/agent/fake.rs`
+- Create: `apps/workbench-api/tests/agentic_task_loop.rs`
 
-- [ ] Step 1: Define adapter trait and event types.
-- [ ] Step 2: Write task context from Source of Truth, task, and Loop Contract.
-- [ ] Step 3: Add a fake adapter for tests.
-- [ ] Step 4: Verify run event persistence with the fake adapter.
+- [ ] Step 1: Define structured proposal, action class, guard decision, iteration result, reviewer result, progress signal, and coordinator disposition types.
+- [ ] Step 2: Define the adapter trait as a planning/execution runtime bridge, not the completion authority.
+- [ ] Step 3: Implement Task Guard validation for contract, snapshot/context hashes, authority, budgets, blockers, and execution slot.
+- [ ] Step 4: Implement append-only iteration persistence before loop continuation.
+- [ ] Step 5: Implement observable progress and same-class no-progress evaluation.
+- [ ] Step 6: Implement independent reviewer protocol against Source of Truth and evidence.
+- [ ] Step 7: Add a scripted fake adapter that proposes, changes state, fails verification, repairs, and recommends completion.
+- [ ] Step 8: Verify the coordinator automatically continues through routine decisions and one repair cycle without user input.
+- [ ] Step 9: Verify the coordinator rejects a forbidden action and pauses with a structured human escalation packet.
+- [ ] Step 10: Verify only the coordinator marks the task passed after verification and reviewer gates.
+- [ ] Step 11: Verify restart/resume continues from the latest persisted disposition without repeating completed iterations.
 
 ### Task 13: Add Codex CLI Adapter
 
@@ -1130,10 +1234,12 @@ Phase 1 should not create:
 - Create: `apps/workbench-api/src/agent/codex_cli.rs`
 
 - [ ] Step 1: Check Codex CLI availability.
-- [ ] Step 2: Build command invocation from task context.
-- [ ] Step 3: Stream stdout/stderr into run events.
-- [ ] Step 4: Support cancellation.
-- [ ] Step 5: Collect run summary and changed-file summary.
+- [ ] Step 2: Determine and test whether Codex CLI can reliably produce a structured read-only proposal before mutation.
+- [ ] Step 3: Build one-call or two-call planning/execution invocation according to that capability result.
+- [ ] Step 4: Stream stdout/stderr and structured adapter events into the coordinator iteration.
+- [ ] Step 5: Support process-group cancellation and orphan reconciliation.
+- [ ] Step 6: Collect runtime summary, usage, action results, and changed-file summary without declaring task completion.
+- [ ] Step 7: Run the same coordinator contract tests against Codex adapter test doubles/fixtures.
 
 ## Chunk 6: Verification, Evidence, Acceptance
 

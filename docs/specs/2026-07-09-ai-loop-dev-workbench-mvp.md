@@ -329,6 +329,12 @@ Normative architecture documents:
 - `docs/architecture/STATE_MACHINES.md`
 - `docs/architecture/SOURCE_OF_TRUTH_VERSIONING.md`
 - `docs/architecture/LOCAL_SECURITY_MODEL.md`
+- `docs/architecture/AGENTIC_EXECUTION_MODEL.md`
+
+Accepted UI baseline:
+
+- `docs/design/WORKBENCH_UI_DIRECTION.md`
+- `prototypes/demand-discovery-workbench.html`
 
 AgentAdapter contract should support:
 
@@ -341,6 +347,8 @@ collect file changes
 stop/cancel
 return run summary
 ```
+
+`AgentAdapter` is not the autonomous loop controller. The backend `LoopCoordinator` owns observe, propose, guard, act, inspect, verify, review, decide, and persist. The adapter only translates this protocol to Codex CLI or another runtime. Task completion is decided by the coordinator from deterministic evidence and independent review, never by the maker agent alone.
 
 ## Project Storage Model
 
