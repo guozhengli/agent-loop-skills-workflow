@@ -67,9 +67,14 @@ Target project execution state:
 
 SQLite stores indexes, statuses, comments, run events, and UI state. Markdown under `.ai-dev/` stores the execution-facing audit trail that agents read.
 
-## Execution Gate
+System Loop Contracts are versioned Workbench assets. Target projects store policy references, hashes, acknowledgements, and session evidence, but they cannot edit the policy definition inside a demand.
 
-No automation may run without a user-confirmed Loop Contract.
+## Loop Gates
+
+No loop may run without an applicable contract:
+
+- Demand Discovery requires acknowledgement of the fixed `system.demand-discovery@1` System Loop Contract.
+- Project mutation or command execution requires a confirmed task-specific Loop Contract bound to a frozen Source of Truth snapshot.
 
 The API must reject task-run creation when:
 
@@ -77,6 +82,8 @@ The API must reject task-run creation when:
 - the Loop Contract is still a draft;
 - the Loop Contract was rejected or superseded;
 - the task context no longer matches the confirmed contract.
+
+The discovery API must reject planning actions when the policy version is not acknowledged. Discovery may write only draft and audit files under `.ai-dev`; it cannot modify product files or launch project commands.
 
 ## Local Permissions
 
@@ -88,6 +95,8 @@ After the user authorizes a target project directory, the MVP may:
 - start a local dev server when required for verification;
 - run browser verification for local pages;
 - inspect non-sensitive tool versions.
+
+These broader actions apply only to confirmed task execution. System Discovery authority is limited to non-sensitive reads and `.ai-dev` planning writes.
 
 The MVP must ask before:
 

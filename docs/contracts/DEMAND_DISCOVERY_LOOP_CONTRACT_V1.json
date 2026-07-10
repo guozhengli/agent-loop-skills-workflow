@@ -1,0 +1,107 @@
+{
+  "policy_id": "system.demand-discovery",
+  "version": "1.0.0",
+  "loop_type": "demand_discovery",
+  "authority": ["planning_read", "planning_write"],
+  "allow_project_execution": false,
+  "required_domains": [
+    "product_intent",
+    "scope",
+    "user_flows",
+    "functional_requirements",
+    "architecture",
+    "ui_ux",
+    "testing",
+    "security_permissions",
+    "execution_boundary",
+    "delivery_plan",
+    "risks_assumptions"
+  ],
+  "allowed_domain_statuses": [
+    "confirmed",
+    "not_applicable_with_reason",
+    "blocked_for_user_decision"
+  ],
+  "required_checkpoints": [
+    "policy_acknowledgement",
+    "scope_confirmation",
+    "design_confirmation",
+    "source_of_truth_freeze_confirmation",
+    "delivery_plan_confirmation"
+  ],
+  "required_demand_files": [
+    "policy-reference.md",
+    "demand.md",
+    "discovery.md",
+    "assumptions.md",
+    "decisions.md",
+    "readiness.md"
+  ],
+  "required_source_of_truth_files": [
+    "PROJECT_SOURCE_OF_TRUTH.md",
+    "PRD.md",
+    "ARCHITECTURE.md",
+    "UI_SPEC.md",
+    "TEST_PLAN.md",
+    "ACCEPTANCE.md",
+    "DECISION_BOUNDARY.md"
+  ],
+  "allowed_operations": [
+    "read_ai_dev_files",
+    "read_non_sensitive_project_files",
+    "inspect_project_with_mediated_read_only_tools",
+    "record_question_answer",
+    "record_assumption",
+    "record_decision",
+    "write_demand_draft",
+    "write_source_of_truth_draft",
+    "validate_discovery_artifacts",
+    "freeze_snapshot_after_user_confirmation",
+    "generate_story_task_drafts",
+    "generate_task_contract_drafts",
+    "record_confirmation",
+    "record_discovery_evidence"
+  ],
+  "forbidden_operations": [
+    "write_product_file",
+    "execute_arbitrary_command",
+    "run_test_or_dev_server",
+    "install_dependency_or_software",
+    "execute_implementation_agent",
+    "create_task_run",
+    "read_secret",
+    "transmit_private_data_without_approval",
+    "confirm_on_behalf_of_user",
+    "silently_expand_scope",
+    "delete_or_modify_frozen_history",
+    "grant_additional_authority"
+  ],
+  "readiness": {
+    "mode": "all_required_gates",
+    "allow_percentage_override": false,
+    "require_no_critical_assumptions": true,
+    "require_structural_validation": true,
+    "require_requirement_acceptance_mapping": true,
+    "require_ui_state_coverage": true,
+    "require_architecture_consistency": true,
+    "require_test_evidence_mapping": true,
+    "require_decision_boundary_coverage": true,
+    "require_cross_file_consistency": true
+  },
+  "limits": {
+    "max_focused_attempts_per_critical_domain": 3,
+    "max_consecutive_no_progress_interactions": 3
+  },
+  "success_requires": [
+    "all_readiness_gates_pass",
+    "all_required_files_exist",
+    "all_required_checkpoints_confirmed",
+    "immutable_snapshot_created",
+    "snapshot_content_hash_created",
+    "delivery_plan_references_snapshot",
+    "at_least_one_testable_internal_task",
+    "task_contract_drafts_reference_snapshot",
+    "no_project_execution_occurred",
+    "discovery_evidence_persisted"
+  ]
+}

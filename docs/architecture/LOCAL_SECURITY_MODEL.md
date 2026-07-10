@@ -1,0 +1,55 @@
+# Local Security Model
+
+Date: 2026-07-10
+
+## Security Boundary
+
+The workbench is local, but its API can modify files and launch processes. Loopback networking alone is not an authorization mechanism.
+
+## API Rules
+
+- bind to `127.0.0.1` by default;
+- allow only configured Workbench Web origins, never permissive CORS in a runnable release;
+- generate a local session token at startup and require it for state-changing requests;
+- reject browser requests with an invalid origin or missing token;
+- do not expose the API on a LAN interface without a separate explicit design and confirmation.
+
+## Project Authorization
+
+- canonicalize the authorized project root before storing it;
+- canonicalize every requested path before access;
+- reject paths outside the authorized root;
+- treat symlinks that resolve outside the root as out of scope;
+- grant `.ai-dev` planning writes separately from product-file execution writes;
+- require an applicable System Loop Contract or Task Loop Contract for each operation class.
+
+## Command Execution
+
+- represent commands as structured executable, argv, cwd, timeout, and environment policy;
+- do not construct arbitrary shell strings from model output;
+- apply command allow/deny checks from the Task Loop Contract;
+- start child processes in a controllable process group;
+- cancel the complete process group and record the reason;
+- cap runtime and captured output;
+- record exit code and redacted output summaries.
+
+## Secrets and Environment
+
+- never read `.env`, keys, token files, credential stores, or certificates without explicit per-action confirmation;
+- pass only an allowlisted subset of environment variables to agents and verification commands;
+- redact likely secrets from persisted logs and UI events;
+- never include secret values in task context, evidence, or change summaries.
+
+## Git and User Changes
+
+- record git status and a file baseline before project execution;
+- never discard user changes with reset, checkout, clean, or overwrite operations;
+- prevent task agents from modifying `.git`, frozen Source of Truth snapshots, confirmed contracts, and historical evidence;
+- when a target project is dirty, identify existing changes and ensure the task change summary distinguishes them from agent changes;
+- non-git projects use a conservative filesystem manifest and hash baseline.
+
+## Discovery-Specific Boundary
+
+Demand Discovery runs in planning authority only. It may inspect non-sensitive project context and write demand drafts under `.ai-dev`; it cannot modify product files or execute project commands.
+
+Where an AI adapter is used for discovery, it should operate in a workbench-controlled planning workspace. The backend mediates draft writes instead of granting the adapter direct project write access.

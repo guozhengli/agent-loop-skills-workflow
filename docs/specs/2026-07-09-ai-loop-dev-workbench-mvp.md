@@ -21,11 +21,14 @@ The first successful MVP should complete one simple real Web project from end to
 
 ```text
 vague demand
+-> user acknowledges fixed Demand Discovery Loop Contract version
 -> AI-guided clarification
 -> PRD / architecture / UI / test plan
--> user freezes Source of Truth and Loop Contracts
+-> user freezes an immutable Source of Truth snapshot
 -> system splits demand into user stories and internal tasks
--> user confirms plan
+-> user confirms delivery plan
+-> system generates task-specific Loop Contracts bound to the snapshot
+-> user confirms the selected task Loop Contract
 -> Codex-first task loops implement the project
 -> unit / integration / E2E / browser verification pass
 -> user reviews final evidence and accepts
@@ -39,7 +42,7 @@ CI/CD, K8s/VM deployment, multi-user SaaS, mobile app generation, and full self-
 
 A local software project managed by the workbench.
 
-Different projects may execute concurrently. Within one project, only one demand may be actively executing at a time.
+Different projects may execute concurrently. Within one project, only one demand may be in the `executing` state at a time.
 
 ### Demand
 
@@ -57,7 +60,9 @@ Project
 Rules:
 
 - One project may have many draft/backlog demands.
-- One project may have only one active executing demand.
+- One project may have only one demand in the `executing` state.
+- The demand currently selected in the UI is not necessarily the executing demand.
+- Creating or selecting a draft demand must not deactivate an executing demand.
 - If the user adds a new idea while a demand is executing, the system must classify it as a current-demand change, a later demand, or unrelated.
 
 ### Source of Truth
@@ -74,17 +79,29 @@ MVP files:
   UI_SPEC.md
   TEST_PLAN.md
   ACCEPTANCE.md
+  DECISION_BOUNDARY.md
 ```
 
-The Web UI may store comments and indexes in SQLite, but execution agents read synchronized Markdown.
+The Web UI may store comments and indexes in SQLite, but execution agents read synchronized Markdown. Every frozen Source of Truth is an immutable snapshot with an id and content hash. Task plans, Task Loop Contracts, runs, verification, and acceptance records must reference that snapshot.
 
-### Loop Contract
+### Loop Contracts
 
-Every automated loop must have a user-confirmed contract before it can execute.
+Every loop must execute under an applicable contract. The MVP has two contract layers:
 
-No Loop Contract, no automation.
+1. **System Loop Contract**: fixed, product-owned, versioned policy for a repeatable control-plane loop. The user acknowledges its version, but a demand cannot weaken its goals, required files, readiness gates, forbidden actions, or confirmation points.
+2. **Task Loop Contract**: task-specific contract generated from a frozen Source of Truth snapshot and explicitly confirmed by the user before project mutation or command execution.
 
-Required fields:
+No applicable acknowledged or confirmed contract, no loop.
+
+The first System Loop Contract is:
+
+```text
+system.demand-discovery@1
+```
+
+Its human-readable normative definition is `docs/contracts/DEMAND_DISCOVERY_LOOP_CONTRACT_V1.md`; its machine-enforced definition is `docs/contracts/DEMAND_DISCOVERY_LOOP_CONTRACT_V1.json`.
+
+Required Task Loop Contract fields:
 
 ```text
 Loop type
@@ -99,6 +116,9 @@ Retry policy
 Human decision points
 Evidence required
 Downstream effects
+Source of Truth snapshot id and hash
+Task context hash
+Execution budgets and timeouts
 ```
 
 ### Decision Boundary
@@ -113,7 +133,19 @@ During execution, AI should not ask the user for ordinary implementation choices
 
 Purpose: turn vague demand into clear Source of Truth.
 
-AI asks questions until readiness is sufficient. It should not allow execution if key uncertainty remains.
+The loop runs under the fixed `system.demand-discovery@1` System Loop Contract. AI asks questions until every required discussion domain is confirmed, explicitly not applicable, or blocked for a user decision. It cannot modify product files, run project commands, or start implementation.
+
+The fixed contract defines:
+
+- mandatory discussion domains;
+- questioning and no-progress rules;
+- allowed read and `.ai-dev` planning-write actions;
+- forbidden project-execution actions;
+- required draft and Source of Truth files;
+- readiness validation;
+- user confirmation checkpoints;
+- snapshot freeze sequence;
+- required discovery evidence.
 
 Readiness gates:
 
@@ -124,6 +156,19 @@ UI readiness
 Test readiness
 Loop contract readiness
 Decision boundary readiness
+```
+
+Discovery completion sequence:
+
+```text
+acknowledge fixed discovery policy
+-> clarify and write demand drafts
+-> confirm scope and material design decisions
+-> confirm Source of Truth freeze
+-> create immutable snapshot id and hash
+-> generate stories and internal tasks
+-> confirm delivery plan
+-> generate unconfirmed Task Loop Contract drafts
 ```
 
 ### Change Intake Loop
@@ -138,7 +183,7 @@ user adds idea
 -> Change Intake Agent asks why, when, scope, success criteria
 -> recommends join current demand / backlog / split / reject
 -> user confirms
--> update Source of Truth, tasks, or backlog
+-> create a replacement Source of Truth snapshot, update tasks, or add a backlog demand
 ```
 
 ### Task Development Loop
@@ -149,7 +194,7 @@ Flow:
 
 ```text
 read Task Context + Source of Truth + Loop Contract
--> Task Guard checks boundaries
+-> Task Guard verifies policy, snapshot hash, task-context hash, permissions, and budgets
 -> AgentAdapter runs Codex CLI
 -> Verification Runner executes tests and browser checks
 -> Change Reviewer checks against Source of Truth
@@ -278,6 +323,13 @@ Project storage
   global local database for UI indexes and knowledge registry
 ```
 
+Normative architecture documents:
+
+- `docs/architecture/LOOP_POLICY_MODEL.md`
+- `docs/architecture/STATE_MACHINES.md`
+- `docs/architecture/SOURCE_OF_TRUTH_VERSIONING.md`
+- `docs/architecture/LOCAL_SECURITY_MODEL.md`
+
 AgentAdapter contract should support:
 
 ```text
@@ -337,6 +389,13 @@ Allowed system reads:
 - check tool availability
 - inspect non-sensitive versions
 - inspect ports/processes needed for dev server
+
+Demand Discovery receives planning authority only:
+
+- read non-sensitive project context;
+- write draft and audit files under `.ai-dev`;
+- no product-file mutation;
+- no arbitrary command, test, server, installer, migration, or implementation-agent execution.
 
 Requires confirmation:
 
@@ -412,11 +471,13 @@ Build a vertical slice:
 ```text
 create project
 enter vague demand
+acknowledge fixed Demand Discovery Loop Contract
 AI generates clarification questions
-freeze minimal Source of Truth
+generate and validate all required discovery files
+confirm and freeze an immutable Source of Truth snapshot
 split one demand into 2-3 user stories
-confirm one user story
-generate Loop Contract
+confirm delivery plan
+generate and confirm one task-specific Loop Contract
 run one Codex-backed task loop
 run tests/browser verification
 show Change Summary and Evidence

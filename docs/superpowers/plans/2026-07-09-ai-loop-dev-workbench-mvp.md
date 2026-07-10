@@ -4,9 +4,9 @@
 
 **Goal:** Build a personal local Web workbench that turns a vague demand into a confirmed Source of Truth, Loop Contract, Codex-backed task loop, verification evidence, and final acceptance record.
 
-**Architecture:** A local React/Vite frontend talks to a Rust/Axum backend over HTTP and Server-Sent Events. SQLite stores UI indexes, workflow state, comments, runs, and knowledge metadata, while synchronized Markdown files under each target project's `.ai-dev/` directory remain the execution-facing source of truth. Agent execution is isolated behind an `AgentAdapter` trait, with a Codex CLI adapter as the first MVP implementation.
+**Architecture:** A local React/Vite frontend talks to a Rust/Axum backend over HTTP and Server-Sent Events. SQLite stores policy acknowledgements, workflow state, indexes, comments, runs, and knowledge metadata, while versioned Markdown under each target project's `.ai-dev/` directory remains the execution-facing audit trail. Fixed System Loop Contracts govern control-plane loops such as Demand Discovery; task-specific Loop Contracts bind agent execution to an immutable Source of Truth snapshot. Agent execution is isolated behind an `AgentAdapter` trait, with a Codex CLI adapter as the first MVP implementation.
 
-**Tech Stack:** Rust, Axum, Tokio, SQLx or rusqlite, SQLite, React, TypeScript, Vite, TanStack Query, SSE, Markdown files, Codex CLI.
+**Tech Stack:** Rust, Axum, Tokio, rusqlite, SQLite, React, TypeScript, Vite, TanStack Query, SSE, Markdown files, SHA-256 content hashes, Codex CLI.
 
 ---
 
@@ -17,6 +17,7 @@ The project is a local engineering workbench for loop-driven AI development. It 
 The core principle is **Definition Before Autonomy**:
 
 - before execution, AI must keep asking until PRD, architecture, UI, test plan, acceptance criteria, decision boundary, and Loop Contract are sufficiently clear;
+- the initial discovery conversation runs under a fixed, versioned System Loop Contract whose required domains, outputs, boundaries, gates, and confirmations cannot be weakened by a demand;
 - after the user confirms a Loop Contract, AI should make ordinary implementation decisions inside the agreed boundary;
 - when AI hits missing scope, repeated failures, architecture/product uncertainty, permission/security risk, or a contract violation, it must pause and ask the user.
 
@@ -35,6 +36,7 @@ Deliverables:
 - `docs/architecture/LOCAL_RUNTIME.md`: how the local workbench is started and where data lives.
 - `docs/product/MVP_VERTICAL_SLICE.md`: concise statement of the first end-to-end slice.
 - `examples/target-project/.ai-dev/`: sample project execution context fixture.
+- `docs/contracts/DEMAND_DISCOVERY_LOOP_CONTRACT_V1.md`: fixed first-loop policy.
 - `data/`: ignored local SQLite runtime directory, documented but not committed with real state.
 
 Done when:
@@ -51,62 +53,68 @@ Purpose: define the durable state model and synchronize workflow state to `.ai-d
 Deliverables:
 
 - SQLite schema for projects, demands, source snapshots, loop contracts, stories, tasks, runs, evidence, decisions, comments, knowledge candidates, and UI state.
+- policy registry, project policy acknowledgements, discovery sessions, checkpoint confirmations, and immutable snapshot hashes;
 - Rust domain models and repository layer.
 - Markdown writer/reader for `.ai-dev/` project files.
-- Single-active-demand invariant per project.
+- Single-executing-demand invariant per project, independent from UI selection.
 - Contract gate invariant: no task run can start unless the linked Loop Contract is confirmed.
 
 Done when:
 
 - a local project can be registered;
-- a draft demand can be created;
+- multiple draft/backlog demands can coexist while at most one demand executes;
+- the fixed discovery policy can be acknowledged and attached to a discovery session;
 - Source of Truth files can be generated and updated;
+- a frozen Source of Truth snapshot cannot be edited and has a reproducible content hash;
 - a confirmed Loop Contract can be persisted;
 - attempts to start a run without a confirmed contract fail with a typed domain error.
 
-### Phase 2: React Workbench Board and Confirmation UX
+### Phase 2: Fixed Demand Discovery Contract Engine
 
-Purpose: expose the workflow as an engineering board similar in feel to the Codex app.
-
-Deliverables:
-
-- Project sidebar.
-- Active demand view.
-- Source of Truth side panel.
-- Demand discovery workspace.
-- User story and internal task board.
-- Loop Contract review/confirm screen.
-- Decision queue for exceptions.
-- Evidence drawer and change summary thread.
-
-Done when:
-
-- the user can create/select a project;
-- enter a vague demand;
-- view generated Source of Truth drafts;
-- review and confirm a Loop Contract;
-- see task states and evidence placeholders.
-
-### Phase 3: Demand Discovery MVP
-
-Purpose: turn a vague demand into minimal frozen planning artifacts before automation.
-
-MVP can start with a deterministic/manual-assist loop instead of a full LLM demand agent. The important product behavior is the gate: execution is not allowed until readiness is explicit.
+Purpose: execute the first user-facing requirements loop under `system.demand-discovery@1` without granting project-execution authority.
 
 Deliverables:
 
-- demand readiness checklist;
-- question/answer records;
-- draft PRD, architecture, UI spec, test plan, acceptance file generation;
-- user confirmation flow for freezing Source of Truth;
-- split one demand into 2-3 user stories and 1-3 internal tasks;
-- generated Loop Contract draft for a selected task.
+- packaged and content-hashed System Loop Contract;
+- project policy acknowledgement;
+- discovery session state machine;
+- required-domain readiness matrix;
+- question, answer, assumption, and decision records;
+- five explicit confirmation checkpoints;
+- demand draft file generation and structural validation;
+- immutable Source of Truth snapshot creation;
+- story/task generation bound to the snapshot;
+- unconfirmed Task Loop Contract draft generation.
 
 Done when:
 
-- a vague demand can become a frozen minimal Source of Truth;
-- one user story can produce one executable internal task;
-- the generated Loop Contract must be explicitly confirmed by the user.
+- discovery cannot start before policy acknowledgement;
+- every required domain is confirmed, explicitly not applicable, or blocked;
+- discovery cannot write product files or launch project commands;
+- freeze and delivery-plan confirmations cannot be inferred by the AI;
+- successful completion produces all fixed artifacts and evidence defined by the policy.
+
+### Phase 3: React Workbench Board and Confirmation UX
+
+Purpose: expose the contract-governed workflow as an engineering board similar in feel to the Codex app.
+
+Deliverables:
+
+- Project sidebar and separate selected/executing demand indicators;
+- Demand Discovery workspace driven by the fixed policy domains;
+- readiness and blocker panel;
+- Source of Truth draft/snapshot side panel;
+- scope, design, freeze, delivery-plan, and task-contract confirmation screens;
+- user story and internal task board;
+- decision queue for exceptions;
+- evidence drawer and change summary thread.
+
+Done when:
+
+- the user can see the policy version and acknowledgement status;
+- the UI cannot skip required domains or confirmation checkpoints;
+- the user can inspect exact files before freeze;
+- unconfirmed Task Loop Contracts keep all run actions disabled.
 
 ### Phase 4: AgentAdapter and Codex CLI Task Loop
 
@@ -293,10 +301,16 @@ API route groups:
 - `POST /api/projects`
 - `GET /api/projects`
 - `GET /api/projects/:project_id`
+- `GET /api/system-loop-policies/:policy_id/versions/:version`
+- `POST /api/projects/:project_id/policy-acknowledgements`
 - `POST /api/projects/:project_id/demands`
 - `GET /api/projects/:project_id/demands`
 - `GET /api/demands/:demand_id`
-- `POST /api/demands/:demand_id/discovery/questions`
+- `POST /api/demands/:demand_id/discovery-sessions`
+- `GET /api/discovery-sessions/:session_id`
+- `POST /api/discovery-sessions/:session_id/interactions`
+- `POST /api/discovery-sessions/:session_id/domain-statuses`
+- `POST /api/discovery-sessions/:session_id/checkpoints/:checkpoint/confirm`
 - `POST /api/demands/:demand_id/source-of-truth/draft`
 - `POST /api/demands/:demand_id/source-of-truth/freeze`
 - `POST /api/demands/:demand_id/stories`
@@ -324,37 +338,103 @@ projects
   created_at
   updated_at
 
+system_loop_policies
+  policy_id
+  version
+  content_hash
+  contract_path
+  status
+  created_at
+
+project_policy_acknowledgements
+  id
+  project_id
+  policy_id
+  policy_version
+  policy_hash
+  acknowledged_at
+
 demands
   id
   project_id
   title
   raw_text
   status
-  active
-  readiness_json
+  is_current
   created_at
   updated_at
+
+discovery_sessions
+  id
+  project_id
+  demand_id
+  policy_id
+  policy_version
+  policy_hash
+  acknowledgement_id
+  status
+  no_progress_count
+  created_at
+  completed_at
+
+discovery_domain_statuses
+  session_id
+  domain
+  status
+  reason
+  updated_at
+
+discovery_interactions
+  id
+  session_id
+  sequence
+  interaction_type
+  body_json
+  created_at
+
+confirmation_records
+  id
+  project_id
+  demand_id
+  session_id
+  checkpoint
+  subject_type
+  subject_id
+  subject_hash
+  confirmed_at
 
 source_of_truth_snapshots
   id
   demand_id
+  parent_snapshot_id
+  discovery_session_id
+  policy_id
+  policy_version
+  policy_hash
   version
   status
+  manifest_path
+  content_hash
   project_sot_path
   prd_path
   architecture_path
   ui_spec_path
   test_plan_path
   acceptance_path
+  decision_boundary_path
   summary
   created_at
   confirmed_at
+  confirmation_id
 
 loop_contracts
   id
   project_id
   demand_id
   task_id
+  source_snapshot_id
+  source_snapshot_hash
+  task_context_hash
   version
   status
   loop_type
@@ -370,12 +450,19 @@ loop_contracts
   evidence_required_json
   downstream_effects_json
   decision_boundary_json
+  max_attempts
+  max_wall_clock_seconds
+  no_progress_attempts
+  command_timeout_seconds
+  max_output_bytes
+  max_agent_turns
   created_at
   confirmed_at
 
 user_stories
   id
   demand_id
+  source_snapshot_id
   title
   body
   status
@@ -389,6 +476,7 @@ internal_tasks
   story_id
   demand_id
   project_id
+  source_snapshot_id
   loop_contract_id
   title
   body
@@ -402,6 +490,9 @@ runs
   id
   task_id
   loop_contract_id
+  source_snapshot_id
+  source_snapshot_hash
+  task_context_hash
   adapter_kind
   status
   attempt
@@ -506,8 +597,13 @@ agent_adapters
 
 Critical constraints:
 
-- at most one `demands.active = true` for a project where status is executing;
+- at most one demand with `status = executing` per project; `is_current` is independent UI state;
+- discovery sessions require an acknowledgement whose policy id, version, and hash match the packaged System Loop Contract;
+- all fixed discovery domains and confirmation checkpoints must satisfy `system.demand-discovery@1` before completion;
+- frozen Source of Truth snapshots are immutable and content-addressed;
+- stories, tasks, Task Loop Contracts, and runs reference one snapshot id and hash;
 - `runs` require a confirmed `loop_contracts.status = confirmed`;
+- run creation rejects stale snapshot or task-context bindings;
 - `internal_tasks.loop_contract_id` must point to the confirmed contract used for execution;
 - evidence is append-only for completed runs.
 
@@ -628,7 +724,7 @@ Codex CLI MVP behavior:
 - collect changed files using git when available, otherwise filesystem timestamps or a conservative changed-file summary;
 - never approve its own completion without Verification Runner evidence.
 
-MVP can start without parallel worktrees because the product constraint says one active demand per project. Worktrees can be added later for task isolation or future parallelism.
+MVP can start without parallel worktrees because one project has at most one executing demand and task execution is sequential in the first vertical slice. Before direct project execution, the workbench must record and protect existing user changes as defined by the local security model. Worktrees can be added later for stronger task isolation or future parallelism.
 
 ## `.ai-dev` File Structure
 
@@ -643,13 +739,35 @@ Target project layout:
     UI_SPEC.md
     TEST_PLAN.md
     ACCEPTANCE.md
+    DECISION_BOUNDARY.md
   demands/
     DEMAND-0001/
+      policy-reference.md
       demand.md
       discovery.md
+      assumptions.md
+      decisions.md
       readiness.md
       stories.md
       freeze-record.md
+      source-of-truth-draft/
+        PROJECT_SOURCE_OF_TRUTH.md
+        PRD.md
+        ARCHITECTURE.md
+        UI_SPEC.md
+        TEST_PLAN.md
+        ACCEPTANCE.md
+        DECISION_BOUNDARY.md
+      source-of-truth-snapshots/
+        SOT-0001/
+          manifest.json
+          PROJECT_SOURCE_OF_TRUTH.md
+          PRD.md
+          ARCHITECTURE.md
+          UI_SPEC.md
+          TEST_PLAN.md
+          ACCEPTANCE.md
+          DECISION_BOUNDARY.md
   loop-contracts/
     CONTRACT-0001.md
   tasks/
@@ -691,14 +809,18 @@ Scenario:
 ```text
 create project
 -> enter vague demand
+-> acknowledge system.demand-discovery@1
 -> generate clarification questions
 -> record user answers
--> produce minimal Source of Truth drafts
--> freeze Source of Truth
+-> complete all fixed discovery domains
+-> produce and validate required discovery files
+-> confirm scope and material design choices
+-> confirm and freeze an immutable Source of Truth snapshot
 -> split into 2-3 user stories
 -> select one user story and one internal task
--> generate Loop Contract
--> user confirms Loop Contract
+-> confirm delivery plan
+-> generate a Task Loop Contract bound to the snapshot
+-> user separately confirms the Task Loop Contract
 -> run Codex-backed task loop
 -> run verification
 -> show evidence and change summary
@@ -710,15 +832,18 @@ Slice implementation order:
 
 1. Health endpoint and frontend shell.
 2. Project registration and `.ai-dev` initializer.
-3. Demand create/read and active-demand guard.
-4. Source of Truth file generation.
-5. Loop Contract create/confirm and no-contract execution guard.
-6. Story/task generation as deterministic backend actions.
-7. Codex adapter availability check and dry-run event streaming.
-8. Real Codex CLI run for one task.
-9. Verification command runner.
-10. Evidence and change summary UI.
-11. Acceptance and knowledge feedback.
+3. System policy registry and project acknowledgement.
+4. Demand create/read with separate selected and executing state.
+5. Discovery session state machine, fixed domains, and checkpoint confirmations.
+6. Demand draft file generation and validation.
+7. Immutable Source of Truth snapshot and content hashing.
+8. Story/task generation bound to the snapshot and delivery-plan confirmation.
+9. Task Loop Contract create/confirm with snapshot, context, and budget gates.
+10. Codex adapter availability check and dry-run event streaming.
+11. Real Codex CLI run for one task.
+12. Verification command runner.
+13. Evidence and change summary UI.
+14. Acceptance and knowledge feedback.
 
 ## First Stage Files and Modules
 
@@ -800,10 +925,10 @@ Phase 1 should not create:
 - Create: `docs/architecture/LOCAL_RUNTIME.md`
 - Create: `docs/product/MVP_VERTICAL_SLICE.md`
 
-- [ ] Step 1: Write `LOCAL_RUNTIME.md` with local process topology, storage paths, and safety boundaries.
-- [ ] Step 2: Write `MVP_VERTICAL_SLICE.md` with the one-demand, one-task Codex-backed loop scenario.
-- [ ] Step 3: Confirm both docs explicitly state that no automation can run without a confirmed Loop Contract.
-- [ ] Step 4: Confirm both docs exclude CI/CD, K8s/VM deployment, multi-user SaaS, mobile, and line-level diff comments.
+- [x] Step 1: Write `LOCAL_RUNTIME.md` with local process topology, storage paths, and safety boundaries.
+- [x] Step 2: Write `MVP_VERTICAL_SLICE.md` with the one-demand, one-task Codex-backed loop scenario.
+- [x] Step 3: Document applicable System/Task Loop Contract gates.
+- [x] Step 4: Confirm both docs exclude CI/CD, K8s/VM deployment, multi-user SaaS, mobile, and line-level diff comments.
 
 ### Task 2: Create Backend App Shell
 
@@ -817,11 +942,11 @@ Phase 1 should not create:
 - Create: `apps/workbench-api/src/routes/mod.rs`
 - Create: `apps/workbench-api/src/routes/health.rs`
 
-- [ ] Step 1: Add Rust crate with Axum/Tokio dependencies.
-- [ ] Step 2: Add config struct for bind address and database path using placeholders or defaults only.
-- [ ] Step 3: Add typed app error.
-- [ ] Step 4: Add `/api/health`.
-- [ ] Step 5: Run backend formatting and tests.
+- [x] Step 1: Add Rust crate with Axum/Tokio dependencies.
+- [x] Step 2: Add config struct for bind address and database path using placeholders or defaults only.
+- [x] Step 3: Add typed app error.
+- [x] Step 4: Add `/api/health`.
+- [x] Step 5: Run backend formatting and tests.
 
 ### Task 3: Create Frontend App Shell
 
@@ -840,11 +965,11 @@ Phase 1 should not create:
 - Create: `apps/workbench-web/src/layout/ProjectSidebar.tsx`
 - Create: `apps/workbench-web/src/layout/InspectorPanel.tsx`
 
-- [ ] Step 1: Add Vite React TypeScript app.
-- [ ] Step 2: Add API client for `/api/health`.
-- [ ] Step 3: Build Codex-like local workbench shell: sidebar, main board region, inspector panel.
-- [ ] Step 4: Add empty states for no project and no active demand.
-- [ ] Step 5: Run frontend lint/typecheck/build.
+- [x] Step 1: Add Vite React TypeScript app.
+- [x] Step 2: Add API client for `/api/health`.
+- [x] Step 3: Build Codex-like local workbench shell: sidebar, main board region, inspector panel.
+- [x] Step 4: Add empty states for no project and no selected/executing demand.
+- [x] Step 5: Run frontend tests/typecheck/build.
 
 ### Task 4: Add `.ai-dev` Layout Utilities and Fixture
 
@@ -860,10 +985,10 @@ Phase 1 should not create:
 - Create: `examples/target-project/.ai-dev/source-of-truth/TEST_PLAN.md`
 - Create: `examples/target-project/.ai-dev/source-of-truth/ACCEPTANCE.md`
 
-- [ ] Step 1: Define canonical `.ai-dev` paths.
-- [ ] Step 2: Define minimal Markdown templates.
-- [ ] Step 3: Add tests for path construction and required file names.
-- [ ] Step 4: Add the sample fixture for manual inspection.
+- [x] Step 1: Define initial canonical `.ai-dev` paths.
+- [x] Step 2: Define initial Markdown templates.
+- [x] Step 3: Add tests for path construction and required file names.
+- [x] Step 4: Add the sample fixture for manual inspection.
 
 ## Chunk 2: Domain and Database
 
@@ -882,10 +1007,12 @@ Phase 1 should not create:
 - Create: `apps/workbench-api/src/domain/decision.rs`
 - Create: `apps/workbench-api/src/domain/knowledge.rs`
 
-- [ ] Step 1: Add strongly typed IDs and enums.
-- [ ] Step 2: Add statuses for demand, contract, task, run, evidence, and decision.
-- [ ] Step 3: Add contract readiness and decision boundary structs.
-- [ ] Step 4: Add serialization tests for public API shapes.
+- [x] Step 1: Add strongly typed IDs and initial enums.
+- [x] Step 2: Add initial statuses for demand, contract, task, run, evidence, and decision.
+- [x] Step 3: Add initial contract readiness and decision boundary structs.
+- [x] Step 4: Add serialization tests for public API shapes.
+- [ ] Step 5: Replace initial statuses with the normative state machines and add transition tests.
+- [ ] Step 6: Add System Loop Policy, acknowledgement, discovery session, domain status, and confirmation domain types.
 
 ### Task 6: Add SQLite Migrations and Repositories
 
@@ -895,12 +1022,13 @@ Phase 1 should not create:
 - Create: `apps/workbench-api/src/db/repositories/mod.rs`
 - Create repository files under `apps/workbench-api/src/db/repositories/`
 
-- [ ] Step 1: Create initial schema.
-- [ ] Step 2: Add project repository.
-- [ ] Step 3: Add demand repository with single-active-demand transaction.
-- [ ] Step 4: Add Loop Contract repository.
-- [ ] Step 5: Add task/run/evidence repositories.
-- [ ] Step 6: Add database tests for invariants.
+- [x] Step 1: Create initial schema foundation.
+- [x] Step 2: Add project repository.
+- [ ] Step 3: Replace the initial `active` demand model with separate `is_current` and single-`executing` constraints.
+- [ ] Step 4: Add System Loop Policy, acknowledgement, discovery session, domain status, and confirmation repositories.
+- [ ] Step 5: Extend snapshot, story, task, contract, and run repositories with immutable snapshot/hash bindings.
+- [x] Step 6: Add initial database invariant tests.
+- [ ] Step 7: Add migration and invariant tests for the revised policy/snapshot model.
 
 ## Chunk 3: Source of Truth and Contract Gates
 
@@ -913,12 +1041,34 @@ Phase 1 should not create:
 - Create: `apps/workbench-api/src/services/project_service.rs`
 - Create: `apps/workbench-api/src/services/demand_service.rs`
 
-- [ ] Step 1: Initialize `.ai-dev` in a registered project.
-- [ ] Step 2: Write minimal Source of Truth files from a demand draft.
-- [ ] Step 3: Freeze a Source of Truth snapshot.
-- [ ] Step 4: Add tests that SQLite paths match created Markdown files.
+- [x] Step 1: Initialize the initial `.ai-dev` Source of Truth projection in a registered project.
+- [ ] Step 2: Write the fixed discovery demand files and Source of Truth drafts under the demand directory.
+- [ ] Step 3: Freeze an immutable snapshot with manifest and SHA-256 content hash.
+- [ ] Step 4: Add tests that SQLite bindings, manifest hashes, immutable files, and current projection agree.
 
-### Task 8: Enforce Loop Contract Before Runs
+### Task 8: Implement Fixed Demand Discovery Contract Engine
+
+**Files:**
+
+- Create: `apps/workbench-api/src/policies/mod.rs`
+- Create: `apps/workbench-api/src/policies/registry.rs`
+- Create: `apps/workbench-api/src/policies/demand_discovery.rs`
+- Create: `apps/workbench-api/src/services/policy_service.rs`
+- Create: `apps/workbench-api/src/services/discovery_service.rs`
+- Create: `apps/workbench-api/tests/demand_discovery_contract.rs`
+- Package: `docs/contracts/DEMAND_DISCOVERY_LOOP_CONTRACT_V1.json`
+
+- [ ] Step 1: Load and canonicalize the packaged JSON policy, compute its content hash, and expose its id/version/hash.
+- [ ] Step 2: Require a matching project acknowledgement before creating a discovery session.
+- [ ] Step 3: Enforce the normative discovery state machine and reject invalid transitions.
+- [ ] Step 4: Require every fixed domain to resolve to confirmed, not-applicable-with-reason, or blocked.
+- [ ] Step 5: Enforce the three-attempt critical-domain and three-interaction no-progress limits.
+- [ ] Step 6: Require explicit scope, design, freeze, and delivery-plan confirmation records.
+- [ ] Step 7: Enforce planning-only authority and reject project execution operations.
+- [ ] Step 8: Complete discovery only when every required artifact, readiness gate, checkpoint, snapshot binding, and evidence record passes.
+- [ ] Step 9: Add negative tests for skipped domains, inferred confirmations, unauthorized operations, stale policy acknowledgement, and missing artifacts.
+
+### Task 9: Enforce Task Loop Contract Before Runs
 
 **Files:**
 
@@ -933,7 +1083,7 @@ Phase 1 should not create:
 
 ## Chunk 4: Workbench UI for the Gate
 
-### Task 9: Project and Demand UI
+### Task 10: Project and Demand UI
 
 **Files:**
 
@@ -942,10 +1092,10 @@ Phase 1 should not create:
 
 - [ ] Step 1: Add project create/select flow.
 - [ ] Step 2: Add vague demand composer.
-- [ ] Step 3: Show active demand status and readiness checklist.
+- [ ] Step 3: Show selected demand, executing demand, fixed policy domains, readiness, and blockers separately.
 - [ ] Step 4: Confirm run controls are absent before task/contract exist.
 
-### Task 10: Source of Truth and Contract UI
+### Task 11: Source of Truth and Contract UI
 
 **Files:**
 
@@ -958,7 +1108,7 @@ Phase 1 should not create:
 
 ## Chunk 5: Codex-Backed Task Loop
 
-### Task 11: Add AgentAdapter
+### Task 12: Add AgentAdapter
 
 **Files:**
 
@@ -973,7 +1123,7 @@ Phase 1 should not create:
 - [ ] Step 3: Add a fake adapter for tests.
 - [ ] Step 4: Verify run event persistence with the fake adapter.
 
-### Task 12: Add Codex CLI Adapter
+### Task 13: Add Codex CLI Adapter
 
 **Files:**
 
@@ -987,7 +1137,7 @@ Phase 1 should not create:
 
 ## Chunk 6: Verification, Evidence, Acceptance
 
-### Task 13: Verification Runner
+### Task 14: Verification Runner
 
 **Files:**
 
@@ -1001,7 +1151,7 @@ Phase 1 should not create:
 - [ ] Step 3: Add browser verification placeholder for frontend tasks.
 - [ ] Step 4: Write evidence Markdown and SQLite records.
 
-### Task 14: Evidence and Acceptance UI
+### Task 15: Evidence and Acceptance UI
 
 **Files:**
 
