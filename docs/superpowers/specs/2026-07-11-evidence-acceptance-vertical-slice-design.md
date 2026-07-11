@@ -492,6 +492,8 @@ Migration `0004_evidence_acceptance.sql` also adds:
 - unique `knowledge_candidate_id` on `feedback` for the one-decision MVP rule;
 - indexes for latest run by task and acceptance by demand.
 
+The conditional column additions and all of migration `0004` run in one SQLite transaction, so any failure rolls back schema and data cleanup together. Before adding uniqueness, legacy duplicate `run_events`, `feedback`, and `change_summaries` groups are reduced deterministically to their smallest `id` or `rowid` row.
+
 The service computes `loop_contract_hash`, `reviewer_result_hash`, and manifest hashes from canonical JSON or exact file bytes using SHA-256. Confirmed contracts are immutable; a hash mismatch is a stale-binding failure, not a value to overwrite.
 
 ## File Projections

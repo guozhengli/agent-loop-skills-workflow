@@ -251,7 +251,7 @@ CREATE INDEX runs_latest_by_task ON runs(task_id, attempt DESC);
 CREATE INDEX acceptance_latest_by_demand ON acceptance_records(demand_id, created_at DESC);
 ```
 
-Before creating `run_event_sequence`, remove every later duplicate `(run_id, seq)` row while preserving the smallest `id`, even when duplicate payloads differ. Add a migration test for that exact case. Define foreign keys to project/demand/task/run/policy acknowledgement/knowledge candidate records as specified.
+Before creating the unique indexes, remove later duplicate `run_events`, `feedback`, and `change_summaries` rows while preserving the smallest `id` or `rowid` in each ownership group. Add migration tests for those exact cases. Define foreign keys to project/demand/task/run/policy acknowledgement/knowledge candidate records as specified.
 
 - [ ] **Step 4: Make migration loading idempotent**
 
@@ -263,7 +263,7 @@ if reviewer_results.finding_details_json is absent -> ALTER TABLE reviewer_resul
 then execute 0004_evidence_acceptance.sql unconditionally
 ```
 
-Test databases representing: no migration, first column only, second column only, tables only, and fully migrated. Do not rewrite migrations `0001`-`0003`.
+Run both conditional `ALTER TABLE` statements and all of `0004` in one `rusqlite` transaction so any later DDL failure rolls back the added columns and duplicate cleanup. Test databases representing: no migration, first column only, second column only, tables only, fully migrated, and a forced post-cleanup DDL failure. Do not rewrite migrations `0001`-`0003`.
 
 - [ ] **Step 5: Add exact domain types**
 

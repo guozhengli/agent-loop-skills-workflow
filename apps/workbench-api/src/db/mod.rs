@@ -24,7 +24,7 @@ impl Database {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
-    fn from_connection(connection: Connection) -> Result<Self, DbError> {
+    fn from_connection(mut connection: Connection) -> Result<Self, DbError> {
         connection.execute_batch(include_str!("../../migrations/0001_initial.sql"))?;
         connection.execute_batch(include_str!("../../migrations/0002_agentic_loop.sql"))?;
         let has_verification_registry = connection.query_row(
@@ -40,6 +40,37 @@ impl Database {
                 "../../migrations/0003_verification_registry.sql"
             ))?;
         }
+        let transaction = connection.transaction()?;
+        let has_cancellation_requested_at = transaction.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM pragma_table_info('runs')
+               WHERE name = 'cancellation_requested_at'
+             )",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_cancellation_requested_at {
+            transaction
+                .execute_batch("ALTER TABLE runs ADD COLUMN cancellation_requested_at TEXT;")?;
+        }
+        let has_finding_details_json = transaction.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM pragma_table_info('reviewer_results')
+               WHERE name = 'finding_details_json'
+             )",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_finding_details_json {
+            transaction.execute_batch(
+                "ALTER TABLE reviewer_results
+                 ADD COLUMN finding_details_json TEXT NOT NULL DEFAULT '[]';",
+            )?;
+        }
+        transaction.execute_batch(include_str!(
+            "../../migrations/0004_evidence_acceptance.sql"
+        ))?;
+        transaction.commit()?;
 
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
