@@ -1,0 +1,65 @@
+{
+  "policy_id": "system.acceptance",
+  "version": "1.0.0",
+  "loop_type": "acceptance",
+  "authority": ["planning_read", "planning_write"],
+  "allow_project_execution": false,
+  "allowed_decisions": ["accepted", "change_requested"],
+  "required_inputs": [
+    "passed_run",
+    "current_immutable_bindings",
+    "change_summary",
+    "reviewer_result",
+    "required_evidence"
+  ],
+  "required_presentation": [
+    "criterion_status",
+    "verification_evidence",
+    "changed_files",
+    "reviewer_findings",
+    "unresolved_limitations"
+  ],
+  "allowed_operations": [
+    "read_acceptance_evidence",
+    "record_policy_acknowledgement",
+    "record_acceptance_decision",
+    "write_acceptance_audit",
+    "create_knowledge_candidate",
+    "record_knowledge_feedback"
+  ],
+  "forbidden_operations": [
+    "write_product_file",
+    "execute_project_command",
+    "start_task_run",
+    "change_source_of_truth",
+    "change_loop_contract",
+    "read_secret",
+    "confirm_on_behalf_of_user",
+    "hide_required_evidence"
+  ],
+  "required_outputs": ["acceptance_record"],
+  "success_requires": [
+    "explicit_user_decision",
+    "current_binding_integrity",
+    "complete_evidence_manifest",
+    "independent_checker_approval"
+  ],
+  "stop_conditions": [
+    "decision_recorded",
+    "stale_binding_detected",
+    "evidence_incomplete",
+    "conflicting_prior_decision"
+  ],
+  "violation_conditions": [
+    "product_file_mutation_attempted",
+    "task_execution_attempted",
+    "project_command_execution_attempted",
+    "contract_weakening_attempted",
+    "inferred_user_approval_attempted",
+    "required_evidence_omission_attempted"
+  ],
+  "violation_response": [
+    "block_action",
+    "preserve_passed_run"
+  ]
+}

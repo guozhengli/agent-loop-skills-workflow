@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::db::repositories::SystemLoopPolicyRepository;
 use crate::db::Database;
 use crate::error::AppError;
-use crate::policies::demand_discovery::{bundled_policy, PolicyLoadError};
+use crate::policies::registry::{bundled_policies, PolicyRegistryError};
 use crate::routes;
 
 #[derive(Clone)]
@@ -26,8 +26,10 @@ impl AppState {
         write_token: String,
         web_origin: HeaderValue,
     ) -> Result<Self, AppStateError> {
-        let policy = bundled_policy()?;
-        SystemLoopPolicyRepository::new(db.clone()).upsert(&policy)?;
+        let policies = SystemLoopPolicyRepository::new(db.clone());
+        for policy in bundled_policies()? {
+            policies.upsert(&policy)?;
+        }
         Ok(Self {
             db,
             write_token,
@@ -100,5 +102,5 @@ pub enum AppStateError {
     #[error(transparent)]
     Database(#[from] crate::db::DbError),
     #[error(transparent)]
-    Policy(#[from] PolicyLoadError),
+    Policy(#[from] PolicyRegistryError),
 }

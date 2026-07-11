@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -14,7 +14,7 @@ use crate::domain::ids::ProjectId;
 use crate::domain::policy::{PolicyAcknowledgement, PolicyReference};
 use crate::domain::project::Project;
 use crate::error::AppError;
-use crate::policies::demand_discovery::bundled_policy;
+use crate::policies::registry::bundled_policy;
 use crate::services::project_service::{ProjectService, ServiceError};
 
 pub fn router() -> Router<AppState> {
@@ -55,7 +55,12 @@ async fn acknowledge_policy(
     Path(project_id): Path<String>,
     Json(reference): Json<PolicyReference>,
 ) -> Result<(StatusCode, Json<PolicyAcknowledgement>), AppError> {
-    let policy = bundled_policy().map_err(|_| AppError::Internal)?;
+    let policy = bundled_policy(&reference.policy_id, &reference.version)
+        .map_err(|_| AppError::Internal)?
+        .ok_or_else(|| {
+            AppError::Conflict("policy reference does not match a packaged contract".to_string())
+        })?
+        .policy;
     if reference != policy.reference() {
         return Err(AppError::Conflict(
             "policy reference does not match the packaged contract".to_string(),
@@ -85,9 +90,16 @@ struct PolicyAcknowledgementStatus {
     acknowledgement: Option<PolicyAcknowledgement>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct PolicyAcknowledgementQuery {
+    policy_id: Option<String>,
+    version: Option<String>,
+}
+
 async fn policy_acknowledgement_status(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
+    Query(query): Query<PolicyAcknowledgementQuery>,
 ) -> Result<Json<PolicyAcknowledgementStatus>, AppError> {
     let project_id = ProjectId::new(project_id);
     if ProjectRepository::new(state.db.clone())
@@ -97,8 +109,19 @@ async fn policy_acknowledgement_status(
     {
         return Err(AppError::NotFound);
     }
-    let policy = bundled_policy()
+    let (policy_id, version) = match (query.policy_id, query.version) {
+        (None, None) => ("system.demand-discovery".to_string(), "1.0.0".to_string()),
+        (Some(policy_id), Some(version)) => (policy_id, version),
+        _ => {
+            return Err(AppError::InvalidRequest(
+                "policy_id and version must be provided together".to_string(),
+            ))
+        }
+    };
+    let policy = bundled_policy(&policy_id, &version)
         .map_err(|_| AppError::Internal)?
+        .ok_or(AppError::NotFound)?
+        .policy
         .reference();
     let acknowledgement = PolicyAcknowledgementRepository::new(state.db)
         .find(&project_id, &policy)
