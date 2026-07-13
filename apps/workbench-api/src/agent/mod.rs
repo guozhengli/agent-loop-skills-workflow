@@ -1,5 +1,6 @@
 pub mod adapter;
 pub mod codex_cli;
+pub(crate) mod codex_runtime;
 pub mod events;
 pub mod fake;
 pub mod process;

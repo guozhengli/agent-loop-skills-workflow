@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -6,9 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use tempfile::TempDir;
+use serde_json::json;
 use uuid::Uuid;
 
 use super::adapter::{
@@ -16,10 +14,14 @@ use super::adapter::{
     AgentAdapter, AgentAdapterError, AgentEventSink, AgentProposal, IterationResult,
     IterationResultStatus, NoopAgentEventSink,
 };
+use super::codex_runtime::{
+    codex_environment, create_sanitized_mirror, lease_dir, parse_codex_events, process_line_event,
+    SanitizedMirror,
+};
 use super::events::{redact_text, AgentEvent};
 use super::process::{
-    CancelStatus, OrphanReconciliationReport, ProcessOutput, ProcessSpec, ProcessStream,
-    ProcessSupervisor, ProcessTermination,
+    CancelStatus, OrphanReconciliationReport, ProcessOutput, ProcessSpec, ProcessSupervisor,
+    ProcessTermination,
 };
 use super::task_context::IterationContext;
 
@@ -90,9 +92,19 @@ impl CodexCliAdapter {
     }
 
     pub fn reconcile_orphans(&self) -> Result<OrphanReconciliationReport, AgentAdapterError> {
-        self.supervisor
-            .reconcile_orphans(&lease_dir())
-            .map_err(|error| AgentAdapterError::Runtime(error.to_string()))
+        let maker_lease_dir = lease_dir("maker");
+        let legacy_lease_dir = maker_lease_dir.parent().ok_or_else(|| {
+            AgentAdapterError::Runtime("Codex maker lease directory has no parent".to_string())
+        })?;
+        let legacy_report = self
+            .supervisor
+            .reconcile_orphans(legacy_lease_dir)
+            .map_err(|error| AgentAdapterError::Runtime(error.to_string()))?;
+        let maker_report = self
+            .supervisor
+            .reconcile_orphans(&maker_lease_dir)
+            .map_err(|error| AgentAdapterError::Runtime(error.to_string()))?;
+        Ok(merge_orphan_reports(legacy_report, maker_report))
     }
 
     fn run_codex(
@@ -117,7 +129,7 @@ impl CodexCliAdapter {
                 .with_environment(codex_environment())
                 .with_timeout(phase.timeout(&self.config))
                 .with_max_output_bytes(self.config.max_output_bytes)
-                .with_lease_dir(lease_dir()),
+                .with_lease_dir(lease_dir("maker")),
             move |stream, line| {
                 if let Some(event) = process_line_event(stream, line) {
                     event_sink.emit(event).map_err(|error| error.to_string())?;
@@ -133,11 +145,17 @@ impl CodexCliAdapter {
             ))
         })?;
         let parsed = parse_codex_events(&output);
+        let input_tokens = parsed.input_tokens();
+        let output_tokens = parsed.output_tokens();
+        let agent_turns = parsed.agent_turns();
+        let max_command_seconds = parsed.max_command_seconds();
         Ok(CodexInvocation {
             final_message,
-            events: parsed.events,
-            usage: parsed.usage,
-            max_command_seconds: parsed.max_command_seconds,
+            events: parsed.into_events(),
+            input_tokens,
+            output_tokens,
+            agent_turns,
+            max_command_seconds,
             output_bytes: (output.stdout.len() + output.stderr.len()) as i64,
             duration_seconds: output.duration.as_secs().max(1) as i64,
             exit_code: output.exit_code,
@@ -233,12 +251,12 @@ impl AgentAdapter for CodexCliAdapter {
         context: &IterationContext,
         event_sink: Arc<dyn AgentEventSink>,
     ) -> Result<AgentProposal, AgentAdapterError> {
-        let mirror = SanitizedMirror::create(&context.project_root)?;
-        let prompt = planning_prompt(context, &mirror.excluded_paths);
+        let mirror = create_sanitized_mirror(&context.project_root)?;
+        let prompt = planning_prompt(context, mirror.excluded_paths());
         let invocation = self.run_codex(
             context,
-            &mirror.workspace,
-            &mirror.control,
+            mirror.workspace(),
+            mirror.control(),
             CodexPhase::Planning,
             &prompt,
             event_sink,
@@ -295,8 +313,8 @@ impl AgentAdapter for CodexCliAdapter {
         let prompt = execution_prompt(context, proposal, authorized_actions);
         let invocation = self.run_codex(
             context,
-            &pending.mirror.workspace,
-            &pending.mirror.control,
+            pending.mirror.workspace(),
+            pending.mirror.control(),
             CodexPhase::Execution,
             &prompt,
             event_sink,
@@ -310,8 +328,8 @@ impl AgentAdapter for CodexCliAdapter {
         pending
             .mirror
             .verify_source_unchanged(&context.project_root)?;
-        let after = WorkspaceDigest::capture(&pending.mirror.workspace)?;
-        let changed_files = pending.mirror.baseline.changed_files(&after);
+        let changed_files = pending.mirror.changed_files_after()?;
+        let observed_state_hash = pending.mirror.workspace_state_hash()?;
         validate_changed_files(&changed_files, authorized_actions)?;
         pending
             .mirror
@@ -321,19 +339,17 @@ impl AgentAdapter for CodexCliAdapter {
         } else {
             IterationResultStatus::Changed
         };
-        let total_input_tokens =
-            pending.planning_usage.input_tokens + invocation.usage.input_tokens;
-        let total_output_tokens =
-            pending.planning_usage.output_tokens + invocation.usage.output_tokens;
+        let total_input_tokens = pending.planning_usage.input_tokens + invocation.input_tokens;
+        let total_output_tokens = pending.planning_usage.output_tokens + invocation.output_tokens;
         Ok(IterationResult {
             status,
-            observed_state_hash: after.state_hash(),
+            observed_state_hash,
             changed_files,
             summary: report.summary,
             change_summary: report.change_summary,
             completion_recommended: report.completion_recommended,
             output_bytes: pending.planning_usage.output_bytes + invocation.output_bytes,
-            agent_turns: (pending.planning_usage.agent_turns + invocation.usage.agent_turns).max(1),
+            agent_turns: (pending.planning_usage.agent_turns + invocation.agent_turns).max(1),
             wall_clock_seconds: pending.planning_usage.duration_seconds
                 + invocation.duration_seconds,
             max_command_seconds: pending
@@ -347,7 +363,7 @@ impl AgentAdapter for CodexCliAdapter {
                 "output_truncated": invocation.output_truncated,
                 "input_tokens": total_input_tokens,
                 "output_tokens": total_output_tokens,
-                "excluded_sensitive_paths": pending.mirror.excluded_paths,
+                "excluded_sensitive_paths": pending.mirror.excluded_paths(),
                 "workspace_mode": "sanitized_isolated_mirror",
             }),
         })
@@ -409,48 +425,7 @@ struct PendingExecution {
     planning_usage: CodexInvocationSummary,
 }
 
-struct SanitizedMirror {
-    _root: TempDir,
-    workspace: PathBuf,
-    control: PathBuf,
-    baseline: WorkspaceDigest,
-    source_baseline: WorkspaceDigest,
-    excluded_paths: Vec<String>,
-}
-
 impl SanitizedMirror {
-    fn create(project_root: &Path) -> Result<Self, AgentAdapterError> {
-        let root = tempfile::Builder::new()
-            .prefix("ai-loop-codex-")
-            .tempdir()?;
-        let workspace = root.path().join("workspace");
-        let control = root.path().join("control");
-        fs::create_dir(&workspace)?;
-        fs::create_dir(&control)?;
-        let mut excluded_paths = Vec::new();
-        copy_sanitized_tree(project_root, project_root, &workspace, &mut excluded_paths)?;
-        let baseline = WorkspaceDigest::capture(&workspace)?;
-        let source_baseline = WorkspaceDigest::capture_filtered(project_root)?;
-        Ok(Self {
-            _root: root,
-            workspace,
-            control,
-            baseline,
-            source_baseline,
-            excluded_paths,
-        })
-    }
-
-    fn verify_source_unchanged(&self, project_root: &Path) -> Result<(), AgentAdapterError> {
-        let current = WorkspaceDigest::capture_filtered(project_root)?;
-        if current != self.source_baseline {
-            return Err(AgentAdapterError::Runtime(
-                "project changed after Codex planning; a fresh proposal is required".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
     fn apply_changes(
         &self,
         project_root: &Path,
@@ -458,7 +433,7 @@ impl SanitizedMirror {
     ) -> Result<(), AgentAdapterError> {
         let mut prepared = Vec::with_capacity(changed_files.len());
         for changed_file in changed_files {
-            let source = self.workspace.join(changed_file);
+            let source = self.workspace().join(changed_file);
             if !source.is_file() || fs::symlink_metadata(&source)?.file_type().is_symlink() {
                 return Err(AgentAdapterError::Runtime(format!(
                     "Codex change '{changed_file}' is not a regular file update"
@@ -486,47 +461,6 @@ impl SanitizedMirror {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WorkspaceDigest {
-    files: BTreeMap<String, String>,
-}
-
-impl WorkspaceDigest {
-    fn capture(root: &Path) -> Result<Self, AgentAdapterError> {
-        let mut files = BTreeMap::new();
-        collect_digest(root, root, &mut files, false)?;
-        Ok(Self { files })
-    }
-
-    fn capture_filtered(root: &Path) -> Result<Self, AgentAdapterError> {
-        let mut files = BTreeMap::new();
-        collect_digest(root, root, &mut files, true)?;
-        Ok(Self { files })
-    }
-
-    fn changed_files(&self, after: &Self) -> Vec<String> {
-        self.files
-            .keys()
-            .chain(after.files.keys())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .filter(|path| self.files.get(*path) != after.files.get(*path))
-            .cloned()
-            .collect()
-    }
-
-    fn state_hash(&self) -> String {
-        let mut hasher = Sha256::new();
-        for (path, hash) in &self.files {
-            hasher.update(path.as_bytes());
-            hasher.update([0]);
-            hasher.update(hash.as_bytes());
-            hasher.update([0]);
-        }
-        format!("{:x}", hasher.finalize())
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct ExecutionReport {
     summary: String,
@@ -534,17 +468,12 @@ struct ExecutionReport {
     completion_recommended: bool,
 }
 
-#[derive(Debug, Default)]
-struct CodexUsage {
-    input_tokens: i64,
-    output_tokens: i64,
-    agent_turns: i64,
-}
-
 struct CodexInvocation {
     final_message: String,
     events: Vec<AgentEvent>,
-    usage: CodexUsage,
+    input_tokens: i64,
+    output_tokens: i64,
+    agent_turns: i64,
     max_command_seconds: i64,
     output_bytes: i64,
     duration_seconds: i64,
@@ -555,9 +484,9 @@ struct CodexInvocation {
 impl CodexInvocation {
     fn summary(&self) -> CodexInvocationSummary {
         CodexInvocationSummary {
-            input_tokens: self.usage.input_tokens,
-            output_tokens: self.usage.output_tokens,
-            agent_turns: self.usage.agent_turns,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            agent_turns: self.agent_turns,
             max_command_seconds: self.max_command_seconds,
             output_bytes: self.output_bytes,
             duration_seconds: self.duration_seconds,
@@ -572,12 +501,6 @@ struct CodexInvocationSummary {
     max_command_seconds: i64,
     output_bytes: i64,
     duration_seconds: i64,
-}
-
-struct ParsedEvents {
-    events: Vec<AgentEvent>,
-    usage: CodexUsage,
-    max_command_seconds: i64,
 }
 
 fn codex_args(
@@ -616,35 +539,6 @@ fn codex_args(
         workspace.as_os_str().to_owned(),
         "-".into(),
     ]
-}
-
-fn codex_environment() -> BTreeMap<String, String> {
-    const ALLOWED: &[&str] = &[
-        "PATH",
-        "HOME",
-        "CODEX_HOME",
-        "OPENAI_API_KEY",
-        "OPENAI_BASE_URL",
-        "OPENAI_ORG_ID",
-        "OPENAI_PROJECT_ID",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "HTTPS_PROXY",
-        "HTTP_PROXY",
-        "NO_PROXY",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-    ];
-    let mut environment = BTreeMap::new();
-    for name in ALLOWED {
-        if let Ok(value) = std::env::var(name) {
-            environment.insert((*name).to_string(), value);
-        }
-    }
-    environment.insert("NO_COLOR".to_string(), "1".to_string());
-    environment.insert("TERM".to_string(), "dumb".to_string());
-    environment
 }
 
 fn availability_environment() -> BTreeMap<String, String> {
@@ -694,69 +588,6 @@ fn ensure_successful_process(
         )));
     }
     Ok(())
-}
-
-fn parse_codex_events(output: &ProcessOutput) -> ParsedEvents {
-    let mut parsed = ParsedEvents {
-        events: Vec::new(),
-        usage: CodexUsage::default(),
-        max_command_seconds: 0,
-    };
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if let Ok(value) = serde_json::from_str::<Value>(line) {
-            if value.get("type").and_then(Value::as_str) == Some("turn.started") {
-                parsed.usage.agent_turns += 1;
-            }
-            if let Some(usage) = value.get("usage") {
-                parsed.usage.input_tokens = usage
-                    .get("input_tokens")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(parsed.usage.input_tokens);
-                parsed.usage.output_tokens = usage
-                    .get("output_tokens")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(parsed.usage.output_tokens);
-            }
-            let duration_ms = value
-                .pointer("/item/duration_ms")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            parsed.max_command_seconds = parsed.max_command_seconds.max((duration_ms + 999) / 1000);
-            parsed.events.push(AgentEvent::new("codex_jsonl", value));
-        } else if !line.trim().is_empty() {
-            parsed.events.push(AgentEvent::new(
-                "codex_stdout_unparsed",
-                json!({ "text": line }),
-            ));
-        }
-    }
-    for line in String::from_utf8_lossy(&output.stderr).lines() {
-        if !line.trim().is_empty() {
-            parsed
-                .events
-                .push(AgentEvent::new("codex_stderr", json!({ "text": line })));
-        }
-    }
-    parsed
-}
-
-fn process_line_event(stream: ProcessStream, line: &[u8]) -> Option<AgentEvent> {
-    if line.is_empty() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(line);
-    match stream {
-        ProcessStream::Stdout => serde_json::from_str::<Value>(&text)
-            .map(|value| AgentEvent::new("codex_jsonl", value))
-            .ok()
-            .or_else(|| {
-                Some(AgentEvent::new(
-                    "codex_stdout_unparsed",
-                    json!({ "text": text }),
-                ))
-            }),
-        ProcessStream::Stderr => Some(AgentEvent::new("codex_stderr", json!({ "text": text }))),
-    }
 }
 
 fn planning_prompt(context: &IterationContext, excluded_paths: &[String]) -> String {
@@ -839,102 +670,38 @@ fn path_target_covers(target: &str, changed_file: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
-fn copy_sanitized_tree(
-    project_root: &Path,
-    source: &Path,
-    workspace: &Path,
-    excluded_paths: &mut Vec<String>,
-) -> Result<(), AgentAdapterError> {
-    let mut entries = fs::read_dir(source)?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let path = entry.path();
-        let relative = path.strip_prefix(project_root).map_err(|_| {
-            AgentAdapterError::Runtime("project mirror path escaped the root".to_string())
-        })?;
-        let relative_text = relative_path(relative);
-        if excluded_from_mirror(relative) || sensitive_path(relative) {
-            excluded_paths.push(relative_text);
-            continue;
-        }
-        let destination = workspace.join(relative);
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_dir() {
-            fs::create_dir_all(&destination)?;
-            copy_sanitized_tree(project_root, &path, workspace, excluded_paths)?;
-        } else if metadata.file_type().is_symlink() {
-            let resolved = match path.canonicalize() {
-                Ok(resolved) if resolved.starts_with(project_root.canonicalize()?) => resolved,
-                _ => {
-                    excluded_paths.push(relative_text);
-                    continue;
-                }
-            };
-            let resolved_relative = resolved.strip_prefix(project_root).map_err(|_| {
-                AgentAdapterError::Runtime("resolved mirror path escaped the root".to_string())
-            })?;
-            if sensitive_path(resolved_relative) || !resolved.is_file() {
-                excluded_paths.push(relative_text);
-                continue;
-            }
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(resolved, destination)?;
-        } else if metadata.file_type().is_file() {
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(path, destination)?;
-        }
+fn safe_destination(project_root: &Path, relative: &str) -> Result<PathBuf, AgentAdapterError> {
+    let path = Path::new(relative);
+    if path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+        || sensitive_output_path(path)
+    {
+        return Err(AgentAdapterError::Runtime(format!(
+            "unsafe Codex output path '{relative}'"
+        )));
     }
-    Ok(())
-}
-
-fn collect_digest(
-    root: &Path,
-    directory: &Path,
-    files: &mut BTreeMap<String, String>,
-    filtered: bool,
-) -> Result<(), AgentAdapterError> {
-    let mut entries = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let path = entry.path();
-        let relative = path.strip_prefix(root).map_err(|_| {
-            AgentAdapterError::Runtime("workspace digest path escaped root".to_string())
-        })?;
-        if filtered && (excluded_from_mirror(relative) || sensitive_path(relative)) {
-            continue;
-        }
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_dir() {
-            collect_digest(root, &path, files, filtered)?;
-        } else if metadata.file_type().is_file() {
-            files.insert(
-                relative_path(relative),
-                format!("{:x}", Sha256::digest(fs::read(path)?)),
-            );
-        } else if metadata.file_type().is_symlink() {
-            files.insert(
-                relative_path(relative),
-                format!("symlink:{}", fs::read_link(path)?.to_string_lossy()),
-            );
-        }
+    let destination = project_root.join(path);
+    let mut ancestor = destination.as_path();
+    while !ancestor.exists() {
+        ancestor = ancestor.parent().unwrap_or(project_root);
     }
-    Ok(())
+    if !ancestor
+        .canonicalize()?
+        .starts_with(project_root.canonicalize()?)
+    {
+        return Err(AgentAdapterError::Runtime(format!(
+            "Codex output path '{relative}' resolves outside the project"
+        )));
+    }
+    Ok(destination)
 }
 
-fn excluded_from_mirror(path: &Path) -> bool {
-    path.components().any(|component| {
-        matches!(
-            component.as_os_str().to_str(),
-            Some(".git" | "target" | "node_modules" | "dist" | ".worktrees" | "worktrees")
-        )
-    })
-}
-
-fn sensitive_path(path: &Path) -> bool {
+fn sensitive_output_path(path: &Path) -> bool {
     path.components().any(|component| {
         let name = component.as_os_str().to_string_lossy().to_ascii_lowercase();
         name == ".env"
@@ -970,61 +737,30 @@ fn sensitive_path(path: &Path) -> bool {
     })
 }
 
-fn safe_destination(project_root: &Path, relative: &str) -> Result<PathBuf, AgentAdapterError> {
-    let path = Path::new(relative);
-    if path.is_absolute()
-        || path.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-        || sensitive_path(path)
-    {
-        return Err(AgentAdapterError::Runtime(format!(
-            "unsafe Codex output path '{relative}'"
-        )));
-    }
-    let destination = project_root.join(path);
-    let mut ancestor = destination.as_path();
-    while !ancestor.exists() {
-        ancestor = ancestor.parent().unwrap_or(project_root);
-    }
-    if !ancestor
-        .canonicalize()?
-        .starts_with(project_root.canonicalize()?)
-    {
-        return Err(AgentAdapterError::Runtime(format!(
-            "Codex output path '{relative}' resolves outside the project"
-        )));
-    }
-    Ok(destination)
+fn merge_orphan_reports(
+    legacy: OrphanReconciliationReport,
+    current: OrphanReconciliationReport,
+) -> OrphanReconciliationReport {
+    let mut merged = OrphanReconciliationReport {
+        terminated: legacy.terminated,
+        already_exited: legacy.already_exited,
+        skipped: legacy.skipped,
+    };
+    merged.terminated.extend(current.terminated);
+    merged.already_exited.extend(current.already_exited);
+    merged.skipped.extend(current.skipped);
+    sort_and_deduplicate(&mut merged.terminated);
+    sort_and_deduplicate(&mut merged.already_exited);
+    sort_and_deduplicate(&mut merged.skipped);
+    merged
 }
 
-fn relative_path(path: &Path) -> String {
-    path.components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+fn sort_and_deduplicate(values: &mut Vec<String>) {
+    values.sort();
+    values.dedup();
 }
 
 fn bounded_text(bytes: &[u8], limit: usize) -> String {
     let text = String::from_utf8_lossy(bytes);
     text.chars().take(limit).collect()
-}
-
-fn lease_dir() -> PathBuf {
-    std::env::temp_dir().join("ai-loop-workbench/codex-leases")
-}
-
-impl From<std::io::Error> for AgentAdapterError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Runtime(error.to_string())
-    }
-}
-
-impl From<super::process::ProcessError> for AgentAdapterError {
-    fn from(error: super::process::ProcessError) -> Self {
-        Self::Runtime(error.to_string())
-    }
 }
