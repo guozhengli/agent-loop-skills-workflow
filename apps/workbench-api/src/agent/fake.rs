@@ -1,3 +1,4 @@
+use crate::ai_dev_fs::file_transaction::install_temp;
 use crate::orchestration::reviewer::{
     ChangeReviewer, ReviewError, ReviewerResult, VerificationResult, VerificationRunner,
 };
@@ -100,10 +101,35 @@ impl VerificationRunner for ScriptedVerificationRunner {
         context: &VerificationContext,
         _result: &IterationResult,
     ) -> Result<VerificationResult, ReviewError> {
-        self.results
+        let result = self
+            .results
             .get((context.iteration.sequence - 1) as usize)
             .cloned()
-            .ok_or(ReviewError::ScriptExhausted)
+            .ok_or(ReviewError::ScriptExhausted)?;
+        if result.status == crate::orchestration::reviewer::VerificationStatus::Passed {
+            let directory = context
+                .iteration
+                .project_root
+                .join(".ai-dev/evidence")
+                .join(context.iteration.task_id.as_str())
+                .join(context.iteration.run_id.as_str());
+            for (name, title) in [
+                ("evidence.md", "Verification Evidence"),
+                ("test-output.md", "Verification Command Output"),
+                ("browser-check.md", "Browser Verification"),
+            ] {
+                let path = directory.join(name);
+                if !path.exists() {
+                    install_temp(
+                        &context.iteration.project_root,
+                        &path,
+                        format!("# {title}\n\n{}\n", result.summary).as_bytes(),
+                    )
+                    .map_err(|error| ReviewError::Runtime(error.to_string()))?;
+                }
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -135,7 +161,7 @@ impl ChangeReviewer for ScriptedReviewer {
     fn review(
         &mut self,
         context: &ReviewContext,
-        _result: &IterationResult,
+        iteration_result: &IterationResult,
         _verification: &VerificationResult,
     ) -> Result<ReviewerResult, ReviewError> {
         self.reviewed_source_file_counts
@@ -166,6 +192,31 @@ impl ChangeReviewer for ScriptedReviewer {
                     .iter()
                     .cloned()
                     .map(|evidence| (evidence, true))
+                    .collect();
+            }
+            let evidence_ref = iteration_result
+                .changed_files
+                .first()
+                .cloned()
+                .unwrap_or_default();
+            if result.criterion_evidence_refs.is_empty() && !evidence_ref.is_empty() {
+                result.criterion_evidence_refs = context
+                    .iteration
+                    .contract
+                    .success_criteria
+                    .iter()
+                    .cloned()
+                    .map(|criterion| (criterion, vec![evidence_ref.clone()]))
+                    .collect();
+            }
+            if result.evidence_evidence_refs.is_empty() && !evidence_ref.is_empty() {
+                result.evidence_evidence_refs = context
+                    .iteration
+                    .contract
+                    .evidence_required
+                    .iter()
+                    .cloned()
+                    .map(|evidence| (evidence, vec![evidence_ref.clone()]))
                     .collect();
             }
         }

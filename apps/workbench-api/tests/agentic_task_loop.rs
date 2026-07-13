@@ -256,6 +256,22 @@ impl ChangeReviewer for StreamingRepairReviewer {
                 .cloned()
                 .map(|evidence| (evidence, true))
                 .collect();
+            result.criterion_evidence_refs = context
+                .iteration
+                .contract
+                .success_criteria
+                .iter()
+                .cloned()
+                .map(|criterion| (criterion, vec!["src/feature.rs".to_string()]))
+                .collect();
+            result.evidence_evidence_refs = context
+                .iteration
+                .contract
+                .evidence_required
+                .iter()
+                .cloned()
+                .map(|evidence| (evidence, vec!["src/feature.rs".to_string()]))
+                .collect();
             assert_eq!(result.status, ReviewerStatus::Approved);
             Ok(result)
         }
@@ -590,6 +606,38 @@ fn passed_iteration_emits_one_terminal_event_after_the_disposition() {
         outcome.run.status,
         workbench_api::domain::run::RunStatus::Passed
     );
+    let evidence_dir = fixture
+        .project_root
+        .join(".ai-dev/evidence")
+        .join(task_id.as_str())
+        .join(outcome.run.id.as_str());
+    let changes_dir = fixture
+        .project_root
+        .join(".ai-dev/changes")
+        .join(task_id.as_str())
+        .join(outcome.run.id.as_str());
+    for path in [
+        evidence_dir.join("reviewer.md"),
+        evidence_dir.join("manifest.json"),
+        changes_dir.join("change-summary.md"),
+        changes_dir.join("file-changes.md"),
+    ] {
+        assert!(
+            path.is_file(),
+            "missing completion artifact: {}",
+            path.display()
+        );
+    }
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    let manifest_records: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM evidence_items
+             WHERE run_id = ?1 AND kind = 'evidence_manifest'",
+            [outcome.run.id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(manifest_records, 1);
 }
 
 #[test]
@@ -721,7 +769,7 @@ fn pre_execution_failure_emits_one_failed_terminal_event() {
 }
 
 #[test]
-fn terminal_event_failure_rolls_back_passed_status_and_disposition() {
+fn terminal_event_failure_preserves_a_recoverable_passed_candidate() {
     let fixture = LoopFixture::new();
     let task_id = fixture.confirmed_task();
     let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
@@ -752,12 +800,182 @@ fn terminal_event_failure_rolls_back_passed_status_and_disposition() {
         TaskStatus::Verifying
     );
     let events = fixture.coordinator.run_events(&run.id).unwrap();
-    assert!(!events.iter().any(|event| {
-        matches!(
-            event.event_type.as_str(),
-            "iteration_disposition" | "iteration_persisted" | "run_passed"
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "iteration_disposition"));
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "iteration_persisted"));
+    assert!(!events.iter().any(|event| event.event_type == "run_passed"));
+
+    connection
+        .execute(
+            "UPDATE run_iterations SET sequence = 7 WHERE run_id = ?1",
+            [run.id.as_str()],
         )
-    }));
+        .unwrap();
+    connection
+        .execute_batch("DROP TRIGGER fail_run_passed;")
+        .unwrap();
+    let restarted = LoopCoordinator::new(fixture.db.clone());
+    let mut resumed_adapter = UnavailableMatchingAdapter;
+    let mut resumed_verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut resumed_reviewer = ScriptedReviewer::new(vec![]);
+    let resumed = restarted
+        .run_next_iteration(
+            &task_id,
+            &mut resumed_adapter,
+            &mut resumed_verifier,
+            &mut resumed_reviewer,
+        )
+        .unwrap();
+    assert_eq!(resumed.disposition, CoordinatorDisposition::Passed);
+    assert_eq!(
+        resumed.run.status,
+        workbench_api::domain::run::RunStatus::Passed
+    );
+    let run_passed = restarted
+        .run_events(&run.id)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_type == "run_passed")
+        .unwrap();
+    assert_eq!(run_passed.payload["sequence"], 7);
+}
+
+#[test]
+fn completion_evidence_failure_leaves_a_recoverable_passed_candidate() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let outside = tempfile::tempdir().unwrap();
+    let changes = fixture.project_root.join(".ai-dev/changes");
+    std::os::unix::fs::symlink(outside.path(), &changes).unwrap();
+    let mut adapter = successful_adapter();
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::passed("pass")]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::approved("approved")]);
+
+    let error = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap_err();
+
+    assert!(error.to_string().contains("workflow context"));
+    let run = fixture.coordinator.latest_run(&task_id).unwrap().unwrap();
+    assert_eq!(run.status, workbench_api::domain::run::RunStatus::Reviewing);
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Verifying
+    );
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    let disposition: String = connection
+        .query_row(
+            "SELECT d.disposition FROM coordinator_dispositions d
+             JOIN run_iterations i ON i.id = d.iteration_id
+             WHERE i.run_id = ?1",
+            [run.id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(disposition, "passed");
+    assert!(!fixture
+        .coordinator
+        .run_events(&run.id)
+        .unwrap()
+        .iter()
+        .any(|event| event.event_type == "run_passed"));
+
+    std::fs::remove_file(changes).unwrap();
+    let restarted = LoopCoordinator::new(fixture.db.clone());
+    let mut resumed_adapter = ScriptedFakeAdapter::new(vec![]);
+    let mut resumed_verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut resumed_reviewer = ScriptedReviewer::new(vec![]);
+    let resumed = restarted
+        .run_next_iteration(
+            &task_id,
+            &mut resumed_adapter,
+            &mut resumed_verifier,
+            &mut resumed_reviewer,
+        )
+        .unwrap();
+
+    assert_eq!(resumed.disposition, CoordinatorDisposition::Passed);
+    assert_eq!(resumed_adapter.execution_count(), 0);
+    assert_eq!(
+        resumed.run.status,
+        workbench_api::domain::run::RunStatus::Passed
+    );
+    assert!(fixture
+        .project_root
+        .join(".ai-dev/evidence")
+        .join(task_id.as_str())
+        .join(resumed.run.id.as_str())
+        .join("manifest.json")
+        .is_file());
+}
+
+#[test]
+fn stale_binding_during_passed_candidate_recovery_does_not_rewrite_the_run() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_run_passed_once
+             BEFORE INSERT ON run_events
+             WHEN NEW.event_type = 'run_passed'
+             BEGIN SELECT RAISE(FAIL, 'hold passed candidate'); END;",
+        )
+        .unwrap();
+    let mut adapter = successful_adapter();
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::passed("pass")]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::approved("approved")]);
+    fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap_err();
+    connection
+        .execute_batch("DROP TRIGGER fail_run_passed_once;")
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE source_of_truth_snapshots SET status = 'superseded'
+             WHERE id = (
+               SELECT source_snapshot_id FROM internal_tasks WHERE id = ?1
+             )",
+            [task_id.as_str()],
+        )
+        .unwrap();
+    let run_before = fixture.coordinator.latest_run(&task_id).unwrap().unwrap();
+    let restarted = LoopCoordinator::new(fixture.db.clone());
+    let mut unavailable = UnavailableMatchingAdapter;
+    let mut resumed_verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut resumed_reviewer = ScriptedReviewer::new(vec![]);
+
+    let error = restarted
+        .run_next_iteration(
+            &task_id,
+            &mut unavailable,
+            &mut resumed_verifier,
+            &mut resumed_reviewer,
+        )
+        .unwrap_err();
+
+    assert!(error.to_string().contains("stale"), "{error}");
+    let run_after = restarted.latest_run(&task_id).unwrap().unwrap();
+    assert_eq!(run_after.id, run_before.id);
+    assert_eq!(
+        run_after.status,
+        workbench_api::domain::run::RunStatus::Reviewing
+    );
+    assert_eq!(
+        restarted.task_status(&task_id).unwrap(),
+        TaskStatus::Verifying
+    );
+    assert!(!restarted
+        .run_events(&run_after.id)
+        .unwrap()
+        .iter()
+        .any(|event| matches!(event.event_type.as_str(), "run_passed" | "run_blocked")));
 }
 
 #[test]
@@ -2633,6 +2851,7 @@ struct FailingAfterMutationAdapter {
 }
 
 struct UnavailableAdapter;
+struct UnavailableMatchingAdapter;
 
 struct ProposalFailingAdapter;
 
@@ -2774,6 +2993,32 @@ impl AgentAdapter for UnavailableAdapter {
         _authorized_actions: &[ActionRequest],
     ) -> Result<IterationResult, AgentAdapterError> {
         panic!("an unavailable adapter must not be asked to execute")
+    }
+}
+
+impl AgentAdapter for UnavailableMatchingAdapter {
+    fn kind(&self) -> &str {
+        "fake"
+    }
+
+    fn check_available(&self) -> Result<AdapterAvailability, AgentAdapterError> {
+        Ok(AdapterAvailability::unavailable(
+            self.kind(),
+            "the original Maker is no longer available",
+        ))
+    }
+
+    fn propose(&mut self, _context: &IterationContext) -> Result<AgentProposal, AgentAdapterError> {
+        panic!("passed-candidate recovery must not ask the Maker to propose")
+    }
+
+    fn execute(
+        &mut self,
+        _context: &IterationContext,
+        _proposal: &AgentProposal,
+        _authorized_actions: &[ActionRequest],
+    ) -> Result<IterationResult, AgentAdapterError> {
+        panic!("passed-candidate recovery must not execute the Maker")
     }
 }
 

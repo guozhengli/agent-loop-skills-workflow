@@ -1,15 +1,13 @@
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::agent::task_context::VerificationContext;
+use crate::ai_dev_fs::file_transaction::{capture, install_temp, restore_all};
+use crate::db::{Database, DbError};
+use crate::domain::ids::{EvidenceId, RunId};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tempfile::NamedTempFile;
-
-use crate::agent::task_context::VerificationContext;
-use crate::db::{Database, DbError};
-use crate::domain::ids::{EvidenceId, RunId};
 
 use super::browser::{BrowserVerificationResult, BrowserVerificationStatus};
 
@@ -119,26 +117,33 @@ impl EvidenceWriter {
         let command_section = render_command_section(context, commands);
         let browser_section = render_browser_section(context, browser);
         let snapshots = [
-            FileSnapshot::capture(root.join(&paths.evidence))?,
-            FileSnapshot::capture(root.join(&paths.test_output))?,
-            FileSnapshot::capture(root.join(&paths.browser_check))?,
+            capture(&root, &root.join(&paths.evidence))?,
+            capture(&root, &root.join(&paths.test_output))?,
+            capture(&root, &root.join(&paths.browser_check))?,
         ];
         let file_write = (|| {
             append_document(
-                &snapshots[0].path,
+                &root,
+                snapshots[0].path(),
                 "Verification Evidence",
                 &evidence_section,
             )?;
             append_document(
-                &snapshots[1].path,
+                &root,
+                snapshots[1].path(),
                 "Verification Command Output",
                 &command_section,
             )?;
-            append_document(&snapshots[2].path, "Browser Verification", &browser_section)?;
+            append_document(
+                &root,
+                snapshots[2].path(),
+                "Browser Verification",
+                &browser_section,
+            )?;
             Ok::<_, DbError>(())
         })();
         if let Err(error) = file_write {
-            restore_files(&snapshots)?;
+            restore_all(&root, &snapshots)?;
             return Err(error);
         }
 
@@ -228,7 +233,7 @@ impl EvidenceWriter {
             Ok(())
         });
         if let Err(error) = database_write {
-            restore_files(&snapshots)?;
+            restore_all(&root, &snapshots)?;
             return Err(error);
         }
         Ok(paths)
@@ -346,48 +351,6 @@ struct EvidenceBinding {
     project_root: PathBuf,
 }
 
-struct FileSnapshot {
-    path: PathBuf,
-    contents: Option<Vec<u8>>,
-}
-
-impl FileSnapshot {
-    fn capture(path: PathBuf) -> Result<Self, DbError> {
-        if path.exists() {
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(DbError::ContextMismatch);
-            }
-            return Ok(Self {
-                contents: Some(fs::read(&path)?),
-                path,
-            });
-        }
-        Ok(Self {
-            path,
-            contents: None,
-        })
-    }
-
-    fn restore(&self) -> Result<(), DbError> {
-        match &self.contents {
-            Some(contents) => write_atomic(&self.path, contents),
-            None if self.path.exists() => {
-                fs::remove_file(&self.path)?;
-                Ok(())
-            }
-            None => Ok(()),
-        }
-    }
-}
-
-fn restore_files(snapshots: &[FileSnapshot]) -> Result<(), DbError> {
-    for snapshot in snapshots {
-        snapshot.restore()?;
-    }
-    Ok(())
-}
-
 fn validate_component(value: &str) -> Result<(), DbError> {
     if value.is_empty()
         || !value
@@ -420,7 +383,7 @@ fn relative_path(root: &Path, path: &Path) -> Result<String, DbError> {
         .join("/"))
 }
 
-fn append_document(path: &Path, title: &str, section: &str) -> Result<(), DbError> {
+fn append_document(root: &Path, path: &Path, title: &str, section: &str) -> Result<(), DbError> {
     let existing = if path.is_file() {
         fs::read_to_string(path)?
     } else {
@@ -440,18 +403,7 @@ fn append_document(path: &Path, title: &str, section: &str) -> Result<(), DbErro
     if !content.ends_with('\n') {
         content.push('\n');
     }
-    write_atomic(path, content.as_bytes())
-}
-
-fn write_atomic(path: &Path, content: &[u8]) -> Result<(), DbError> {
-    let parent = path.parent().ok_or(DbError::ContextMismatch)?;
-    let mut temporary = NamedTempFile::new_in(parent)?;
-    temporary.write_all(content)?;
-    temporary.flush()?;
-    temporary
-        .persist(path)
-        .map_err(|error| DbError::FileSystem(error.error))?;
-    Ok(())
+    install_temp(root, path, content.as_bytes())
 }
 
 fn render_evidence_section(

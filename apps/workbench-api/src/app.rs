@@ -12,6 +12,7 @@ use crate::db::Database;
 use crate::error::AppError;
 use crate::policies::registry::{bundled_policies, PolicyRegistryError};
 use crate::routes;
+use crate::services::evidence_service::{EvidenceService, EvidenceServiceError};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -30,6 +31,7 @@ impl AppState {
         for policy in bundled_policies()? {
             policies.upsert(&policy)?;
         }
+        EvidenceService::new(db.clone()).audit_passed_runs()?;
         Ok(Self {
             db,
             write_token,
@@ -103,4 +105,6 @@ pub enum AppStateError {
     Database(#[from] crate::db::DbError),
     #[error(transparent)]
     Policy(#[from] PolicyRegistryError),
+    #[error(transparent)]
+    Evidence(#[from] EvidenceServiceError),
 }

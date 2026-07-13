@@ -11,9 +11,11 @@ use crate::db::repositories::{
     SourceOfTruthRepository,
 };
 use crate::db::{Database, DbError};
+use crate::domain::discovery::ExecutionArtifactBundle;
 use crate::domain::ids::{RunId, TaskId};
 use crate::domain::loop_contract::{LoopContractReview, LoopContractStatus};
 use crate::domain::project::Project;
+use crate::domain::source_of_truth::SourceOfTruthSnapshot;
 use crate::domain::task::InternalTask;
 use crate::verification::runner::VerificationCommand;
 
@@ -22,6 +24,8 @@ pub struct GuardedTask {
     pub task: InternalTask,
     pub contract: LoopContractReview,
     pub project: Project,
+    pub snapshot: SourceOfTruthSnapshot,
+    pub execution_artifact: ExecutionArtifactBundle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,8 +114,11 @@ impl TaskGuard {
             .contracts
             .review(contract_id)?
             .ok_or(DbError::NotFound)?;
-        if contract.status != LoopContractStatus::Confirmed || !contract.execution_authorized {
+        if contract.status != LoopContractStatus::Confirmed {
             return Err(TaskGuardError::ContractNotConfirmed);
+        }
+        if !contract.execution_authorized {
+            return Err(TaskGuardError::StaleBinding);
         }
         if contract.task_id != task.id
             || contract.source_snapshot_id != task.source_snapshot_id
@@ -189,6 +196,8 @@ impl TaskGuard {
             task,
             contract,
             project,
+            snapshot,
+            execution_artifact: bundle,
         })
     }
 
