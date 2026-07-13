@@ -46,10 +46,14 @@ pub struct CodexCliReviewer {
 
 impl CodexCliReviewer {
     pub fn new(config: CodexCliReviewerConfig) -> Self {
-        Self {
-            config,
-            supervisor: ProcessSupervisor::new(),
-        }
+        Self::with_supervisor(config, ProcessSupervisor::new())
+    }
+
+    pub(crate) fn with_supervisor(
+        config: CodexCliReviewerConfig,
+        supervisor: ProcessSupervisor,
+    ) -> Self {
+        Self { config, supervisor }
     }
 
     fn review_inner(

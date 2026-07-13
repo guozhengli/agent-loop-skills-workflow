@@ -84,9 +84,13 @@ pub struct CodexCliAdapter {
 
 impl CodexCliAdapter {
     pub fn new(config: CodexCliConfig) -> Self {
+        Self::with_supervisor(config, ProcessSupervisor::new())
+    }
+
+    pub(crate) fn with_supervisor(config: CodexCliConfig, supervisor: ProcessSupervisor) -> Self {
         Self {
             config,
-            supervisor: ProcessSupervisor::new(),
+            supervisor,
             pending: None,
         }
     }

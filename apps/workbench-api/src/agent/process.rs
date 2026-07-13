@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
@@ -121,6 +121,7 @@ pub struct OrphanReconciliationReport {
 #[derive(Clone, Default)]
 pub struct ProcessSupervisor {
     active: Arc<Mutex<HashMap<String, ActiveProcess>>>,
+    cancellation_requests: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ProcessSupervisor {
@@ -145,6 +146,21 @@ impl ProcessSupervisor {
         on_output: impl Fn(ProcessStream, &[u8]) -> Result<(), String> + Send + Sync + 'static,
     ) -> Result<ProcessOutput, ProcessError> {
         let started = Instant::now();
+        if self
+            .cancellation_requests
+            .lock()
+            .map_err(|_| ProcessError::LockPoisoned)?
+            .contains(run_id)
+        {
+            return Ok(ProcessOutput {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                output_truncated: false,
+                exit_code: None,
+                termination: ProcessTermination::Cancelled,
+                duration: started.elapsed(),
+            });
+        }
         let mut command = Command::new(&spec.program);
         command
             .args(&spec.args)
@@ -178,6 +194,15 @@ impl ProcessSupervisor {
                     cancelled: cancelled.clone(),
                 },
             );
+        }
+        if self
+            .cancellation_requests
+            .lock()
+            .map_err(|_| ProcessError::LockPoisoned)?
+            .contains(run_id)
+        {
+            cancelled.store(true, Ordering::SeqCst);
+            send_signal_to_group(process_group_id, libc::SIGTERM);
         }
 
         let mut lease_path = None;
@@ -298,13 +323,25 @@ impl ProcessSupervisor {
     }
 
     pub fn cancel(&self, run_id: &str) -> Result<CancelStatus, ProcessError> {
+        self.cancellation_requests
+            .lock()
+            .map_err(|_| ProcessError::LockPoisoned)?
+            .insert(run_id.to_string());
         let active = self.active.lock().map_err(|_| ProcessError::LockPoisoned)?;
         let Some(process) = active.get(run_id) else {
-            return Ok(CancelStatus::NotRunning);
+            return Ok(CancelStatus::CancellationRequested);
         };
         process.cancelled.store(true, Ordering::SeqCst);
         send_signal_to_group(process.process_group_id, libc::SIGTERM);
         Ok(CancelStatus::CancellationRequested)
+    }
+
+    pub fn clear_cancellation(&self, run_id: &str) -> Result<(), ProcessError> {
+        self.cancellation_requests
+            .lock()
+            .map_err(|_| ProcessError::LockPoisoned)?
+            .remove(run_id);
+        Ok(())
     }
 
     pub fn reconcile_orphans(

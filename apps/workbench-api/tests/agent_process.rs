@@ -64,6 +64,30 @@ fn cancellation_handle_terminates_a_running_process_group() {
 }
 
 #[test]
+fn cancellation_requested_before_process_registration_prevents_spawn() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("spawned");
+    let supervisor = ProcessSupervisor::new();
+
+    assert_eq!(
+        supervisor.cancel("run_before_spawn").unwrap(),
+        CancelStatus::CancellationRequested
+    );
+    let output = supervisor
+        .run(
+            "run_before_spawn",
+            "execution",
+            ProcessSpec::new("/usr/bin/touch", root.path())
+                .with_args([marker.as_os_str()])
+                .with_timeout(Duration::from_secs(1)),
+        )
+        .unwrap();
+
+    assert_eq!(output.termination, ProcessTermination::Cancelled);
+    assert!(!marker.exists());
+}
+
+#[test]
 fn orphan_reconciliation_terminates_a_matching_leased_process_group() {
     let root = tempfile::tempdir().unwrap();
     let leases = root.path().join("leases");

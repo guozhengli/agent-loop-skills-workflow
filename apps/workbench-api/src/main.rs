@@ -19,11 +19,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind(config.bind_addr).await?;
     let write_token = Uuid::new_v4().simple().to_string();
     let web_origin = HeaderValue::from_str(&config.web_origin)?;
-    let state = AppState::new(
+    let state = AppState::new_reconciled(
         Database::open(&config.database_path)?,
         write_token.clone(),
         web_origin,
     )?;
+    tracing::info!(
+        resumed_runs = state.recovery_report.resumed,
+        blocked_runs = state.recovery_report.blocked,
+        cancelled_runs = state.recovery_report.cancelled,
+        evidence_integrity_issues = state.recovery_report.evidence_integrity_issues,
+        pending_acceptance_intents = state.recovery_report.pending_acceptance_intents,
+        acceptance_intent_integrity_issues =
+            state.recovery_report.acceptance_intent_integrity_issues,
+        orphan_processes_terminated = state.recovery_report.orphan_processes_terminated,
+        orphan_processes_already_exited = state.recovery_report.orphan_processes_already_exited,
+        recovery_errors = state.recovery_report.recovery_errors,
+        "workbench startup reconciliation completed"
+    );
 
     println!(
         "Workbench URL: {}#workbench_token={}",

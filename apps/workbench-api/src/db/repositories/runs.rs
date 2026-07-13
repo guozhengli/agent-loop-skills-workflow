@@ -170,7 +170,8 @@ impl RunRepository {
             let first_request = transaction.execute(
                 "UPDATE runs
                  SET cancellation_requested_at = CURRENT_TIMESTAMP
-                 WHERE id = ?1 AND cancellation_requested_at IS NULL",
+                 WHERE id = ?1 AND cancellation_requested_at IS NULL
+                   AND status IN ('queued', 'preparing', 'running', 'verifying', 'reviewing')",
                 params![run_id.as_str()],
             )?;
             if first_request == 1 {
@@ -221,6 +222,24 @@ impl RunRepository {
             )?;
             let mut rows = statement.query(params![task_id.as_str()])?;
             rows.next()?.map(map_run).transpose()
+        })
+    }
+
+    pub fn list_active(&self) -> Result<Vec<Run>, DbError> {
+        self.db.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT id, task_id, loop_contract_id, source_snapshot_id,
+                        source_snapshot_hash, task_context_hash, adapter_kind, status, attempt
+                 FROM runs
+                 WHERE status IN ('queued', 'preparing', 'running', 'verifying', 'reviewing')
+                 ORDER BY rowid",
+            )?;
+            let mut rows = statement.query([])?;
+            let mut runs = Vec::new();
+            while let Some(row) = rows.next()? {
+                runs.push(map_run(row)?);
+            }
+            Ok(runs)
         })
     }
 }

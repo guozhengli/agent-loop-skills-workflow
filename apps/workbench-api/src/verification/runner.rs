@@ -193,9 +193,13 @@ pub struct LocalVerificationRunner {
 
 impl LocalVerificationRunner {
     pub fn new(db: Database) -> Self {
+        Self::with_supervisor(db, ProcessSupervisor::new())
+    }
+
+    pub(crate) fn with_supervisor(db: Database, supervisor: ProcessSupervisor) -> Self {
         Self {
             evidence: EvidenceWriter::new(db),
-            supervisor: ProcessSupervisor::new(),
+            supervisor,
             browser: BrowserVerificationPlaceholder,
         }
     }
@@ -208,7 +212,7 @@ impl LocalVerificationRunner {
         &self,
         context: &VerificationContext,
         command: &VerificationCommand,
-        index: usize,
+        _index: usize,
     ) -> CommandEvidence {
         let command_text = command.display();
         let timeout = Duration::from_secs(
@@ -225,12 +229,7 @@ impl LocalVerificationRunner {
             .budgets
             .max_output_bytes
             .clamp(1024, 256 * 1024) as usize;
-        let run_key = format!(
-            "{}-verification-{}-{}",
-            context.iteration.run_id.as_str(),
-            context.iteration.sequence,
-            index
-        );
+        let run_key = context.iteration.run_id.as_str();
         let runtime_home = match tempfile::tempdir() {
             Ok(directory) => directory,
             Err(error) => {
@@ -248,7 +247,7 @@ impl LocalVerificationRunner {
             }
         };
         let output = self.supervisor.run(
-            &run_key,
+            run_key,
             "verification",
             ProcessSpec::new(command.program(), &context.iteration.project_root)
                 .with_args(command.args().iter().cloned())
@@ -333,6 +332,13 @@ impl VerificationRunner for LocalVerificationRunner {
             summary: outcome.summary,
             evidence,
         })
+    }
+
+    fn cancel(&self, run_id: &RunId) -> Result<(), ReviewError> {
+        self.supervisor
+            .cancel(run_id.as_str())
+            .map(|_| ())
+            .map_err(|error| ReviewError::Runtime(error.to_string()))
     }
 }
 
@@ -464,6 +470,6 @@ fn verification_environment(runtime_home: &std::path::Path) -> BTreeMap<String, 
     environment
 }
 
-fn verification_lease_dir() -> PathBuf {
+pub(crate) fn verification_lease_dir() -> PathBuf {
     std::env::temp_dir().join("ai-loop-workbench/verification-leases")
 }

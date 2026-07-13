@@ -8,6 +8,8 @@ pub mod discovery;
 pub mod health;
 pub mod policies;
 pub mod projects;
+pub mod run_events;
+pub mod runs;
 pub mod source_of_truth;
 
 pub fn router() -> Router<AppState> {
@@ -15,6 +17,8 @@ pub fn router() -> Router<AppState> {
         .merge(health::router())
         .merge(policies::router())
         .merge(projects::router())
+        .merge(run_events::router())
+        .merge(runs::router())
         .merge(demands::router())
         .merge(discovery::router())
         .merge(source_of_truth::router())

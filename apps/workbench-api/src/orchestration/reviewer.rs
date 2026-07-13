@@ -141,6 +141,10 @@ pub trait VerificationRunner: Send {
         context: &VerificationContext,
         result: &IterationResult,
     ) -> Result<VerificationResult, ReviewError>;
+
+    fn cancel(&self, _run_id: &RunId) -> Result<(), ReviewError> {
+        Ok(())
+    }
 }
 
 pub trait ChangeReviewer: Send {

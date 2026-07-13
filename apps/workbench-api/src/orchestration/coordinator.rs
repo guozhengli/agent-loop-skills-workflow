@@ -80,9 +80,9 @@ impl LoopCoordinator {
     pub fn run_task(
         &self,
         task_id: &TaskId,
-        adapter: &mut impl AgentAdapter,
-        verifier: &mut impl VerificationRunner,
-        reviewer: &mut impl ChangeReviewer,
+        adapter: &mut dyn AgentAdapter,
+        verifier: &mut dyn VerificationRunner,
+        reviewer: &mut dyn ChangeReviewer,
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
         loop {
             let outcome = self.run_next_iteration(task_id, adapter, verifier, reviewer)?;
@@ -95,9 +95,46 @@ impl LoopCoordinator {
     pub fn run_next_iteration(
         &self,
         task_id: &TaskId,
-        adapter: &mut impl AgentAdapter,
-        verifier: &mut impl VerificationRunner,
-        reviewer: &mut impl ChangeReviewer,
+        adapter: &mut dyn AgentAdapter,
+        verifier: &mut dyn VerificationRunner,
+        reviewer: &mut dyn ChangeReviewer,
+    ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        self.run_next_iteration_for(None, task_id, adapter, verifier, reviewer)
+    }
+
+    pub fn prepare_run(
+        &self,
+        task_id: &TaskId,
+        adapter_kind: &str,
+    ) -> Result<Run, CoordinatorError> {
+        self.guard.validate_task(task_id, None)?;
+        Ok(self.runs.prepare_execution(task_id, adapter_kind)?)
+    }
+
+    pub fn execute_prepared_run(
+        &self,
+        run_id: &RunId,
+        task_id: &TaskId,
+        maker: &mut dyn AgentAdapter,
+        verifier: &mut dyn VerificationRunner,
+        checker: &mut dyn ChangeReviewer,
+    ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        loop {
+            let outcome =
+                self.run_next_iteration_for(Some(run_id), task_id, maker, verifier, checker)?;
+            if outcome.disposition.is_terminal() {
+                return Ok(outcome);
+            }
+        }
+    }
+
+    fn run_next_iteration_for(
+        &self,
+        expected_run_id: Option<&RunId>,
+        task_id: &TaskId,
+        adapter: &mut dyn AgentAdapter,
+        verifier: &mut dyn VerificationRunner,
+        reviewer: &mut dyn ChangeReviewer,
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
         if let Some((run_id, sequence, needs_blocking)) =
             self.interrupted_iteration_for_task(task_id)?
@@ -108,6 +145,18 @@ impl LoopCoordinator {
             return Err(CoordinatorError::InterruptedIteration { run_id, sequence });
         }
         let active_run = self.runs.active_for_task(task_id)?;
+        if expected_run_id.is_some_and(|expected| {
+            active_run
+                .as_ref()
+                .is_none_or(|active| active.id != *expected)
+        }) {
+            return Err(CoordinatorError::PreparedRunMismatch);
+        }
+        if let Some(run) = &active_run {
+            if self.cancellation_requested(&run.id)? {
+                return self.cancel_active_run(task_id, run);
+            }
+        }
         if let Some(run) = &active_run {
             let history = self.load_history(&run.id)?;
             if history.last_disposition == Some(CoordinatorDisposition::Passed) {
@@ -193,10 +242,16 @@ impl LoopCoordinator {
         let proposal = match adapter.propose_streaming(&context, event_sink.clone()) {
             Ok(proposal) => proposal,
             Err(error) => {
+                if self.cancellation_requested(&run.id)? {
+                    return self.cancel_active_run(task_id, &run);
+                }
                 self.fail_run_before_execution(&initial_guarded, &run, &error.to_string())?;
                 return Err(error.into());
             }
         };
+        if self.cancellation_requested(&run.id)? {
+            return self.cancel_active_run(task_id, &run);
+        }
         let guard = self.guard.authorize(&guarded, &proposal, history.usage);
         if let Err(error) = self.prepare_iteration(&run, sequence, &proposal, &guard) {
             self.fail_run_before_execution(&guarded, &run, &error.to_string())?;
@@ -223,10 +278,16 @@ impl LoopCoordinator {
             ) {
                 Ok(result) => result,
                 Err(error) => {
+                    if self.cancellation_requested(&run.id)? {
+                        return self.cancel_active_run(task_id, &run);
+                    }
                     self.block_interrupted_iteration(task_id, &run.id, sequence)?;
                     return Err(error.into());
                 }
             };
+            if self.cancellation_requested(&run.id)? {
+                return self.cancel_active_run(task_id, &run);
+            }
             let after = match WorkspaceSnapshot::capture(&guarded.project.root_path) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
@@ -292,10 +353,16 @@ impl LoopCoordinator {
                 let verification = match verifier.verify(&verification_context, &result) {
                     Ok(verification) => verification,
                     Err(error) => {
+                        if self.cancellation_requested(&run.id)? {
+                            return self.cancel_active_run(task_id, &run);
+                        }
                         self.block_interrupted_iteration(task_id, &run.id, sequence)?;
                         return Err(error.into());
                     }
                 };
+                if self.cancellation_requested(&run.id)? {
+                    return self.cancel_active_run(task_id, &run);
+                }
                 self.mark_verification_completed(&run, sequence)?;
                 let review_context =
                     match self.review_context(&guarded, &context, review_workspace_state_hash) {
@@ -313,10 +380,16 @@ impl LoopCoordinator {
                 ) {
                     Ok(review) => review,
                     Err(error) => {
+                        if self.cancellation_requested(&run.id)? {
+                            return self.cancel_active_run(task_id, &run);
+                        }
                         self.block_interrupted_iteration(task_id, &run.id, sequence)?;
                         return Err(error.into());
                     }
                 };
+                if self.cancellation_requested(&run.id)? {
+                    return self.cancel_active_run(task_id, &run);
+                }
                 self.mark_review_completed(&run, sequence)?;
                 let progress = evaluate_progress(
                     history.last_state_hash.as_deref(),
@@ -374,7 +447,7 @@ impl LoopCoordinator {
             (result, verification, review, progress, disposition, None)
         };
 
-        let iteration_id = self.finish_iteration(PersistIteration {
+        let (iteration_id, disposition) = self.finish_iteration(PersistIteration {
             guarded: &guarded,
             run: &run,
             sequence,
@@ -387,6 +460,11 @@ impl LoopCoordinator {
             post_guard_reason: post_guard_reason.as_deref(),
             disposition,
         })?;
+        if disposition != CoordinatorDisposition::Cancelled
+            && self.cancellation_requested(&run.id)?
+        {
+            return self.cancel_active_run(task_id, &run);
+        }
         if disposition == CoordinatorDisposition::Passed {
             self.complete_passed_candidate(task_id, &run, &iteration_id, sequence)?;
         }
@@ -400,6 +478,157 @@ impl LoopCoordinator {
 
     pub fn task_status(&self, task_id: &TaskId) -> Result<TaskStatus, CoordinatorError> {
         Ok(self.tasks.find(task_id)?.ok_or(DbError::NotFound)?.status)
+    }
+
+    pub fn cancellation_requested(&self, run_id: &RunId) -> Result<bool, CoordinatorError> {
+        self.db
+            .with_connection(|connection| {
+                connection
+                    .query_row(
+                        "SELECT cancellation_requested_at IS NOT NULL FROM runs WHERE id = ?1",
+                        params![run_id.as_str()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(DbError::from)
+            })
+            .map_err(CoordinatorError::from)
+    }
+
+    pub fn cancel_active_run(
+        &self,
+        task_id: &TaskId,
+        run: &Run,
+    ) -> Result<CoordinatorOutcome, CoordinatorError> {
+        self.db.with_connection(|connection| {
+            let transaction = connection.unchecked_transaction()?;
+            let demand_id = transaction.query_row(
+                "SELECT demand_id FROM internal_tasks WHERE id = ?1",
+                params![task_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )?;
+            terminate_active_workflow_in_transaction(
+                &transaction,
+                &run.id,
+                task_id,
+                &DemandId::new(demand_id),
+                WorkflowTerminalStatus::Cancelled,
+                "user requested cancellation",
+            )?;
+            transaction.execute(
+                "UPDATE run_iterations
+                 SET status = 'interrupted', finished_at = CURRENT_TIMESTAMP
+                 WHERE run_id = ?1 AND status = 'prepared'",
+                params![run.id.as_str()],
+            )?;
+            self.run_events.append_in_transaction(
+                &transaction,
+                &run.id,
+                "run_cancelled",
+                &json!({ "reason": "user requested cancellation" }),
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })?;
+        Ok(CoordinatorOutcome {
+            run: self.runs.find(&run.id)?.ok_or(DbError::NotFound)?,
+            disposition: CoordinatorDisposition::Cancelled,
+            iterations: self.load_history(&run.id)?.usage.iterations,
+        })
+    }
+
+    pub(crate) fn block_active_run_for_runtime(
+        &self,
+        task_id: &TaskId,
+        run_id: &RunId,
+        reason: &str,
+    ) -> Result<(), CoordinatorError> {
+        self.block_run_for_guard_failure(task_id, run_id, reason)
+    }
+
+    pub(crate) fn reconcile_interrupted_run(
+        &self,
+        task_id: &TaskId,
+        expected_run_id: &RunId,
+    ) -> Result<bool, CoordinatorError> {
+        let Some((run_id, sequence, needs_blocking)) =
+            self.interrupted_iteration_for_task(task_id)?
+        else {
+            return Ok(false);
+        };
+        if run_id != *expected_run_id {
+            return Err(CoordinatorError::PreparedRunMismatch);
+        }
+        if needs_blocking {
+            self.block_interrupted_iteration(task_id, &run_id, sequence)?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn recovery_binding_is_current(&self, run: &Run) -> bool {
+        self.guard
+            .validate_task(&run.task_id, Some(&run.id))
+            .is_ok()
+    }
+
+    pub(crate) fn finalize_recoverable_passed_candidate(
+        &self,
+        run: &Run,
+    ) -> Result<bool, CoordinatorError> {
+        let history = self.load_history(&run.id)?;
+        if history.last_disposition != Some(CoordinatorDisposition::Passed) {
+            return Ok(false);
+        }
+        let (iteration_id, sequence) = self.final_passed_iteration(&run.id)?;
+        self.complete_passed_candidate(&run.task_id, run, &iteration_id, sequence)?;
+        Ok(true)
+    }
+
+    pub(crate) fn fail_active_run_for_runtime(
+        &self,
+        task_id: &TaskId,
+        run: &Run,
+        reason: &str,
+    ) -> Result<(), CoordinatorError> {
+        if self.cancellation_requested(&run.id)? {
+            self.cancel_active_run(task_id, run)?;
+            return Ok(());
+        }
+        self.db.with_connection(|connection| {
+            let transaction = connection.unchecked_transaction()?;
+            let status = transaction
+                .query_row(
+                    "SELECT status FROM runs WHERE id = ?1 AND task_id = ?2",
+                    params![run.id.as_str(), task_id.as_str()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if !status.as_deref().is_some_and(is_active_run_status) {
+                transaction.commit()?;
+                return Ok(());
+            }
+            let demand_id = transaction.query_row(
+                "SELECT demand_id FROM internal_tasks WHERE id = ?1",
+                params![task_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )?;
+            terminate_active_workflow_in_transaction(
+                &transaction,
+                &run.id,
+                task_id,
+                &DemandId::new(demand_id),
+                WorkflowTerminalStatus::Failed,
+                reason,
+            )?;
+            self.run_events.append_in_transaction(
+                &transaction,
+                &run.id,
+                "run_failed",
+                &json!({ "reason": reason, "source": "background_runtime" }),
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })?;
+        Ok(())
     }
 
     pub fn active_run(&self, task_id: &TaskId) -> Result<Option<Run>, CoordinatorError> {
@@ -1189,9 +1418,20 @@ impl LoopCoordinator {
         })
     }
 
-    fn finish_iteration(&self, record: PersistIteration<'_>) -> Result<String, CoordinatorError> {
+    fn finish_iteration(
+        &self,
+        mut record: PersistIteration<'_>,
+    ) -> Result<(String, CoordinatorDisposition), CoordinatorError> {
         let iteration_id = self.db.with_connection(|connection| {
             let transaction = connection.unchecked_transaction()?;
+            let cancellation_requested = transaction.query_row(
+                "SELECT cancellation_requested_at IS NOT NULL FROM runs WHERE id = ?1",
+                params![record.run.id.as_str()],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if cancellation_requested {
+                record.disposition = CoordinatorDisposition::Cancelled;
+            }
             let iteration_id = transaction.query_row(
                 "SELECT id FROM run_iterations
                  WHERE run_id = ?1 AND sequence = ?2 AND status = 'prepared'",
@@ -1372,7 +1612,20 @@ impl LoopCoordinator {
                         }),
                     )?;
                 }
-                CoordinatorDisposition::Continue | CoordinatorDisposition::Retry => {}
+                CoordinatorDisposition::Cancelled => {
+                    self.run_events.append_in_transaction(
+                        &transaction,
+                        &record.run.id,
+                        "run_cancelled",
+                        &json!({
+                            "sequence": record.sequence,
+                            "disposition": record.disposition.as_str(),
+                            "reason": "user requested cancellation",
+                        }),
+                    )?;
+                }
+                CoordinatorDisposition::Continue
+                | CoordinatorDisposition::Retry => {}
             }
             if self
                 .fail_after_iteration_persist
@@ -1381,7 +1634,7 @@ impl LoopCoordinator {
                 return Err(DbError::InjectedPersistenceFailure);
             }
             transaction.commit()?;
-            Ok(iteration_id)
+            Ok((iteration_id, record.disposition))
         })?;
         Ok(iteration_id)
     }
@@ -1439,6 +1692,7 @@ impl LoopCoordinator {
                    WHERE r.id = ?1 AND r.task_id = ?2
                      AND r.status = 'reviewing' AND t.status = 'verifying'
                      AND d.status = 'executing'
+                     AND r.cancellation_requested_at IS NULL
                      AND t.loop_contract_id = r.loop_contract_id
                      AND c.status = 'confirmed'
                      AND c.task_id = t.id
@@ -1614,6 +1868,27 @@ fn persist_workflow_statuses(
                 DemandStatus::Blocked,
             )?;
         }
+        CoordinatorDisposition::Cancelled => {
+            let (expected_run, expected_task) = terminal_expected_statuses(stage, record)?;
+            RunRepository::transition_in_transaction(
+                transaction,
+                &record.run.id,
+                expected_run,
+                RunStatus::Cancelled,
+            )?;
+            InternalTaskRepository::transition_in_transaction(
+                transaction,
+                &record.guarded.task.id,
+                expected_task,
+                TaskStatus::Blocked,
+            )?;
+            DemandRepository::transition_in_transaction(
+                transaction,
+                &record.guarded.task.demand_id,
+                DemandStatus::Executing,
+                DemandStatus::Blocked,
+            )?;
+        }
     }
     Ok(())
 }
@@ -1622,6 +1897,7 @@ fn persist_workflow_statuses(
 enum WorkflowTerminalStatus {
     Failed,
     Blocked,
+    Cancelled,
 }
 
 fn terminate_active_workflow_in_transaction(
@@ -1654,6 +1930,7 @@ fn terminate_active_workflow_in_transaction(
     let (terminal_run, terminal_task) = match terminal {
         WorkflowTerminalStatus::Failed => (RunStatus::Failed, TaskStatus::Failed),
         WorkflowTerminalStatus::Blocked => (RunStatus::Blocked, TaskStatus::Blocked),
+        WorkflowTerminalStatus::Cancelled => (RunStatus::Cancelled, TaskStatus::Blocked),
     };
     RunRepository::transition_in_transaction(transaction, run_id, expected_run, terminal_run)?;
     transaction.execute(
@@ -1673,6 +1950,13 @@ fn terminate_active_workflow_in_transaction(
         DemandStatus::Blocked,
     )?;
     Ok(())
+}
+
+fn is_active_run_status(status: &str) -> bool {
+    matches!(
+        status,
+        "queued" | "preparing" | "running" | "verifying" | "reviewing"
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1839,6 +2123,7 @@ fn parse_disposition(value: &str) -> Result<CoordinatorDisposition, DbError> {
         "paused" => CoordinatorDisposition::Paused,
         "failed" => CoordinatorDisposition::Failed,
         "escalated" => CoordinatorDisposition::Escalated,
+        "cancelled" => CoordinatorDisposition::Cancelled,
         _ => {
             return Err(DbError::InvalidPersistedState {
                 entity: "coordinator disposition",
@@ -2037,6 +2322,8 @@ pub enum CoordinatorError {
     Json(#[from] serde_json::Error),
     #[error("the active run uses a different adapter kind")]
     AdapterKindMismatch,
+    #[error("the prepared run is not the task's active run")]
+    PreparedRunMismatch,
     #[error("adapter '{kind}' is unavailable: {reason}")]
     AdapterUnavailable { kind: String, reason: String },
     #[error(transparent)]

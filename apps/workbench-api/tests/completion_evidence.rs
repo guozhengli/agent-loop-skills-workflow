@@ -208,13 +208,13 @@ fn app_startup_audits_historical_passed_runs_idempotently() {
         )
         .unwrap();
 
-    AppState::new(
+    AppState::new_reconciled(
         fixture.db.clone(),
         "token".to_string(),
         "http://127.0.0.1:5173".parse().unwrap(),
     )
     .unwrap();
-    AppState::new(
+    AppState::new_reconciled(
         fixture.db.clone(),
         "token".to_string(),
         "http://127.0.0.1:5173".parse().unwrap(),

@@ -9,6 +9,7 @@ pub enum CoordinatorDisposition {
     Paused,
     Failed,
     Escalated,
+    Cancelled,
 }
 
 impl CoordinatorDisposition {
@@ -20,13 +21,14 @@ impl CoordinatorDisposition {
             Self::Paused => "paused",
             Self::Failed => "failed",
             Self::Escalated => "escalated",
+            Self::Cancelled => "cancelled",
         }
     }
 
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Passed | Self::Paused | Self::Failed | Self::Escalated
+            Self::Passed | Self::Paused | Self::Failed | Self::Escalated | Self::Cancelled
         )
     }
 }

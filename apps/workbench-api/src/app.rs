@@ -1,8 +1,9 @@
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue, Method};
+use axum::http::{header, HeaderMap, HeaderValue, Method};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::Router;
+use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
@@ -10,13 +11,18 @@ use uuid::Uuid;
 use crate::db::repositories::SystemLoopPolicyRepository;
 use crate::db::Database;
 use crate::error::AppError;
+use crate::orchestration::runtime::{
+    ProductionTaskRuntimeFactory, RuntimeError, TaskExecutionRuntime, TaskRuntimeFactory,
+};
+use crate::orchestration::runtime_recovery::{reconcile_startup, RuntimeRecoveryReport};
 use crate::policies::registry::{bundled_policies, PolicyRegistryError};
 use crate::routes;
-use crate::services::evidence_service::{EvidenceService, EvidenceServiceError};
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
+    pub runtime: TaskExecutionRuntime,
+    pub recovery_report: RuntimeRecoveryReport,
     write_token: String,
     web_origin: HeaderValue,
 }
@@ -27,16 +33,62 @@ impl AppState {
         write_token: String,
         web_origin: HeaderValue,
     ) -> Result<Self, AppStateError> {
+        let factory = Arc::new(ProductionTaskRuntimeFactory::new(db.clone()));
+        Self::with_runtime_factory(db, write_token, web_origin, factory)
+    }
+
+    pub fn new_reconciled(
+        db: Database,
+        write_token: String,
+        web_origin: HeaderValue,
+    ) -> Result<Self, AppStateError> {
+        let factory = Arc::new(ProductionTaskRuntimeFactory::new(db.clone()));
+        Self::with_runtime_factory_reconciled(db, write_token, web_origin, factory)
+    }
+
+    pub fn with_runtime_factory(
+        db: Database,
+        write_token: String,
+        web_origin: HeaderValue,
+        factory: Arc<dyn TaskRuntimeFactory>,
+    ) -> Result<Self, AppStateError> {
         let policies = SystemLoopPolicyRepository::new(db.clone());
         for policy in bundled_policies()? {
             policies.upsert(&policy)?;
         }
-        EvidenceService::new(db.clone()).audit_passed_runs()?;
+        let runtime = TaskExecutionRuntime::new(db.clone(), factory);
         Ok(Self {
+            runtime,
+            recovery_report: RuntimeRecoveryReport::default(),
             db,
             write_token,
             web_origin,
         })
+    }
+
+    pub fn with_runtime_factory_reconciled(
+        db: Database,
+        write_token: String,
+        web_origin: HeaderValue,
+        factory: Arc<dyn TaskRuntimeFactory>,
+    ) -> Result<Self, AppStateError> {
+        let mut state = Self::with_runtime_factory(db, write_token, web_origin, factory)?;
+        state.recovery_report = reconcile_startup(&state.runtime)?;
+        Ok(state)
+    }
+
+    pub fn authorize_browser_command(&self, headers: &HeaderMap) -> Result<(), AppError> {
+        let token = headers
+            .get("x-workbench-token")
+            .and_then(|value| value.to_str().ok());
+        if token != Some(self.write_token.as_str()) {
+            return Err(AppError::Unauthorized);
+        }
+        let origin = headers.get(header::ORIGIN);
+        if origin != Some(&self.web_origin) {
+            return Err(AppError::Forbidden);
+        }
+        Ok(())
     }
 }
 
@@ -86,16 +138,7 @@ async fn enforce_request_authorization(
         return Ok(next.run(request).await);
     }
 
-    let token = request
-        .headers()
-        .get("x-workbench-token")
-        .and_then(|value| value.to_str().ok());
-    if token != Some(state.write_token.as_str()) {
-        return Err(AppError::Unauthorized);
-    }
-    if origin.is_none() {
-        return Err(AppError::Forbidden);
-    }
+    state.authorize_browser_command(request.headers())?;
     Ok(next.run(request).await)
 }
 
@@ -106,5 +149,5 @@ pub enum AppStateError {
     #[error(transparent)]
     Policy(#[from] PolicyRegistryError),
     #[error(transparent)]
-    Evidence(#[from] EvidenceServiceError),
+    Runtime(#[from] RuntimeError),
 }

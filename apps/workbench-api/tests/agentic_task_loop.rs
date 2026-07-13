@@ -914,6 +914,68 @@ fn completion_evidence_failure_leaves_a_recoverable_passed_candidate() {
 }
 
 #[test]
+fn durable_cancellation_before_execution_never_invokes_the_maker() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let run = fixture.coordinator.prepare_run(&task_id, "fake").unwrap();
+    let runs = workbench_api::db::repositories::RunRepository::new(fixture.db.clone());
+    runs.request_cancellation(&run.id).unwrap();
+    runs.request_cancellation(&run.id).unwrap();
+    let mut unavailable = UnavailableMatchingAdapter;
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let outcome = fixture
+        .coordinator
+        .execute_prepared_run(
+            &run.id,
+            &task_id,
+            &mut unavailable,
+            &mut verifier,
+            &mut reviewer,
+        )
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Cancelled);
+    assert_eq!(
+        outcome.run.status,
+        workbench_api::domain::run::RunStatus::Cancelled
+    );
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Blocked
+    );
+    let demand_status: String = rusqlite::Connection::open(&fixture.database_path)
+        .unwrap()
+        .query_row(
+            "SELECT d.status FROM demands d
+             JOIN internal_tasks t ON t.demand_id = d.id WHERE t.id = ?1",
+            [task_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        demand_status,
+        workbench_api::domain::demand::DemandStatus::Blocked.as_str()
+    );
+    let events = fixture.coordinator.run_events(&run.id).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "run_cancellation_requested")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "run_cancelled")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn stale_binding_during_passed_candidate_recovery_does_not_rewrite_the_run() {
     let fixture = LoopFixture::new();
     let task_id = fixture.confirmed_task();
@@ -976,6 +1038,75 @@ fn stale_binding_during_passed_candidate_recovery_does_not_rewrite_the_run() {
         .unwrap()
         .iter()
         .any(|event| matches!(event.event_type.as_str(), "run_passed" | "run_blocked")));
+}
+
+#[test]
+fn durable_cancellation_after_evidence_finalization_wins_over_passed() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER cancel_when_manifest_is_recorded
+             AFTER INSERT ON evidence_items
+             WHEN NEW.kind = 'evidence_manifest'
+             BEGIN
+               UPDATE runs SET cancellation_requested_at = CURRENT_TIMESTAMP
+               WHERE id = NEW.run_id;
+               INSERT INTO run_events (run_id, seq, event_type, payload_json)
+               SELECT NEW.run_id, COALESCE(MAX(seq), 0) + 1,
+                      'run_cancellation_requested', '{}'
+               FROM run_events WHERE run_id = NEW.run_id;
+             END;",
+        )
+        .unwrap();
+    let mut adapter = successful_adapter();
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::passed("pass")]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::approved("approved")]);
+
+    fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap_err();
+
+    let candidate = fixture.coordinator.latest_run(&task_id).unwrap().unwrap();
+    assert_eq!(
+        candidate.status,
+        workbench_api::domain::run::RunStatus::Reviewing
+    );
+    assert!(!fixture
+        .coordinator
+        .run_events(&candidate.id)
+        .unwrap()
+        .iter()
+        .any(|event| event.event_type == "run_passed"));
+    let mut unavailable = UnavailableMatchingAdapter;
+    let mut resumed_verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut resumed_reviewer = ScriptedReviewer::new(vec![]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(
+            &task_id,
+            &mut unavailable,
+            &mut resumed_verifier,
+            &mut resumed_reviewer,
+        )
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Cancelled);
+    assert_eq!(
+        outcome.run.status,
+        workbench_api::domain::run::RunStatus::Cancelled
+    );
+    let events = fixture.coordinator.run_events(&outcome.run.id).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "run_cancelled")
+            .count(),
+        1
+    );
 }
 
 #[test]
