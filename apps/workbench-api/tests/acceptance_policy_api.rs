@@ -110,7 +110,7 @@ fn acceptance_policy_hash_is_stable_and_registry_contains_both_policies() {
     assert_eq!(acceptance.policy.content_hash, repeated.policy.content_hash);
     assert_eq!(acceptance.policy.policy_id, "system.acceptance");
     assert_eq!(acceptance.policy.version, "1.0.0");
-    assert_eq!(acceptance.allow_project_execution, false);
+    assert!(!acceptance.allow_project_execution);
 
     let policies = bundled_policies().unwrap();
     assert_eq!(policies.len(), 2);
