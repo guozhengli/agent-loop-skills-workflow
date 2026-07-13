@@ -17,6 +17,7 @@ use crate::domain::ids::{
     AcceptanceId, AcceptanceWriteIntentId, KnowledgeCandidateId, RunId, TaskId,
 };
 use crate::services::evidence_service::{EvidenceService, EvidenceServiceError, TaskEvidence};
+use crate::services::knowledge_service::projection_integrity;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -959,7 +960,15 @@ impl AcceptanceService {
                 else {
                     return Ok(false);
                 };
-                Ok(committed_candidate_integrity(&root, record, &candidate))
+                let feedback =
+                    KnowledgeReadRepository::new(self.db.clone()).find_feedback(candidate_id)?;
+                Ok(committed_candidate_integrity(
+                    &self.db,
+                    &root,
+                    record,
+                    &candidate,
+                    feedback.as_ref(),
+                ))
             }
             (AcceptanceDecision::ChangeRequested, None) => Ok(record
                 .reason
@@ -1013,9 +1022,11 @@ impl AcceptanceService {
 }
 
 fn committed_candidate_integrity(
+    db: &Database,
     root: &Path,
     record: &AcceptanceRecord,
     candidate: &KnowledgeCandidateRecord,
+    feedback: Option<&crate::db::repositories::KnowledgeFeedbackRecord>,
 ) -> bool {
     let expected_path = format!(".ai-dev/knowledge/candidates/{}.md", candidate.id);
     let path = candidate
@@ -1026,25 +1037,6 @@ fn committed_candidate_integrity(
         .metadata
         .get("record_hash")
         .and_then(|value| value.as_str());
-    let rendered = render_knowledge(&KnowledgeProjection {
-        candidate_id: candidate.id.as_str(),
-        acceptance_id: record.id.as_str(),
-        project_id: candidate.project_id.as_str(),
-        demand_id: candidate
-            .demand_id
-            .as_ref()
-            .map(|id| id.as_str())
-            .unwrap_or_default(),
-        task_id: candidate
-            .task_id
-            .as_ref()
-            .map(|id| id.as_str())
-            .unwrap_or_default(),
-        run_id: record.run_id.as_str(),
-        title: &candidate.title,
-        body: &candidate.body,
-        created_at: &candidate.created_at,
-    });
     candidate.project_id == record.project_id
         && candidate.demand_id.as_ref() == Some(&record.demand_id)
         && candidate.task_id.as_ref() == Some(&record.task_id)
@@ -1061,17 +1053,15 @@ fn committed_candidate_integrity(
             == Some(record.id.as_str())
         && path == Some(expected_path.as_str())
         && hash.is_some_and(|hash| {
-            if sha256(&rendered) != hash {
-                return false;
-            }
-            verify_projection(
-                root,
-                &ProjectionDescriptor {
-                    path: expected_path,
-                    hash: hash.to_string(),
-                },
-            )
-            .is_ok()
+            projection_integrity(db, candidate, feedback).unwrap_or(false)
+                && verify_projection(
+                    root,
+                    &ProjectionDescriptor {
+                        path: expected_path,
+                        hash: hash.to_string(),
+                    },
+                )
+                .is_ok()
         })
 }
 

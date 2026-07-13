@@ -24,6 +24,7 @@ use crate::domain::acceptance::AcceptanceRecord;
 use crate::domain::acceptance::ReviewerFindingSeverity;
 use crate::domain::ids::{EvidenceId, RunId, SourceOfTruthSnapshotId, TaskId};
 use crate::policies::acceptance;
+use crate::services::knowledge_service::projection_integrity;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionEvidenceResult {
@@ -258,10 +259,12 @@ impl EvidenceService {
             &artifacts,
         );
         let knowledge_candidate_integrity = knowledge_candidate_integrity(
+            &self.db,
             &base,
             run.as_ref(),
             acceptance.as_ref(),
             knowledge_candidate.as_ref(),
+            feedback.as_ref(),
         );
         Ok(TaskEvidence {
             task: base.task,
@@ -1330,10 +1333,12 @@ fn acceptance_integrity(
 }
 
 fn knowledge_candidate_integrity(
+    db: &Database,
     base: &TaskEvidenceBase,
     run: Option<&TaskEvidenceRun>,
     acceptance: Option<&AcceptanceRecord>,
     candidate: Option<&KnowledgeCandidateRecord>,
+    feedback: Option<&KnowledgeFeedbackRecord>,
 ) -> RecordIntegrity {
     let Some(candidate) = candidate else {
         return unavailable_record_integrity();
@@ -1361,6 +1366,7 @@ fn knowledge_candidate_integrity(
                     .get("acceptance_id")
                     .and_then(Value::as_str)
                     == Some(acceptance.id.as_str())
+                && projection_integrity(db, candidate, feedback).unwrap_or(false)
         })
     });
     record_integrity(

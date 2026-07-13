@@ -4,6 +4,9 @@ pub use acceptance::AcceptanceReadRepository;
 pub use delivery_plans::DeliveryPlanRepository;
 pub use demands::DemandRepository;
 pub use discovery_sessions::DiscoverySessionRepository;
+pub(crate) use knowledge::{
+    find_candidate_in_connection, find_feedback_in_connection, insert_feedback_and_transition,
+};
 pub use knowledge::{KnowledgeCandidateRecord, KnowledgeFeedbackRecord, KnowledgeReadRepository};
 pub use loop_contracts::LoopContractRepository;
 pub use policies::{PolicyAcknowledgementRepository, SystemLoopPolicyRepository};

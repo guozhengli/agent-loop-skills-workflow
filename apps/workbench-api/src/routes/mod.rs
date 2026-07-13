@@ -7,6 +7,7 @@ pub mod demands;
 pub mod discovery;
 pub mod evidence;
 pub mod health;
+pub mod knowledge;
 pub mod policies;
 pub mod projects;
 pub mod run_events;
@@ -17,6 +18,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .merge(acceptance::router())
         .merge(health::router())
+        .merge(knowledge::router())
         .merge(policies::router())
         .merge(projects::router())
         .merge(evidence::router())

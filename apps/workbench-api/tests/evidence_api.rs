@@ -15,6 +15,9 @@ use tower::ServiceExt;
 use workbench_api::ai_dev_fs::execution_context::{
     write_confirmed_contract_artifact, write_execution_artifacts,
 };
+use workbench_api::ai_dev_fs::knowledge::{
+    append_feedback, render as render_knowledge, KnowledgeFeedbackProjection, KnowledgeProjection,
+};
 use workbench_api::ai_dev_fs::layout::{AiDevLayout, SOURCE_OF_TRUTH_FILES};
 use workbench_api::ai_dev_fs::snapshot::{
     freeze_snapshot, project_current_snapshot, FreezeSnapshotRequest,
@@ -354,7 +357,7 @@ async fn task_evidence_includes_existing_acceptance_knowledge_and_feedback() {
         response.body["knowledge_candidate"]["id"],
         "knowledge_final"
     );
-    assert_eq!(response.body["knowledge_candidate"]["status"], "suggested");
+    assert_eq!(response.body["knowledge_candidate"]["status"], "trusted");
     assert_eq!(response.body["feedback"]["id"], "feedback_final");
     assert_eq!(response.body["feedback"]["value"], 1);
     assert_eq!(response.body["acceptance_integrity"]["status"], "valid");
@@ -399,11 +402,31 @@ async fn seed_acceptance_chain(fixture: &EvidenceApiFixture) {
     fs::create_dir_all(acceptance_path.parent().unwrap()).unwrap();
     fs::create_dir_all(candidate_path.parent().unwrap()).unwrap();
     fs::write(&acceptance_path, "# Acceptance\n\nAccepted.\n").unwrap();
-    fs::write(
-        &candidate_path,
-        "# Knowledge Candidate\n\nReusable finding.\n",
-    )
-    .unwrap();
+    let candidate_created_at = "2026-07-13 00:00:00";
+    let feedback_created_at = "2026-07-13 00:00:01";
+    let candidate_base = render_knowledge(&KnowledgeProjection {
+        candidate_id: "knowledge_final",
+        acceptance_id: "acceptance_final",
+        project_id: "project_final",
+        demand_id: "demand_final",
+        task_id: "task_final",
+        run_id: "run_final",
+        title: "Accepted learning",
+        body: "Reusable finding",
+        created_at: candidate_created_at,
+    });
+    let candidate_base_hash = format!("{:x}", Sha256::digest(&candidate_base));
+    let candidate_bytes = append_feedback(
+        &candidate_base,
+        &KnowledgeFeedbackProjection {
+            feedback_id: "feedback_final",
+            candidate_id: "knowledge_final",
+            value: 1,
+            note: Some("Useful"),
+            created_at: feedback_created_at,
+        },
+    );
+    fs::write(&candidate_path, &candidate_bytes).unwrap();
     let acceptance_hash = file_hash(&acceptance_path);
     let candidate_hash = file_hash(&candidate_path);
     let change_summary_hash = file_hash(
@@ -420,16 +443,21 @@ async fn seed_acceptance_chain(fixture: &EvidenceApiFixture) {
         .execute(
             "INSERT INTO knowledge_candidates
              (id, project_id, demand_id, task_id, title, body, status, source_kind,
-              metadata_json)
+              metadata_json, created_at)
              VALUES ('knowledge_final', 'project_final', 'demand_final', 'task_final',
-                     'Accepted learning', 'Reusable finding', 'suggested', 'acceptance', ?1)",
-            [serde_json::json!({
-                "run_id": "run_final",
-                "acceptance_id": "acceptance_final",
-                "record_path": ".ai-dev/knowledge/candidates/knowledge_final.md",
-                "record_hash": candidate_hash,
-            })
-            .to_string()],
+                     'Accepted learning', 'Reusable finding', 'trusted', 'acceptance', ?1, ?2)",
+            rusqlite::params![
+                serde_json::json!({
+                    "run_id": "run_final",
+                    "acceptance_id": "acceptance_final",
+                    "record_path": ".ai-dev/knowledge/candidates/knowledge_final.md",
+                    "base_record_hash": candidate_base_hash,
+                    "record_hash": candidate_hash,
+                    "feedback_id": "feedback_final",
+                })
+                .to_string(),
+                candidate_created_at,
+            ],
         )
         .unwrap();
     connection
@@ -461,9 +489,9 @@ async fn seed_acceptance_chain(fixture: &EvidenceApiFixture) {
         .unwrap();
     connection
         .execute(
-            "INSERT INTO feedback (id, knowledge_candidate_id, value, note)
-             VALUES ('feedback_final', 'knowledge_final', 1, 'Useful')",
-            [],
+            "INSERT INTO feedback (id, knowledge_candidate_id, value, note, created_at)
+             VALUES ('feedback_final', 'knowledge_final', 1, 'Useful', ?1)",
+            [feedback_created_at],
         )
         .unwrap();
 }

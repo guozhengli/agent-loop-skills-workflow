@@ -3,6 +3,7 @@ use crate::db::repositories::RunRepository;
 use crate::orchestration::runtime::{RecoveryAction, RuntimeError, TaskExecutionRuntime};
 use crate::services::acceptance_service::AcceptanceService;
 use crate::services::evidence_service::EvidenceService;
+use crate::services::knowledge_service::KnowledgeService;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeRecoveryReport {
@@ -61,7 +62,10 @@ pub fn reconcile_startup(
         .map_err(|error| RuntimeError::Acceptance(error.to_string()))?;
     report.acceptance_intents_completed = acceptance_recovery.completed;
     report.acceptance_intents_failed = acceptance_recovery.failed;
-    report.acceptance_integrity_issues = acceptance_recovery.integrity_issues;
+    report.acceptance_integrity_issues = acceptance_recovery.integrity_issues
+        + KnowledgeService::new(runtime.database().clone())
+            .orphaned_acceptance_candidates()
+            .map_err(|error| RuntimeError::Acceptance(error.to_string()))?;
     let (pending_intents, intent_integrity_issues) = audit_acceptance_write_intents(runtime)?;
     report.pending_acceptance_intents = pending_intents;
     report.acceptance_intent_integrity_issues =

@@ -139,13 +139,26 @@ impl AcceptanceFixture {
     }
 
     pub(crate) async fn post(&self, body: Value) -> ApiResponse {
+        self.post_uri(&format!("/api/runs/{}/acceptance", self.run_id), body)
+            .await
+    }
+
+    pub(crate) async fn post_feedback(&self, candidate_id: &str, body: Value) -> ApiResponse {
+        self.post_uri(
+            &format!("/api/knowledge-candidates/{candidate_id}/feedback"),
+            body,
+        )
+        .await
+    }
+
+    async fn post_uri(&self, uri: &str, body: Value) -> ApiResponse {
         let response = self
             .router
             .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri(format!("/api/runs/{}/acceptance", self.run_id))
+                    .uri(uri)
                     .header(header::ORIGIN, ORIGIN)
                     .header("x-workbench-token", TOKEN)
                     .header(header::CONTENT_TYPE, "application/json")
@@ -159,6 +172,13 @@ impl AcceptanceFixture {
         let body = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
         ApiResponse { status, body }
+    }
+
+    pub(crate) async fn accept(&self) -> String {
+        self.post(json!({"decision": "accepted"})).await.body["knowledge_candidate_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
     pub(crate) fn connection(&self) -> rusqlite::Connection {

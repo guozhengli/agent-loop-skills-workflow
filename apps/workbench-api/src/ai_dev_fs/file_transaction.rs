@@ -16,6 +16,10 @@ impl FileSnapshot {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    pub fn contents(&self) -> Option<&[u8]> {
+        self.contents.as_deref()
+    }
 }
 
 pub fn capture(project_root: &Path, path: &Path) -> Result<FileSnapshot, DbError> {
