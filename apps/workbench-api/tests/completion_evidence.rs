@@ -6,9 +6,10 @@ use std::path::PathBuf;
 
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
-use workbench_api::ai_dev_fs::file_transaction::{capture, install_temp, restore};
+use workbench_api::ai_dev_fs::file_transaction::{capture, install_temp, remove, restore};
 use workbench_api::app::AppState;
 use workbench_api::db::Database;
+use workbench_api::db::DbError;
 use workbench_api::domain::ids::RunId;
 use workbench_api::services::evidence_service::EvidenceService;
 
@@ -42,6 +43,50 @@ fn file_transaction_rejects_a_symlinked_destination_parent() {
 
     assert!(error.to_string().contains("workflow context"));
     assert!(!outside.join("task/run/reviewer.md").exists());
+}
+
+#[test]
+fn file_transaction_remove_rejects_an_internal_symlinked_destination_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let product_dir = project.join("src");
+    fs::create_dir_all(project.join(".ai-dev")).unwrap();
+    fs::create_dir_all(&product_dir).unwrap();
+    let product_file = product_dir.join("keep.md");
+    fs::write(&product_file, "must remain\n").unwrap();
+    symlink(&product_dir, project.join(".ai-dev/acceptance")).unwrap();
+
+    let error = remove(&project, &project.join(".ai-dev/acceptance/keep.md")).unwrap_err();
+
+    assert!(matches!(error, DbError::ContextMismatch));
+    assert_eq!(fs::read_to_string(product_file).unwrap(), "must remain\n");
+}
+
+#[test]
+fn file_transaction_remove_and_restore_reject_dangling_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(project.join(".ai-dev")).unwrap();
+
+    let remove_path = project.join(".ai-dev/remove.md");
+    symlink(project.join("missing-remove-target"), &remove_path).unwrap();
+    let remove_error = remove(&project, &remove_path).unwrap_err();
+
+    let restore_path = project.join(".ai-dev/restore.md");
+    let snapshot = capture(&project, &restore_path).unwrap();
+    symlink(project.join("missing-restore-target"), &restore_path).unwrap();
+    let restore_error = restore(&project, &snapshot).unwrap_err();
+
+    assert!(matches!(remove_error, DbError::ContextMismatch));
+    assert!(matches!(restore_error, DbError::ContextMismatch));
+    assert!(fs::symlink_metadata(remove_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(fs::symlink_metadata(restore_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
 }
 
 #[test]

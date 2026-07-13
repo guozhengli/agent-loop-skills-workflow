@@ -494,4 +494,6 @@ pub enum RuntimeError {
     Spawn(String),
     #[error("orphan process reconciliation skipped {0} unsafe lease records")]
     OrphanReconciliationSkipped(usize),
+    #[error("Acceptance recovery failed: {0}")]
+    Acceptance(String),
 }

@@ -1,3 +1,4 @@
+pub mod acceptance_service;
 pub mod contract_service;
 pub mod discovery_service;
 pub mod evidence_service;

@@ -11,6 +11,8 @@ pub enum AppError {
     NotFound,
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    #[error("unprocessable request: {0}")]
+    Unprocessable(String),
     #[error("workbench token is missing or invalid")]
     Unauthorized,
     #[error("request origin is not authorized")]
@@ -35,6 +37,7 @@ impl IntoResponse for AppError {
         let status = match self {
             AppError::NotFound => StatusCode::NOT_FOUND,
             AppError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            AppError::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::Unauthorized => StatusCode::UNAUTHORIZED,
             AppError::Forbidden => StatusCode::FORBIDDEN,
             AppError::Conflict(_) | AppError::ConflictWithDetails { .. } => StatusCode::CONFLICT,

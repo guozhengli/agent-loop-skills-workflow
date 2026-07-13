@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use tempfile::NamedTempFile;
 
@@ -36,6 +36,15 @@ pub fn capture(project_root: &Path, path: &Path) -> Result<FileSnapshot, DbError
     })
 }
 
+pub fn read(project_root: &Path, path: &Path) -> Result<Vec<u8>, DbError> {
+    validate_destination(project_root, path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(DbError::ContextMismatch);
+    }
+    Ok(fs::read(path)?)
+}
+
 pub fn install_temp(project_root: &Path, path: &Path, content: &[u8]) -> Result<(), DbError> {
     validate_destination(project_root, path)?;
     let parent = path.parent().ok_or(DbError::ContextMismatch)?;
@@ -55,7 +64,7 @@ pub fn install_temp(project_root: &Path, path: &Path, content: &[u8]) -> Result<
 pub fn restore(project_root: &Path, snapshot: &FileSnapshot) -> Result<(), DbError> {
     match &snapshot.contents {
         Some(contents) => install_temp(project_root, &snapshot.path, contents),
-        None if snapshot.path.exists() => {
+        None if fs::symlink_metadata(&snapshot.path).is_ok() => {
             validate_destination(project_root, &snapshot.path)?;
             let metadata = fs::symlink_metadata(&snapshot.path)?;
             if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -67,6 +76,21 @@ pub fn restore(project_root: &Path, snapshot: &FileSnapshot) -> Result<(), DbErr
         }
         None => Ok(()),
     }
+}
+
+pub fn remove(project_root: &Path, path: &Path) -> Result<(), DbError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    validate_destination(project_root, path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(DbError::ContextMismatch);
+    }
+    fs::remove_file(path)?;
+    sync_directory(path.parent().ok_or(DbError::ContextMismatch)?)?;
+    Ok(())
 }
 
 fn sync_directory(path: &Path) -> Result<(), DbError> {
@@ -83,8 +107,23 @@ pub fn restore_all(project_root: &Path, snapshots: &[FileSnapshot]) -> Result<()
 
 fn validate_destination(project_root: &Path, destination: &Path) -> Result<(), DbError> {
     let root = project_root.canonicalize()?;
-    if destination.strip_prefix(project_root).is_err() {
-        return Err(DbError::ContextMismatch);
+    let relative = destination
+        .strip_prefix(project_root)
+        .map_err(|_| DbError::ContextMismatch)?;
+    let mut current = project_root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(component) = component else {
+            return Err(DbError::ContextMismatch);
+        };
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(DbError::ContextMismatch);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.into()),
+        }
     }
     let mut ancestor = destination;
     while !ancestor.exists() {

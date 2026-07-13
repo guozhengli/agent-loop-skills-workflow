@@ -15,6 +15,7 @@ pub mod source_of_truth;
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .merge(acceptance::router())
         .merge(health::router())
         .merge(policies::router())
         .merge(projects::router())
@@ -26,3 +27,4 @@ pub fn router() -> Router<AppState> {
         .merge(source_of_truth::router())
         .merge(contracts::router())
 }
+pub mod acceptance;

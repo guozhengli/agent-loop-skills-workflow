@@ -32,6 +32,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         pending_acceptance_intents = state.recovery_report.pending_acceptance_intents,
         acceptance_intent_integrity_issues =
             state.recovery_report.acceptance_intent_integrity_issues,
+        acceptance_intents_completed = state.recovery_report.acceptance_intents_completed,
+        acceptance_intents_failed = state.recovery_report.acceptance_intents_failed,
+        acceptance_integrity_issues = state.recovery_report.acceptance_integrity_issues,
         orphan_processes_terminated = state.recovery_report.orphan_processes_terminated,
         orphan_processes_already_exited = state.recovery_report.orphan_processes_already_exited,
         recovery_errors = state.recovery_report.recovery_errors,

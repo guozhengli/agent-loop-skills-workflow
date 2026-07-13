@@ -1,7 +1,9 @@
+pub mod acceptance;
 pub mod completion_evidence;
 pub mod discovery;
 pub mod execution_context;
 pub mod file_transaction;
+pub mod knowledge;
 pub mod layout;
 pub mod markdown;
 pub mod path_security;

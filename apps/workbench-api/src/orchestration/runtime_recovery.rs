@@ -1,6 +1,7 @@
 use crate::agent::events::redact_text;
 use crate::db::repositories::RunRepository;
 use crate::orchestration::runtime::{RecoveryAction, RuntimeError, TaskExecutionRuntime};
+use crate::services::acceptance_service::AcceptanceService;
 use crate::services::evidence_service::EvidenceService;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -11,6 +12,9 @@ pub struct RuntimeRecoveryReport {
     pub evidence_integrity_issues: usize,
     pub pending_acceptance_intents: usize,
     pub acceptance_intent_integrity_issues: usize,
+    pub acceptance_intents_completed: usize,
+    pub acceptance_intents_failed: usize,
+    pub acceptance_integrity_issues: usize,
     pub orphan_processes_terminated: usize,
     pub orphan_processes_already_exited: usize,
     pub recovery_errors: usize,
@@ -52,9 +56,16 @@ pub fn reconcile_startup(
     report.evidence_integrity_issues = EvidenceService::new(runtime.database().clone())
         .audit_passed_runs()?
         .len();
+    let acceptance_recovery = AcceptanceService::new(runtime.database().clone())
+        .reconcile()
+        .map_err(|error| RuntimeError::Acceptance(error.to_string()))?;
+    report.acceptance_intents_completed = acceptance_recovery.completed;
+    report.acceptance_intents_failed = acceptance_recovery.failed;
+    report.acceptance_integrity_issues = acceptance_recovery.integrity_issues;
     let (pending_intents, intent_integrity_issues) = audit_acceptance_write_intents(runtime)?;
     report.pending_acceptance_intents = pending_intents;
-    report.acceptance_intent_integrity_issues = intent_integrity_issues;
+    report.acceptance_intent_integrity_issues =
+        acceptance_recovery.intent_integrity_issues + intent_integrity_issues;
     Ok(report)
 }
 

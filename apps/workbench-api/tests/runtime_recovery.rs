@@ -311,8 +311,18 @@ fn startup_reports_malformed_prepared_acceptance_intents() {
     )
     .unwrap();
 
-    assert_eq!(state.recovery_report.pending_acceptance_intents, 1);
+    assert_eq!(state.recovery_report.pending_acceptance_intents, 0);
     assert_eq!(state.recovery_report.acceptance_intent_integrity_issues, 1);
+    assert_eq!(state.recovery_report.acceptance_intents_failed, 1);
+    let intent_status: String = fixture
+        .connection()
+        .query_row(
+            "SELECT status FROM acceptance_write_intents WHERE id = 'intent_invalid'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(intent_status, "failed");
 }
 
 struct SuccessfulFactory;

@@ -171,7 +171,8 @@ fn map_runtime_error(state: &AppState, task_id: &TaskId, error: RuntimeError) ->
         | RuntimeError::Cancellation(_)
         | RuntimeError::RegistryPoisoned
         | RuntimeError::Spawn(_)
-        | RuntimeError::OrphanReconciliationSkipped(_) => AppError::Internal,
+        | RuntimeError::OrphanReconciliationSkipped(_)
+        | RuntimeError::Acceptance(_) => AppError::Internal,
     }
 }
 
