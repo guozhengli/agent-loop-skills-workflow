@@ -18,6 +18,7 @@ use workbench_api::db::repositories::{
     PolicyAcknowledgementRepository, ProjectRepository, SystemLoopPolicyRepository,
 };
 use workbench_api::db::Database;
+use workbench_api::domain::acceptance::{ReviewerFinding, ReviewerFindingSeverity};
 use workbench_api::domain::discovery::{
     DiscoveryCheckpoint, DiscoveryDomainResolution, DiscoverySessionStatus, NewDeliveryPlan,
     NewDiscoveryStory, NewDiscoveryTask, REQUIRED_DISCOVERY_DOMAINS, REQUIRED_READINESS_GATES,
@@ -122,6 +123,55 @@ fn coordinator_repairs_a_routine_verification_failure_without_user_input() {
             && iteration.disposition_persisted
             && iteration.material_decisions_persisted > 0
     }));
+}
+
+#[test]
+fn coordinator_persists_structured_reviewer_findings() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Implement the bounded change",
+            vec![ActionRequest::new(
+                ActionClass::ModifyProjectFiles,
+                "src/feature.rs",
+            )],
+        ),
+        IterationResult::changed("workspace-v1", vec!["src/feature.rs"]),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::failed(
+        "test_failure",
+        "one deterministic test failed",
+    )]);
+    let finding = ReviewerFinding {
+        severity: ReviewerFindingSeverity::Blocking,
+        criterion: "all acceptance checks pass".to_owned(),
+        message: "the integration test failed".to_owned(),
+        evidence_refs: vec!["evidence:test-output".to_owned()],
+    };
+    let mut review = ReviewerResult::changes_requested(vec!["repair the integration test"]);
+    review.finding_details = vec![finding.clone()];
+    let mut reviewer = ScriptedReviewer::new(vec![review]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    let finding_details_json: String = connection
+        .query_row(
+            "SELECT rr.finding_details_json
+             FROM reviewer_results rr
+             JOIN run_iterations i ON i.id = rr.iteration_id
+             WHERE i.run_id = ?1 AND i.sequence = 1",
+            [outcome.run.id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let persisted: Vec<ReviewerFinding> = serde_json::from_str(&finding_details_json).unwrap();
+
+    assert_eq!(persisted, vec![finding]);
 }
 
 #[test]

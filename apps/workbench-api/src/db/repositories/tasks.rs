@@ -135,6 +135,8 @@ fn parse_status(status: &str) -> TaskStatus {
     match status {
         "ready" => TaskStatus::Ready,
         "running" => TaskStatus::Running,
+        "verifying" => TaskStatus::Verifying,
+        "change_requested" => TaskStatus::ChangeRequested,
         "passed" => TaskStatus::Passed,
         "warning" => TaskStatus::Warning,
         "failed" => TaskStatus::Failed,

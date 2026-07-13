@@ -1,10 +1,12 @@
 use std::path::Path;
 
 use workbench_api::db::repositories::{
-    DemandRepository, LoopContractRepository, ProjectRepository, RunRepository,
+    DemandRepository, InternalTaskRepository, LoopContractRepository, ProjectRepository,
+    RunRepository, SourceOfTruthRepository, UserStoryRepository,
 };
 use workbench_api::db::Database;
 use workbench_api::domain::ids::{LoopContractId, TaskId};
+use workbench_api::domain::task::{NewInternalTask, TaskStatus};
 
 #[test]
 fn multiple_draft_demands_can_coexist() {
@@ -27,6 +29,41 @@ fn multiple_draft_demands_can_coexist() {
     assert_eq!(all.len(), 2);
     assert!(all.iter().any(|demand| demand.id == first.id));
     assert!(all.iter().any(|demand| demand.id == second.id));
+}
+
+#[test]
+fn task_repository_round_trips_verification_review_statuses() {
+    let db = Database::open_in_memory().unwrap();
+    let project = ProjectRepository::new(db.clone())
+        .create("Demo", Path::new("/workspace/demo"))
+        .unwrap();
+    let demand = DemandRepository::new(db.clone())
+        .create(&project.id, "Demand", "Build the workbench")
+        .unwrap();
+    let snapshot = SourceOfTruthRepository::new(db.clone())
+        .create_current(&demand.id, "snapshot_hash")
+        .unwrap();
+    let story = UserStoryRepository::new(db.clone())
+        .create(&demand.id, &snapshot.id, "Story", "Body")
+        .unwrap();
+    let tasks = InternalTaskRepository::new(db);
+    let task = tasks
+        .create(NewInternalTask::new(
+            &project.id,
+            &demand.id,
+            &story.id,
+            &snapshot.id,
+            "task_context_hash",
+            "Task",
+            "Body",
+        ))
+        .unwrap();
+
+    for status in [TaskStatus::Verifying, TaskStatus::ChangeRequested] {
+        tasks.set_status(&task.id, status.clone()).unwrap();
+
+        assert_eq!(tasks.find(&task.id).unwrap().unwrap().status, status);
+    }
 }
 
 #[test]

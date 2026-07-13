@@ -979,15 +979,16 @@ impl LoopCoordinator {
             )?;
             transaction.execute(
                 "INSERT INTO reviewer_results
-                 (id, iteration_id, status, findings_json, summary,
+                 (id, iteration_id, status, findings_json, finding_details_json, summary,
                   criterion_results_json, evidence_results_json,
                   source_snapshot_id, source_snapshot_hash)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     id("review"),
                     iteration_id,
                     enum_json(&record.review.status)?,
                     json_text(&record.review.findings)?,
+                    json_text(&record.review.finding_details)?,
                     record.review.summary,
                     json_text(&record.review.criterion_results)?,
                     json_text(&record.review.evidence_results)?,

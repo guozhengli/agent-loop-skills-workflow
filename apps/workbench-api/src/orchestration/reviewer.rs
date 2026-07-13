@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use crate::agent::adapter::IterationResult;
 use crate::agent::task_context::{ReviewContext, VerificationContext};
+use crate::domain::acceptance::ReviewerFinding;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +70,8 @@ pub enum ReviewerStatus {
 pub struct ReviewerResult {
     pub status: ReviewerStatus,
     pub findings: Vec<String>,
+    #[serde(default)]
+    pub finding_details: Vec<ReviewerFinding>,
     pub summary: String,
     pub criterion_results: BTreeMap<String, bool>,
     pub evidence_results: BTreeMap<String, bool>,
@@ -79,6 +82,7 @@ impl ReviewerResult {
         Self {
             status: ReviewerStatus::Approved,
             findings: Vec::new(),
+            finding_details: Vec::new(),
             summary: summary.into(),
             criterion_results: BTreeMap::new(),
             evidence_results: BTreeMap::new(),
@@ -91,6 +95,7 @@ impl ReviewerResult {
             status: ReviewerStatus::ChangesRequested,
             summary: findings.join("; "),
             findings,
+            finding_details: Vec::new(),
             criterion_results: BTreeMap::new(),
             evidence_results: BTreeMap::new(),
         }
@@ -100,6 +105,7 @@ impl ReviewerResult {
         Self {
             status: ReviewerStatus::Blocked,
             findings: Vec::new(),
+            finding_details: Vec::new(),
             summary: summary.into(),
             criterion_results: BTreeMap::new(),
             evidence_results: BTreeMap::new(),
