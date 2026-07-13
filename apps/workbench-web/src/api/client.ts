@@ -157,7 +157,192 @@ export interface LoopContractReview {
   execution_authorized: boolean;
 }
 
-type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+export type RunStatus =
+  | "queued"
+  | "preparing"
+  | "running"
+  | "verifying"
+  | "reviewing"
+  | "passed"
+  | "failed"
+  | "cancelled"
+  | "blocked"
+  | "policy_violation";
+
+export interface RunSummary {
+  id: string;
+  task_id: string;
+  demand_id: string;
+  project_id: string;
+  loop_contract_id: string;
+  source_snapshot_id: string;
+  source_snapshot_hash: string;
+  task_context_hash: string;
+  adapter_kind: string;
+  status: RunStatus;
+  stage: string;
+  attempt: number;
+  cancellation_requested_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  stop_reason: string | null;
+}
+
+export interface TaskEvidenceTask {
+  id: string;
+  title: string;
+  body: string;
+  status: string;
+}
+
+export interface TaskEvidenceDemand {
+  id: string;
+  title: string;
+  status: string;
+}
+
+export interface TaskEvidenceRun {
+  id: string;
+  status: RunStatus;
+  attempt: number;
+  adapter_kind: string;
+  loop_contract_id: string;
+  source_snapshot_id: string;
+  source_snapshot_hash: string;
+  task_context_hash: string;
+  started_at: string | null;
+  finished_at: string | null;
+  stop_reason: string | null;
+}
+
+export interface TaskEvidenceBindings {
+  current: boolean;
+  source_of_truth_integrity: boolean;
+  execution_authority_integrity: boolean;
+  snapshot_id: string;
+  snapshot_hash: string;
+  snapshot_hash_matches: boolean;
+  loop_contract_id: string | null;
+  loop_contract_hash: string | null;
+  contract_binding_matches: boolean;
+  run_binding_matches: boolean;
+  task_context_hash: string;
+  task_context_matches: boolean;
+}
+
+export interface IntegrityStatus {
+  status: string;
+  reason: string | null;
+}
+
+export interface TaskEvidenceIteration {
+  id: string;
+  sequence: number;
+  status: string;
+  observed_state_hash: string;
+  result: Record<string, unknown> | null;
+  verification: Record<string, unknown> | null;
+  reviewer: Record<string, unknown> | null;
+  disposition: string | null;
+}
+
+export interface TaskEvidenceItem {
+  id: string;
+  kind: string;
+  title: string;
+  status: string;
+  command: string | null;
+  artifact_path: string | null;
+  summary: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface TaskEvidenceArtifact {
+  kind: string;
+  path: string;
+  expected_hash: string | null;
+  actual_hash: string | null;
+  integrity: string;
+  content: string | null;
+  content_truncated: boolean;
+}
+
+export interface AcceptanceRecord {
+  id: string;
+  project_id: string;
+  demand_id: string;
+  task_id: string;
+  run_id: string;
+  policy: PolicyReference;
+  policy_acknowledgement_id: string;
+  decision: "accepted" | "change_requested";
+  reason: string | null;
+  source_snapshot_id: string;
+  source_snapshot_hash: string;
+  task_context_hash: string;
+  loop_contract_id: string;
+  loop_contract_hash: string;
+  evidence_manifest_hash: string;
+  change_summary_hash: string;
+  reviewer_result_hash: string;
+  knowledge_candidate_id: string | null;
+  record_path: string;
+  record_hash: string;
+  created_at: string;
+}
+
+export interface KnowledgeCandidate {
+  id: string;
+  project_id: string;
+  demand_id: string | null;
+  task_id: string | null;
+  title: string;
+  body: string;
+  status: string;
+  source_kind: string;
+  usage_count: number;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface KnowledgeFeedback {
+  id: string;
+  knowledge_candidate_id: string;
+  value: -1 | 1;
+  note: string | null;
+  created_at: string;
+}
+
+export interface RecordIntegrity extends IntegrityStatus {
+  artifact: TaskEvidenceArtifact | null;
+}
+
+export interface TaskEvidence {
+  task: TaskEvidenceTask;
+  demand: TaskEvidenceDemand;
+  run: TaskEvidenceRun | null;
+  bindings: TaskEvidenceBindings;
+  completion_integrity: IntegrityStatus;
+  iterations: TaskEvidenceIteration[];
+  evidence_items: TaskEvidenceItem[];
+  artifacts: TaskEvidenceArtifact[];
+  acceptance_policy: PolicyReference & {
+    acknowledged: boolean;
+    acknowledgement_id: string | null;
+  };
+  acceptance: AcceptanceRecord | null;
+  acceptance_integrity: RecordIntegrity;
+  knowledge_candidate: KnowledgeCandidate | null;
+  knowledge_candidate_integrity: RecordIntegrity;
+  feedback: KnowledgeFeedback | null;
+}
+
+export interface KnowledgeFeedbackResult {
+  candidate: KnowledgeCandidate;
+  feedback: KnowledgeFeedback;
+}
+
+export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 export class WorkbenchApiError extends Error {
   constructor(
@@ -198,12 +383,33 @@ export function workbenchFetch(
     return fetcher(input, init);
   }
 
+  return authenticatedWorkbenchFetch(input, init, fetcher);
+}
+
+export function authenticatedWorkbenchFetch(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  fetcher: FetchLike = fetch
+) {
   const token = window.sessionStorage.getItem(WORKBENCH_TOKEN_STORAGE_KEY);
   const headers = new Headers(init.headers);
   if (token) {
     headers.set("X-Workbench-Token", token);
   }
   return fetcher(input, { ...init, headers });
+}
+
+async function responseError(response: Response) {
+  let message = `Workbench request failed: ${response.status}`;
+  try {
+    const payload = (await response.json()) as { error?: string };
+    if (payload.error) {
+      message = payload.error;
+    }
+  } catch {
+    // Keep the status-based fallback for non-JSON failures.
+  }
+  return new WorkbenchApiError(response.status, message);
 }
 
 async function jsonRequest<T>(
@@ -213,16 +419,7 @@ async function jsonRequest<T>(
 ): Promise<T> {
   const response = await workbenchFetch(input, init, fetcher);
   if (!response.ok) {
-    let message = `Workbench request failed: ${response.status}`;
-    try {
-      const payload = (await response.json()) as { error?: string };
-      if (payload.error) {
-        message = payload.error;
-      }
-    } catch {
-      // Keep the status-based fallback for non-JSON failures.
-    }
-    throw new WorkbenchApiError(response.status, message);
+    throw await responseError(response);
   }
   return response.json() as Promise<T>;
 }
@@ -266,11 +463,41 @@ export function getDiscoveryPolicy(fetcher: FetchLike = fetch) {
 
 export function getPolicyAcknowledgementStatus(
   projectId: string,
+  fetcher?: FetchLike
+): Promise<PolicyAcknowledgementStatus>;
+export function getPolicyAcknowledgementStatus(
+  projectId: string,
+  policy: Pick<PolicyReference, "policy_id" | "version">,
+  fetcher?: FetchLike
+): Promise<PolicyAcknowledgementStatus>;
+export function getPolicyAcknowledgementStatus(
+  projectId: string,
+  policyOrFetcher?: Pick<PolicyReference, "policy_id" | "version"> | FetchLike,
+  explicitFetcher: FetchLike = fetch
+) {
+  const policy = typeof policyOrFetcher === "function" ? undefined : policyOrFetcher;
+  const fetcher = typeof policyOrFetcher === "function" ? policyOrFetcher : explicitFetcher;
+  const query = policy
+    ? `?${new URLSearchParams({
+        policy_id: policy.policy_id,
+        version: policy.version
+      })}`
+    : "";
+  return jsonRequest<PolicyAcknowledgementStatus>(
+    `/api/projects/${encodeURIComponent(projectId)}/policy-acknowledgements${query}`,
+    { method: "GET" },
+    fetcher
+  );
+}
+
+export function acknowledgePolicy(
+  projectId: string,
+  policy: PolicyReference,
   fetcher: FetchLike = fetch
 ) {
-  return jsonRequest<PolicyAcknowledgementStatus>(
-    `/api/projects/${projectId}/policy-acknowledgements`,
-    { method: "GET" },
+  return jsonRequest<PolicyAcknowledgement>(
+    `/api/projects/${encodeURIComponent(projectId)}/policy-acknowledgements`,
+    jsonBody(policy),
     fetcher
   );
 }
@@ -280,11 +507,7 @@ export function acknowledgeDiscoveryPolicy(
   policy: PolicyReference,
   fetcher: FetchLike = fetch
 ) {
-  return jsonRequest<PolicyAcknowledgement>(
-    `/api/projects/${projectId}/policy-acknowledgements`,
-    jsonBody(policy),
-    fetcher
-  );
+  return acknowledgePolicy(projectId, policy, fetcher);
 }
 
 export function listDemands(projectId: string, fetcher: FetchLike = fetch) {
@@ -380,4 +603,102 @@ export async function getLatestDiscovery(
     }
     throw error;
   }
+}
+
+export function startTaskRun(taskId: string, fetcher: FetchLike = fetch) {
+  return jsonRequest<RunSummary>(
+    `/api/tasks/${encodeURIComponent(taskId)}/runs`,
+    jsonBody({}),
+    fetcher
+  );
+}
+
+export function getRun(runId: string, fetcher: FetchLike = fetch) {
+  return jsonRequest<RunSummary>(
+    `/api/runs/${encodeURIComponent(runId)}`,
+    { method: "GET" },
+    fetcher
+  );
+}
+
+export function cancelRun(runId: string, fetcher: FetchLike = fetch) {
+  return jsonRequest<RunSummary>(
+    `/api/runs/${encodeURIComponent(runId)}/cancel`,
+    jsonBody({}),
+    fetcher
+  );
+}
+
+export function getTaskEvidence(taskId: string, fetcher: FetchLike = fetch) {
+  return jsonRequest<TaskEvidence>(
+    `/api/tasks/${encodeURIComponent(taskId)}/evidence`,
+    { method: "GET" },
+    fetcher
+  );
+}
+
+export function getAcceptancePolicy(fetcher: FetchLike = fetch) {
+  return jsonRequest<SystemLoopPolicy>(
+    "/api/system-loop-policies/system.acceptance/versions/1.0.0",
+    { method: "GET" },
+    fetcher
+  );
+}
+
+export function recordAcceptance(
+  runId: string,
+  decision: "accepted" | "change_requested",
+  reason?: string,
+  fetcher: FetchLike = fetch
+) {
+  return jsonRequest<AcceptanceRecord>(
+    `/api/runs/${encodeURIComponent(runId)}/acceptance`,
+    jsonBody({
+      decision,
+      ...(reason === undefined ? {} : { reason })
+    }),
+    fetcher
+  );
+}
+
+export function recordKnowledgeFeedback(
+  candidateId: string,
+  value: -1 | 1,
+  note?: string,
+  fetcher: FetchLike = fetch
+) {
+  return jsonRequest<KnowledgeFeedbackResult>(
+    `/api/knowledge-candidates/${encodeURIComponent(candidateId)}/feedback`,
+    jsonBody({
+      value,
+      ...(note === undefined ? {} : { note })
+    }),
+    fetcher
+  );
+}
+
+export function buildRunEventStreamUrl(runId: string, afterSequence: number) {
+  const query = new URLSearchParams({ after_seq: Math.max(0, afterSequence).toString() });
+  return `/api/runs/${encodeURIComponent(runId)}/events/stream?${query}`;
+}
+
+export async function fetchRunEventStream(
+  runId: string,
+  afterSequence: number,
+  signal?: AbortSignal,
+  fetcher: FetchLike = fetch
+) {
+  const response = await authenticatedWorkbenchFetch(
+    buildRunEventStreamUrl(runId, afterSequence),
+    {
+      method: "GET",
+      headers: { Accept: "text/event-stream" },
+      signal
+    },
+    fetcher
+  );
+  if (!response.ok) {
+    throw await responseError(response);
+  }
+  return response;
 }

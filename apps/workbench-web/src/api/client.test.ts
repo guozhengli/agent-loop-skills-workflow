@@ -1,14 +1,25 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  acknowledgePolicy,
+  authenticatedWorkbenchFetch,
+  cancelRun,
   createProject,
   captureWorkbenchToken,
   confirmDiscoveryCheckpoint,
   confirmLoopContract,
   fetchHealth,
+  fetchRunEventStream,
+  getAcceptancePolicy,
   getLatestDiscovery,
+  getPolicyAcknowledgementStatus,
+  getRun,
   getSourceOfTruth,
+  getTaskEvidence,
   listLoopContracts,
   listProjects,
+  recordAcceptance,
+  recordKnowledgeFeedback,
+  startTaskRun,
   workbenchFetch,
   WORKBENCH_TOKEN_STORAGE_KEY
 } from "./client";
@@ -142,5 +153,112 @@ describe("fetchHealth", () => {
       "/api/demands/demand_1/loop-contracts",
       { method: "GET" }
     ]);
+  });
+
+  it("serializes runtime, acceptance, and feedback commands", async () => {
+    window.sessionStorage.setItem(WORKBENCH_TOKEN_STORAGE_KEY, "session-token");
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "response_1" })
+    });
+    const acceptancePolicy = {
+      policy_id: "system.acceptance",
+      version: "1.0.0",
+      content_hash: "acceptance-hash"
+    };
+
+    await startTaskRun("task_1", fetchMock);
+    await cancelRun("run_1", fetchMock);
+    await acknowledgePolicy("project_1", acceptancePolicy, fetchMock);
+    await recordAcceptance("run_1", "accepted", undefined, fetchMock);
+    await recordAcceptance("run_2", "change_requested", "Tighten the edge case", fetchMock);
+    await recordKnowledgeFeedback("knowledge_1", 1, "Useful", fetchMock);
+
+    expect(fetchMock.mock.calls.map(([uri]) => uri)).toEqual([
+      "/api/tasks/task_1/runs",
+      "/api/runs/run_1/cancel",
+      "/api/projects/project_1/policy-acknowledgements",
+      "/api/runs/run_1/acceptance",
+      "/api/runs/run_2/acceptance",
+      "/api/knowledge-candidates/knowledge_1/feedback"
+    ]);
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body))).toEqual([
+      {},
+      {},
+      acceptancePolicy,
+      { decision: "accepted" },
+      { decision: "change_requested", reason: "Tighten the edge case" },
+      { value: 1, note: "Useful" }
+    ]);
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(new Headers(init.headers).get("X-Workbench-Token")).toBe("session-token");
+    }
+  });
+
+  it("loads runtime and evidence reads without attaching the write token", async () => {
+    window.sessionStorage.setItem(WORKBENCH_TOKEN_STORAGE_KEY, "session-token");
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({})
+    });
+    const acceptancePolicy = {
+      policy_id: "system.acceptance",
+      version: "1.0.0",
+      content_hash: "acceptance-hash"
+    };
+
+    await getRun("run_1", fetchMock);
+    await getTaskEvidence("task_1", fetchMock);
+    await getAcceptancePolicy(fetchMock);
+    await getPolicyAcknowledgementStatus("project_1", acceptancePolicy, fetchMock);
+
+    expect(fetchMock.mock.calls.map(([uri]) => uri)).toEqual([
+      "/api/runs/run_1",
+      "/api/tasks/task_1/evidence",
+      "/api/system-loop-policies/system.acceptance/versions/1.0.0",
+      "/api/projects/project_1/policy-acknowledgements?policy_id=system.acceptance&version=1.0.0"
+    ]);
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(new Headers(init.headers).has("X-Workbench-Token")).toBe(false);
+    }
+  });
+
+  it("authenticates SSE GET without putting the token in the stream URL", async () => {
+    window.sessionStorage.setItem(WORKBENCH_TOKEN_STORAGE_KEY, "session-token");
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, body: new ReadableStream() });
+
+    await fetchRunEventStream("run_1", 17, undefined, fetchMock);
+
+    const [uri, init] = fetchMock.mock.calls[0];
+    expect(uri).toBe("/api/runs/run_1/events/stream?after_seq=17");
+    expect(uri).not.toContain("session-token");
+    expect(new Headers(init.headers).get("X-Workbench-Token")).toBe("session-token");
+  });
+
+  it("surfaces SSE authentication failures when no token is available", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: "browser command authentication required" })
+    });
+
+    await expect(fetchRunEventStream("run_1", 0, undefined, fetchMock)).rejects.toMatchObject({
+      status: 401,
+      message: "browser command authentication required"
+    });
+    const [uri, init] = fetchMock.mock.calls[0];
+    expect(uri).toBe("/api/runs/run_1/events/stream?after_seq=0");
+    expect(new Headers(init.headers).has("X-Workbench-Token")).toBe(false);
+  });
+
+  it("always uses the authenticated helper for explicit browser commands", async () => {
+    window.sessionStorage.setItem(WORKBENCH_TOKEN_STORAGE_KEY, "session-token");
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+
+    await authenticatedWorkbenchFetch("/api/runs/run_1/events/stream", {}, fetchMock);
+
+    expect(new Headers(fetchMock.mock.calls[0][1].headers).get("X-Workbench-Token")).toBe(
+      "session-token"
+    );
   });
 });
