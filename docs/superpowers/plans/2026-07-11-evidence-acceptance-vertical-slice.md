@@ -588,7 +588,8 @@ Add `Send` to `AgentAdapter` and `VerificationRunner` too, and update every exis
 - create a fresh sanitized mirror for every review;
 - write control/schema/output files outside the mirrored project content;
 - invoke `codex exec` with `--sandbox read-only`, `--ask-for-approval never`, strict config, no inherited shell environment, disabled plugins/apps, and a distinct role/lease directory;
-- set `sandbox_workspace_write.network_access=false` defensively; allow only mediated read-only file inspection inside the sanitized mirror, and reject events that report project test/build/install commands, writes, destructive operations, secret access, or model-initiated network tools;
+- set `sandbox_workspace_write.network_access=false` defensively; disable shell/unified-exec/browser/computer/MCP/plugin/app/workspace-dependency/fan-out tools, and give the model only a bounded backend-generated packet of coordinator-observed changed files from the sanitized mirror; reject any command or external-tool event as a runtime-policy violation;
+- bind the fresh mirror to the post-execution workspace hash captured before verification, and validate every returned evidence reference against actual changed paths or deterministic verification evidence;
 - verify the mirror digest is unchanged after invocation, so a model that attempts a write cannot be approved;
 - never apply mirror changes to the target project;
 - parse structured output into `ReviewerResult.finding_details`, derive legacy summary strings, and validate exact coverage in backend code.

@@ -76,6 +76,25 @@ impl Database {
                  ADD COLUMN finding_details_json TEXT NOT NULL DEFAULT '[]';",
             )?;
         }
+        for column in [
+            "criterion_evidence_refs_json",
+            "evidence_evidence_refs_json",
+        ] {
+            let exists = transaction.query_row(
+                "SELECT EXISTS(
+                   SELECT 1 FROM pragma_table_info('reviewer_results')
+                   WHERE name = ?1
+                 )",
+                [column],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !exists {
+                transaction.execute_batch(&format!(
+                    "ALTER TABLE reviewer_results
+                     ADD COLUMN {column} TEXT NOT NULL DEFAULT '{{}}';"
+                ))?;
+            }
+        }
         transaction.execute_batch(include_str!(
             "../../migrations/0004_evidence_acceptance.sql"
         ))?;

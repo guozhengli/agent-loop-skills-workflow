@@ -1,18 +1,20 @@
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 
 use workbench_api::agent::adapter::{
     ActionClass, ActionRequest, AdapterAvailability, AgentAdapter, AgentAdapterError,
-    AgentProposal, DecisionClass, IterationResult, IterationResultStatus, MaterialAgentDecision,
+    AgentEventSink, AgentProposal, DecisionClass, IterationResult, IterationResultStatus,
+    MaterialAgentDecision,
 };
 use workbench_api::agent::codex_cli::{CodexCliAdapter, CodexCliConfig};
 use workbench_api::agent::events::AgentEvent;
 use workbench_api::agent::fake::{
     FakeIteration, ScriptedFakeAdapter, ScriptedReviewer, ScriptedVerificationRunner,
 };
-use workbench_api::agent::task_context::IterationContext;
+use workbench_api::agent::task_context::{IterationContext, ReviewContext};
 use workbench_api::db::repositories::{
     DeliveryPlanRepository, DemandRepository, LoopContractRepository,
     PolicyAcknowledgementRepository, ProjectRepository, SystemLoopPolicyRepository,
@@ -28,7 +30,8 @@ use workbench_api::domain::task::TaskStatus;
 use workbench_api::orchestration::coordinator::LoopCoordinator;
 use workbench_api::orchestration::disposition::CoordinatorDisposition;
 use workbench_api::orchestration::reviewer::{
-    ReviewerResult, VerificationResult, VerificationRunner,
+    ChangeReviewer, ReviewError, ReviewerResult, ReviewerStatus, VerificationResult,
+    VerificationRunner,
 };
 use workbench_api::policies::demand_discovery::bundled_policy;
 use workbench_api::services::contract_service::ContractService;
@@ -98,6 +101,16 @@ fn coordinator_repairs_a_routine_verification_failure_without_user_input() {
     assert_eq!(outcome.disposition, CoordinatorDisposition::Passed);
     assert_eq!(outcome.iterations, 2);
     assert_eq!(reviewer.reviewed_source_file_counts(), &[7, 7]);
+    assert_eq!(reviewer.reviewed_prior_findings().len(), 2);
+    assert!(reviewer.reviewed_prior_findings()[0].is_empty());
+    assert_eq!(
+        reviewer.reviewed_prior_findings()[1][0].message,
+        "Resolve the failing acceptance check"
+    );
+    assert_eq!(
+        reviewer.reviewed_prior_findings()[1][0].criterion,
+        "legacy_reviewer_finding"
+    );
     assert_eq!(
         fixture.coordinator.task_status(&task_id).unwrap(),
         TaskStatus::Passed
@@ -123,6 +136,130 @@ fn coordinator_repairs_a_routine_verification_failure_without_user_input() {
             && iteration.disposition_persisted
             && iteration.material_decisions_persisted > 0
     }));
+}
+
+#[test]
+fn coordinator_streams_checker_events_and_passes_persisted_findings_to_repair_review() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![
+        FakeIteration::new(
+            AgentProposal::new(
+                "Implement the confirmed behavior",
+                vec![ActionRequest::new(
+                    ActionClass::ModifyProjectFiles,
+                    "src/feature.rs",
+                )],
+            ),
+            IterationResult::changed("workspace-review-1", vec!["src/feature.rs"])
+                .with_change_summary("Implemented the initial bounded behavior")
+                .recommending_completion(),
+        ),
+        FakeIteration::new(
+            AgentProposal::new(
+                "Repair the Checker finding",
+                vec![ActionRequest::new(
+                    ActionClass::ModifyProjectFiles,
+                    "src/feature.rs",
+                )],
+            ),
+            IterationResult::changed("workspace-review-2", vec!["src/feature.rs"])
+                .with_change_summary("Repaired the persisted Checker finding")
+                .recommending_completion(),
+        ),
+    ]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![
+        VerificationResult::passed("first verification passed"),
+        VerificationResult::passed("repair verification passed"),
+    ]);
+    let mut reviewer = StreamingRepairReviewer::default();
+
+    let outcome = fixture
+        .coordinator
+        .run_task(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Passed);
+    assert_eq!(reviewer.prior_findings.len(), 2);
+    assert!(reviewer.prior_findings[0].is_empty());
+    assert_eq!(reviewer.prior_findings[1].len(), 1);
+    assert_eq!(
+        reviewer.prior_findings[1][0].message,
+        "The first implementation leaves one contract gap"
+    );
+    let checker_events = fixture
+        .coordinator
+        .run_events(&outcome.run.id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.event_type == "checker_fixture")
+        .collect::<Vec<_>>();
+    assert_eq!(checker_events.len(), 2);
+    assert_eq!(checker_events[0].payload["token"], "[REDACTED]");
+}
+
+#[derive(Default)]
+struct StreamingRepairReviewer {
+    prior_findings: Vec<Vec<ReviewerFinding>>,
+}
+
+impl ChangeReviewer for StreamingRepairReviewer {
+    fn review(
+        &mut self,
+        _context: &ReviewContext,
+        _result: &IterationResult,
+        _verification: &VerificationResult,
+    ) -> Result<ReviewerResult, ReviewError> {
+        panic!("coordinator must use review_streaming")
+    }
+
+    fn review_streaming(
+        &mut self,
+        context: &ReviewContext,
+        _result: &IterationResult,
+        _verification: &VerificationResult,
+        event_sink: Arc<dyn AgentEventSink>,
+    ) -> Result<ReviewerResult, ReviewError> {
+        self.prior_findings
+            .push(context.prior_unresolved_findings.clone());
+        event_sink
+            .emit(AgentEvent::new(
+                "checker_fixture",
+                json!({ "sequence": context.iteration.sequence, "token": "sk-fixture-secret" }),
+            ))
+            .map_err(|error| ReviewError::Runtime(error.to_string()))?;
+        if context.iteration.sequence == 1 {
+            let finding = ReviewerFinding {
+                severity: ReviewerFindingSeverity::Blocking,
+                criterion: context.iteration.contract.success_criteria[0].clone(),
+                message: "The first implementation leaves one contract gap".to_string(),
+                evidence_refs: vec!["src/feature.rs".to_string()],
+            };
+            let mut result = ReviewerResult::changes_requested(vec![finding.message.clone()]);
+            result.finding_details = vec![finding];
+            Ok(result)
+        } else {
+            let mut result = ReviewerResult::approved("The repair resolves the persisted finding");
+            result.criterion_results = context
+                .iteration
+                .contract
+                .success_criteria
+                .iter()
+                .cloned()
+                .map(|criterion| (criterion, true))
+                .collect();
+            result.evidence_results = context
+                .iteration
+                .contract
+                .evidence_required
+                .iter()
+                .cloned()
+                .map(|evidence| (evidence, true))
+                .collect();
+            assert_eq!(result.status, ReviewerStatus::Approved);
+            Ok(result)
+        }
+    }
 }
 
 #[test]
@@ -172,6 +309,74 @@ fn coordinator_persists_structured_reviewer_findings() {
     let persisted: Vec<ReviewerFinding> = serde_json::from_str(&finding_details_json).unwrap();
 
     assert_eq!(persisted, vec![finding]);
+}
+
+#[test]
+fn coordinator_persists_checker_evidence_references_with_coverage_results() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Implement the bounded change",
+            vec![ActionRequest::new(
+                ActionClass::ModifyProjectFiles,
+                "src/feature.rs",
+            )],
+        ),
+        IterationResult::changed("workspace-v1", vec!["src/feature.rs"]),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::failed(
+        "test_failure",
+        "one deterministic test failed",
+    )]);
+    let mut review = ReviewerResult::changes_requested(vec!["repair the integration test"]);
+    review
+        .criterion_results
+        .insert("criterion-one".to_string(), false);
+    review.criterion_evidence_refs.insert(
+        "criterion-one".to_string(),
+        vec!["src/feature.rs".to_string()],
+    );
+    review
+        .evidence_results
+        .insert("evidence-one".to_string(), false);
+    review.evidence_evidence_refs.insert(
+        "evidence-one".to_string(),
+        vec!["evidence:test-output".to_string()],
+    );
+    let mut reviewer = ScriptedReviewer::new(vec![review]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    let (criterion_json, evidence_json, criterion_refs_json, evidence_refs_json): (
+        String,
+        String,
+        String,
+        String,
+    ) = connection
+        .query_row(
+            "SELECT rr.criterion_results_json, rr.evidence_results_json,
+                    rr.criterion_evidence_refs_json, rr.evidence_evidence_refs_json
+             FROM reviewer_results rr
+             JOIN run_iterations i ON i.id = rr.iteration_id
+             WHERE i.run_id = ?1 AND i.sequence = 1",
+            [outcome.run.id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    let criterion: serde_json::Value = serde_json::from_str(&criterion_json).unwrap();
+    let evidence: serde_json::Value = serde_json::from_str(&evidence_json).unwrap();
+    let criterion_refs: serde_json::Value = serde_json::from_str(&criterion_refs_json).unwrap();
+    let evidence_refs: serde_json::Value = serde_json::from_str(&evidence_refs_json).unwrap();
+
+    assert_eq!(criterion["criterion-one"], false);
+    assert_eq!(criterion_refs["criterion-one"][0], "src/feature.rs");
+    assert_eq!(evidence["evidence-one"], false);
+    assert_eq!(evidence_refs["evidence-one"][0], "evidence:test-output");
 }
 
 #[test]

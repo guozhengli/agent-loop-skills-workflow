@@ -41,6 +41,10 @@ impl SanitizedMirror {
         Ok(WorkspaceDigest::capture(&self.workspace)?.state_hash())
     }
 
+    pub(crate) fn source_state_hash(&self) -> String {
+        self.source_baseline.state_hash()
+    }
+
     pub(crate) fn verify_source_unchanged(
         &self,
         project_root: &Path,
@@ -77,6 +81,12 @@ pub(crate) fn create_sanitized_mirror(
         source_baseline,
         excluded_paths,
     })
+}
+
+pub(crate) fn sanitized_source_state_hash(
+    project_root: &Path,
+) -> Result<String, AgentAdapterError> {
+    Ok(WorkspaceDigest::capture_filtered(project_root)?.state_hash())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

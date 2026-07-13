@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::domain::acceptance::ReviewerFinding;
 use crate::domain::ids::{RunId, SourceOfTruthSnapshotId, TaskId};
 use crate::domain::loop_contract::TaskLoopContractTerms;
 
@@ -37,4 +38,6 @@ pub struct SourceOfTruthDocument {
 pub struct ReviewContext {
     pub iteration: IterationContext,
     pub source_of_truth: Vec<SourceOfTruthDocument>,
+    pub prior_unresolved_findings: Vec<ReviewerFinding>,
+    pub workspace_state_hash: String,
 }

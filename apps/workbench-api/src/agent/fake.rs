@@ -110,6 +110,7 @@ impl VerificationRunner for ScriptedVerificationRunner {
 pub struct ScriptedReviewer {
     results: Vec<ReviewerResult>,
     reviewed_source_file_counts: Vec<usize>,
+    reviewed_prior_findings: Vec<Vec<crate::domain::acceptance::ReviewerFinding>>,
 }
 
 impl ScriptedReviewer {
@@ -117,11 +118,16 @@ impl ScriptedReviewer {
         Self {
             results,
             reviewed_source_file_counts: Vec::new(),
+            reviewed_prior_findings: Vec::new(),
         }
     }
 
     pub fn reviewed_source_file_counts(&self) -> &[usize] {
         &self.reviewed_source_file_counts
+    }
+
+    pub fn reviewed_prior_findings(&self) -> &[Vec<crate::domain::acceptance::ReviewerFinding>] {
+        &self.reviewed_prior_findings
     }
 }
 
@@ -134,6 +140,8 @@ impl ChangeReviewer for ScriptedReviewer {
     ) -> Result<ReviewerResult, ReviewError> {
         self.reviewed_source_file_counts
             .push(context.source_of_truth.len());
+        self.reviewed_prior_findings
+            .push(context.prior_unresolved_findings.clone());
         let mut result = self
             .results
             .get((context.iteration.sequence - 1) as usize)

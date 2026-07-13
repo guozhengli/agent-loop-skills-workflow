@@ -35,6 +35,16 @@ fn acceptance_migration_creates_required_tables_columns_and_indexes() {
         "reviewer_results",
         "finding_details_json"
     ));
+    assert!(column_exists(
+        &connection,
+        "reviewer_results",
+        "criterion_evidence_refs_json"
+    ));
+    assert!(column_exists(
+        &connection,
+        "reviewer_results",
+        "evidence_evidence_refs_json"
+    ));
     for index in REQUIRED_INDEXES {
         assert!(object_exists(&connection, "index", index));
     }
@@ -358,6 +368,16 @@ fn partial_acceptance_migration_states_recover_idempotently() {
             &connection,
             "reviewer_results",
             "finding_details_json"
+        ));
+        assert!(column_exists(
+            &connection,
+            "reviewer_results",
+            "criterion_evidence_refs_json"
+        ));
+        assert!(column_exists(
+            &connection,
+            "reviewer_results",
+            "evidence_evidence_refs_json"
         ));
         for table in REQUIRED_TABLES {
             assert!(object_exists(&connection, "table", table));

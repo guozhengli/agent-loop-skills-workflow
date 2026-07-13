@@ -10,6 +10,7 @@ use crate::agent::adapter::{
     AdapterAvailabilityStatus, AgentAdapter, AgentAdapterError, AgentEventSink, AgentProposal,
     IterationResult, IterationResultStatus,
 };
+use crate::agent::codex_runtime::sanitized_source_state_hash;
 use crate::agent::events::AgentEvent;
 use crate::agent::task_context::{
     IterationContext, ReviewContext, SourceOfTruthDocument, VerificationContext,
@@ -183,161 +184,176 @@ impl LoopCoordinator {
             return Err(error);
         }
 
-        let (result, verification, review, progress, disposition, post_guard_reason) =
-            if guard.status == GuardStatus::Authorized {
-                let before = match WorkspaceSnapshot::capture(&guarded.project.root_path) {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        self.block_interrupted_iteration(task_id, &run.id, sequence)?;
-                        return Err(error.into());
-                    }
-                };
-                self.mark_execution_started(&run, sequence)?;
-                let mut result = match adapter.execute_streaming(
-                    &context,
-                    &proposal,
-                    &guard.authorized_actions,
-                    event_sink,
-                ) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        self.block_interrupted_iteration(task_id, &run.id, sequence)?;
-                        return Err(error.into());
-                    }
-                };
-                let after = match WorkspaceSnapshot::capture(&guarded.project.root_path) {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        self.block_interrupted_iteration(task_id, &run.id, sequence)?;
-                        return Err(error.into());
-                    }
-                };
-                let actual_changed_files = before.changed_files(&after);
-                let adapter_state_hash = result.observed_state_hash.clone();
-                let adapter_changed_files = result.changed_files.clone();
-                let adapter_runtime = result.metadata.clone();
-                result.observed_state_hash = after.state_hash();
-                result.changed_files = actual_changed_files.clone();
-                result.metadata = json!({
-                    "adapter_runtime": adapter_runtime,
-                    "adapter_observed_state_hash": adapter_state_hash,
-                    "adapter_reported_changed_files": adapter_changed_files,
-                    "workspace_observed_changed_files": actual_changed_files,
-                });
-                self.mark_execution_completed(&run, sequence)?;
-                let post_guard =
-                    self.guard
-                        .inspect_result(&guarded, &run.id, &guard, &result.changed_files);
-                if let Err(error) = post_guard {
-                    let reason = error.to_string();
-                    (
-                        result,
-                        VerificationResult::not_run(
-                            "verification was not run because post-execution guard failed",
-                        ),
-                        ReviewerResult::blocked(
-                            "review was not run because post-execution guard failed",
-                        ),
-                        ProgressEvaluation {
-                            status: ProgressStatus::NoProgress,
-                            signals: Vec::new(),
-                            no_progress_class: Some("post_execution_guard".to_string()),
-                        },
-                        CoordinatorDisposition::Escalated,
-                        Some(reason),
-                    )
-                } else {
-                    self.mark_verification_started(&run, &guarded, sequence)?;
-                    let verification_context = VerificationContext {
-                        iteration: context.clone(),
-                        authorized_commands: guard
-                            .authorized_actions
-                            .iter()
-                            .filter(|action| {
-                                action.class == crate::agent::adapter::ActionClass::RunVerification
-                            })
-                            .map(|action| action.target.clone())
-                            .collect(),
-                    };
-                    let verification = match verifier.verify(&verification_context, &result) {
-                        Ok(verification) => verification,
+        let (result, verification, review, progress, disposition, post_guard_reason) = if guard
+            .status
+            == GuardStatus::Authorized
+        {
+            let before = match WorkspaceSnapshot::capture(&guarded.project.root_path) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    self.block_interrupted_iteration(task_id, &run.id, sequence)?;
+                    return Err(error.into());
+                }
+            };
+            self.mark_execution_started(&run, sequence)?;
+            let mut result = match adapter.execute_streaming(
+                &context,
+                &proposal,
+                &guard.authorized_actions,
+                event_sink.clone(),
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    self.block_interrupted_iteration(task_id, &run.id, sequence)?;
+                    return Err(error.into());
+                }
+            };
+            let after = match WorkspaceSnapshot::capture(&guarded.project.root_path) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    self.block_interrupted_iteration(task_id, &run.id, sequence)?;
+                    return Err(error.into());
+                }
+            };
+            let actual_changed_files = before.changed_files(&after);
+            let adapter_state_hash = result.observed_state_hash.clone();
+            let adapter_changed_files = result.changed_files.clone();
+            let adapter_runtime = result.metadata.clone();
+            result.observed_state_hash = after.state_hash();
+            result.changed_files = actual_changed_files.clone();
+            result.metadata = json!({
+                "adapter_runtime": adapter_runtime,
+                "adapter_observed_state_hash": adapter_state_hash,
+                "adapter_reported_changed_files": adapter_changed_files,
+                "workspace_observed_changed_files": actual_changed_files,
+            });
+            self.mark_execution_completed(&run, sequence)?;
+            let post_guard =
+                self.guard
+                    .inspect_result(&guarded, &run.id, &guard, &result.changed_files);
+            if let Err(error) = post_guard {
+                let reason = error.to_string();
+                (
+                    result,
+                    VerificationResult::not_run(
+                        "verification was not run because post-execution guard failed",
+                    ),
+                    ReviewerResult::blocked(
+                        "review was not run because post-execution guard failed",
+                    ),
+                    ProgressEvaluation {
+                        status: ProgressStatus::NoProgress,
+                        signals: Vec::new(),
+                        no_progress_class: Some("post_execution_guard".to_string()),
+                    },
+                    CoordinatorDisposition::Escalated,
+                    Some(reason),
+                )
+            } else {
+                let review_workspace_state_hash =
+                    match sanitized_source_state_hash(&guarded.project.root_path) {
+                        Ok(hash) => hash,
                         Err(error) => {
                             self.block_interrupted_iteration(task_id, &run.id, sequence)?;
                             return Err(error.into());
                         }
                     };
-                    self.mark_verification_completed(&run, sequence)?;
-                    let review_context = match self.review_context(&guarded, &context) {
+                self.mark_verification_started(&run, &guarded, sequence)?;
+                let verification_context = VerificationContext {
+                    iteration: context.clone(),
+                    authorized_commands: guard
+                        .authorized_actions
+                        .iter()
+                        .filter(|action| {
+                            action.class == crate::agent::adapter::ActionClass::RunVerification
+                        })
+                        .map(|action| action.target.clone())
+                        .collect(),
+                };
+                let verification = match verifier.verify(&verification_context, &result) {
+                    Ok(verification) => verification,
+                    Err(error) => {
+                        self.block_interrupted_iteration(task_id, &run.id, sequence)?;
+                        return Err(error.into());
+                    }
+                };
+                self.mark_verification_completed(&run, sequence)?;
+                let review_context =
+                    match self.review_context(&guarded, &context, review_workspace_state_hash) {
                         Ok(context) => context,
                         Err(error) => {
                             self.block_interrupted_iteration(task_id, &run.id, sequence)?;
                             return Err(error);
                         }
                     };
-                    let review = match reviewer.review(&review_context, &result, &verification) {
-                        Ok(review) => review,
-                        Err(error) => {
-                            self.block_interrupted_iteration(task_id, &run.id, sequence)?;
-                            return Err(error.into());
-                        }
-                    };
-                    self.mark_review_completed(&run, sequence)?;
-                    let progress = evaluate_progress(
-                        history.last_state_hash.as_deref(),
-                        history.last_failure_class.as_deref(),
-                        &result,
-                        &verification,
-                        &review,
-                    );
-                    match self.guard.validate_task(task_id, Some(&run.id)) {
-                        Ok(_) => {
-                            let disposition = decide(
-                                &guarded,
-                                history.usage,
-                                history.consecutive_no_progress,
-                                &result,
-                                &verification,
-                                &review,
-                                &progress,
-                            );
-                            (result, verification, review, progress, disposition, None)
-                        }
-                        Err(error) => (
-                            result,
-                            verification,
-                            review,
-                            progress,
-                            CoordinatorDisposition::Escalated,
-                            Some(error.to_string()),
-                        ),
+                let review = match reviewer.review_streaming(
+                    &review_context,
+                    &result,
+                    &verification,
+                    event_sink,
+                ) {
+                    Ok(review) => review,
+                    Err(error) => {
+                        self.block_interrupted_iteration(task_id, &run.id, sequence)?;
+                        return Err(error.into());
                     }
+                };
+                self.mark_review_completed(&run, sequence)?;
+                let progress = evaluate_progress(
+                    history.last_state_hash.as_deref(),
+                    history.last_failure_class.as_deref(),
+                    &result,
+                    &verification,
+                    &review,
+                );
+                match self.guard.validate_task(task_id, Some(&run.id)) {
+                    Ok(_) => {
+                        let disposition = decide(
+                            &guarded,
+                            history.usage,
+                            history.consecutive_no_progress,
+                            &result,
+                            &verification,
+                            &review,
+                            &progress,
+                        );
+                        (result, verification, review, progress, disposition, None)
+                    }
+                    Err(error) => (
+                        result,
+                        verification,
+                        review,
+                        progress,
+                        CoordinatorDisposition::Escalated,
+                        Some(error.to_string()),
+                    ),
                 }
-            } else {
-                let result = IterationResult::no_change(
-                    history
-                        .last_state_hash
-                        .clone()
-                        .unwrap_or_else(|| guarded.task.task_context_hash.clone()),
-                )
-                .with_summary("Task Guard rejected the proposal before execution");
-                let verification = VerificationResult::not_run(
-                    "verification was not run because execution was not authorized",
-                );
-                let review = ReviewerResult::blocked(
-                    "review was not run because execution was not authorized",
-                );
-                let progress = ProgressEvaluation {
-                    status: ProgressStatus::NoProgress,
-                    signals: Vec::new(),
-                    no_progress_class: Some("guard_rejection".to_string()),
-                };
-                let disposition = match guard.status {
-                    GuardStatus::ApprovalRequired => CoordinatorDisposition::Paused,
-                    GuardStatus::Forbidden => CoordinatorDisposition::Escalated,
-                    GuardStatus::Authorized => unreachable!(),
-                };
-                (result, verification, review, progress, disposition, None)
+            }
+        } else {
+            let result = IterationResult::no_change(
+                history
+                    .last_state_hash
+                    .clone()
+                    .unwrap_or_else(|| guarded.task.task_context_hash.clone()),
+            )
+            .with_summary("Task Guard rejected the proposal before execution");
+            let verification = VerificationResult::not_run(
+                "verification was not run because execution was not authorized",
+            );
+            let review =
+                ReviewerResult::blocked("review was not run because execution was not authorized");
+            let progress = ProgressEvaluation {
+                status: ProgressStatus::NoProgress,
+                signals: Vec::new(),
+                no_progress_class: Some("guard_rejection".to_string()),
             };
+            let disposition = match guard.status {
+                GuardStatus::ApprovalRequired => CoordinatorDisposition::Paused,
+                GuardStatus::Forbidden => CoordinatorDisposition::Escalated,
+                GuardStatus::Authorized => unreachable!(),
+            };
+            (result, verification, review, progress, disposition, None)
+        };
 
         self.finish_iteration(PersistIteration {
             guarded: &guarded,
@@ -1077,6 +1093,7 @@ impl LoopCoordinator {
         &self,
         guarded: &GuardedTask,
         iteration: &IterationContext,
+        workspace_state_hash: String,
     ) -> Result<ReviewContext, CoordinatorError> {
         let snapshot = crate::db::repositories::SourceOfTruthRepository::new(self.db.clone())
             .find(&guarded.contract.source_snapshot_id)?
@@ -1098,9 +1115,55 @@ impl LoopCoordinator {
                 })
             })
             .collect::<Result<Vec<_>, CoordinatorError>>()?;
+        let prior_unresolved_findings = self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT rr.status, rr.finding_details_json, rr.findings_json
+                     FROM reviewer_results rr
+                     JOIN run_iterations i ON i.id = rr.iteration_id
+                     WHERE i.run_id = ?1 AND i.sequence < ?2
+                     ORDER BY i.sequence DESC LIMIT 1",
+                    params![iteration.run_id.as_str(), iteration.sequence],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .map(|(status, finding_details_json, legacy_findings_json)| {
+                    if matches!(status.as_str(), "changes_requested" | "blocked") {
+                        let details = serde_json::from_str::<
+                            Vec<crate::domain::acceptance::ReviewerFinding>,
+                        >(&finding_details_json)?;
+                        if !details.is_empty() {
+                            return Ok(details);
+                        }
+                        let legacy = serde_json::from_str::<Vec<String>>(&legacy_findings_json)?;
+                        Ok(legacy
+                            .into_iter()
+                            .map(|message| crate::domain::acceptance::ReviewerFinding {
+                                severity:
+                                    crate::domain::acceptance::ReviewerFindingSeverity::Blocking,
+                                criterion: "legacy_reviewer_finding".to_string(),
+                                message,
+                                evidence_refs: Vec::new(),
+                            })
+                            .collect())
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })
+                .transpose()
+                .map(Option::unwrap_or_default)
+        })?;
         Ok(ReviewContext {
             iteration: iteration.clone(),
             source_of_truth,
+            prior_unresolved_findings,
+            workspace_state_hash,
         })
     }
 
@@ -1152,8 +1215,9 @@ impl LoopCoordinator {
                 "INSERT INTO reviewer_results
                  (id, iteration_id, status, findings_json, finding_details_json, summary,
                   criterion_results_json, evidence_results_json,
+                  criterion_evidence_refs_json, evidence_evidence_refs_json,
                   source_snapshot_id, source_snapshot_hash)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     id("review"),
                     iteration_id,
@@ -1163,6 +1227,8 @@ impl LoopCoordinator {
                     record.review.summary,
                     json_text(&record.review.criterion_results)?,
                     json_text(&record.review.evidence_results)?,
+                    json_text(&record.review.criterion_evidence_refs)?,
+                    json_text(&record.review.evidence_evidence_refs)?,
                     record.guarded.contract.source_snapshot_id.as_str(),
                     record.guarded.contract.source_snapshot_hash,
                 ],

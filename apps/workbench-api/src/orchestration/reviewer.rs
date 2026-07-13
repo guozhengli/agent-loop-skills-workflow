@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::agent::adapter::IterationResult;
+use crate::agent::adapter::{AgentEventSink, IterationResult};
 use crate::agent::task_context::{ReviewContext, VerificationContext};
 use crate::domain::acceptance::ReviewerFinding;
+use crate::domain::ids::RunId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,6 +77,10 @@ pub struct ReviewerResult {
     pub summary: String,
     pub criterion_results: BTreeMap<String, bool>,
     pub evidence_results: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub criterion_evidence_refs: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub evidence_evidence_refs: BTreeMap<String, Vec<String>>,
 }
 
 impl ReviewerResult {
@@ -86,6 +92,8 @@ impl ReviewerResult {
             summary: summary.into(),
             criterion_results: BTreeMap::new(),
             evidence_results: BTreeMap::new(),
+            criterion_evidence_refs: BTreeMap::new(),
+            evidence_evidence_refs: BTreeMap::new(),
         }
     }
 
@@ -98,6 +106,8 @@ impl ReviewerResult {
             finding_details: Vec::new(),
             criterion_results: BTreeMap::new(),
             evidence_results: BTreeMap::new(),
+            criterion_evidence_refs: BTreeMap::new(),
+            evidence_evidence_refs: BTreeMap::new(),
         }
     }
 
@@ -109,6 +119,8 @@ impl ReviewerResult {
             summary: summary.into(),
             criterion_results: BTreeMap::new(),
             evidence_results: BTreeMap::new(),
+            criterion_evidence_refs: BTreeMap::new(),
+            evidence_evidence_refs: BTreeMap::new(),
         }
     }
 
@@ -123,7 +135,7 @@ impl ReviewerResult {
     }
 }
 
-pub trait VerificationRunner {
+pub trait VerificationRunner: Send {
     fn verify(
         &mut self,
         context: &VerificationContext,
@@ -131,13 +143,27 @@ pub trait VerificationRunner {
     ) -> Result<VerificationResult, ReviewError>;
 }
 
-pub trait ChangeReviewer {
+pub trait ChangeReviewer: Send {
     fn review(
         &mut self,
         context: &ReviewContext,
         result: &IterationResult,
         verification: &VerificationResult,
     ) -> Result<ReviewerResult, ReviewError>;
+
+    fn review_streaming(
+        &mut self,
+        context: &ReviewContext,
+        result: &IterationResult,
+        verification: &VerificationResult,
+        _event_sink: Arc<dyn AgentEventSink>,
+    ) -> Result<ReviewerResult, ReviewError> {
+        self.review(context, result, verification)
+    }
+
+    fn cancel(&self, _run_id: &RunId) -> Result<(), ReviewError> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

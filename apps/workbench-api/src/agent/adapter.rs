@@ -203,7 +203,7 @@ impl IterationResult {
     }
 }
 
-pub trait AgentAdapter {
+pub trait AgentAdapter: Send {
     fn kind(&self) -> &str;
 
     fn check_available(&self) -> Result<AdapterAvailability, AgentAdapterError> {
