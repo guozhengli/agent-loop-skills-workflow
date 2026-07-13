@@ -5,6 +5,7 @@ use crate::app::AppState;
 pub mod contracts;
 pub mod demands;
 pub mod discovery;
+pub mod evidence;
 pub mod health;
 pub mod policies;
 pub mod projects;
@@ -17,6 +18,7 @@ pub fn router() -> Router<AppState> {
         .merge(health::router())
         .merge(policies::router())
         .merge(projects::router())
+        .merge(evidence::router())
         .merge(run_events::router())
         .merge(runs::router())
         .merge(demands::router())

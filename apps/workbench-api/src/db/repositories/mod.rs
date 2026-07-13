@@ -1,8 +1,10 @@
 use rusqlite::Row;
 
+pub use acceptance::AcceptanceReadRepository;
 pub use delivery_plans::DeliveryPlanRepository;
 pub use demands::DemandRepository;
 pub use discovery_sessions::DiscoverySessionRepository;
+pub use knowledge::{KnowledgeCandidateRecord, KnowledgeFeedbackRecord, KnowledgeReadRepository};
 pub use loop_contracts::LoopContractRepository;
 pub use policies::{PolicyAcknowledgementRepository, SystemLoopPolicyRepository};
 pub use projects::ProjectRepository;
@@ -12,9 +14,11 @@ pub use source_of_truth::SourceOfTruthRepository;
 pub use stories::UserStoryRepository;
 pub use tasks::InternalTaskRepository;
 
+mod acceptance;
 mod delivery_plans;
 mod demands;
 mod discovery_sessions;
+mod knowledge;
 mod loop_contracts;
 mod policies;
 mod projects;

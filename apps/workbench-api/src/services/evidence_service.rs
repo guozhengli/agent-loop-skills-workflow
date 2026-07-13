@@ -1,19 +1,29 @@
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::ai_dev_fs::completion_evidence::{
     canonical_manifest_bytes, render_change_summary, render_file_changes, render_reviewer, sha256,
     CompletionArtifact, CompletionManifest, ReviewerProjection,
 };
+use crate::ai_dev_fs::execution_context::confirmed_execution_authority_matches;
 use crate::ai_dev_fs::file_transaction::{capture, install_temp, restore_all};
-use crate::db::repositories::RunEventRepository;
+use crate::ai_dev_fs::snapshot::{current_projection_matches, verify_snapshot};
+use crate::db::repositories::{
+    AcceptanceReadRepository, DeliveryPlanRepository, KnowledgeCandidateRecord,
+    KnowledgeFeedbackRecord, KnowledgeReadRepository, RunEventRepository, SourceOfTruthRepository,
+};
 use crate::db::{Database, DbError};
+use crate::domain::acceptance::AcceptanceRecord;
 use crate::domain::acceptance::ReviewerFindingSeverity;
-use crate::domain::ids::{EvidenceId, RunId};
+use crate::domain::ids::{EvidenceId, RunId, SourceOfTruthSnapshotId, TaskId};
+use crate::policies::acceptance;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionEvidenceResult {
@@ -41,6 +51,129 @@ pub enum EvidenceServiceError {
     Integrity(String),
     #[error("run is not an evidence-finalizable passed candidate")]
     CandidateNotFinalizable,
+    #[error("task was not found")]
+    TaskNotFound,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskEvidence {
+    pub task: TaskEvidenceTask,
+    pub demand: TaskEvidenceDemand,
+    pub run: Option<TaskEvidenceRun>,
+    pub bindings: TaskEvidenceBindings,
+    pub completion_integrity: CompletionIntegrity,
+    pub iterations: Vec<TaskEvidenceIteration>,
+    pub evidence_items: Vec<TaskEvidenceItem>,
+    pub artifacts: Vec<TaskEvidenceArtifact>,
+    pub acceptance_policy: AcceptancePolicyEvidence,
+    pub acceptance: Option<AcceptanceRecord>,
+    pub acceptance_integrity: RecordIntegrity,
+    pub knowledge_candidate: Option<KnowledgeCandidateRecord>,
+    pub knowledge_candidate_integrity: RecordIntegrity,
+    pub feedback: Option<KnowledgeFeedbackRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskEvidenceTask {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskEvidenceDemand {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskEvidenceRun {
+    pub id: String,
+    pub status: String,
+    pub attempt: i64,
+    pub adapter_kind: String,
+    pub loop_contract_id: String,
+    pub source_snapshot_id: String,
+    pub source_snapshot_hash: String,
+    pub task_context_hash: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub stop_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskEvidenceBindings {
+    pub current: bool,
+    pub source_of_truth_integrity: bool,
+    pub execution_authority_integrity: bool,
+    pub snapshot_id: String,
+    pub snapshot_hash: String,
+    pub snapshot_hash_matches: bool,
+    pub loop_contract_id: Option<String>,
+    pub loop_contract_hash: Option<String>,
+    pub contract_binding_matches: bool,
+    pub run_binding_matches: bool,
+    pub task_context_hash: String,
+    pub task_context_matches: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompletionIntegrity {
+    pub status: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskEvidenceIteration {
+    pub id: String,
+    pub sequence: i64,
+    pub status: String,
+    pub observed_state_hash: String,
+    pub result: Option<Value>,
+    pub verification: Option<Value>,
+    pub reviewer: Option<Value>,
+    pub disposition: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskEvidenceItem {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub status: String,
+    pub command: Option<String>,
+    pub artifact_path: Option<String>,
+    pub summary: String,
+    pub metadata: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskEvidenceArtifact {
+    pub kind: String,
+    pub path: String,
+    pub expected_hash: Option<String>,
+    pub actual_hash: Option<String>,
+    pub integrity: String,
+    pub content: Option<String>,
+    pub content_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecordIntegrity {
+    pub status: String,
+    pub reason: Option<String>,
+    pub artifact: Option<TaskEvidenceArtifact>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AcceptancePolicyEvidence {
+    pub policy_id: String,
+    pub version: String,
+    pub content_hash: String,
+    pub acknowledged: bool,
+    pub acknowledgement_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -51,6 +184,433 @@ pub struct EvidenceService {
 impl EvidenceService {
     pub fn new(db: Database) -> Self {
         Self { db }
+    }
+
+    pub fn task_evidence(&self, task_id: &TaskId) -> Result<TaskEvidence, EvidenceServiceError> {
+        let base = self.load_task_evidence_base(task_id)?;
+        let run = self.load_latest_run(task_id)?;
+        let iterations = match &run {
+            Some(run) => self.load_iterations(&run.id)?,
+            None => Vec::new(),
+        };
+        let evidence_items = match &run {
+            Some(run) => self.load_evidence_items(&run.id)?,
+            None => Vec::new(),
+        };
+        let artifacts = inspect_task_artifacts(&base.project_root, &evidence_items);
+        let completion_integrity = self.completion_integrity(run.as_ref(), &artifacts);
+        let acceptance_policy = self.load_acceptance_policy(&base.project_id)?;
+        let acceptance = match &run {
+            Some(run) => {
+                AcceptanceReadRepository::new(self.db.clone()).find_for_run(&RunId::new(&run.id))?
+            }
+            None => None,
+        };
+        let knowledge_repository = KnowledgeReadRepository::new(self.db.clone());
+        let knowledge_candidate = acceptance
+            .as_ref()
+            .and_then(|record| record.knowledge_candidate_id.as_ref())
+            .map(|candidate_id| knowledge_repository.find_candidate(candidate_id))
+            .transpose()?
+            .flatten();
+        let feedback = knowledge_candidate
+            .as_ref()
+            .map(|candidate| knowledge_repository.find_feedback(&candidate.id))
+            .transpose()?
+            .flatten();
+        let run_binding_matches = run.as_ref().is_none_or(|run| {
+            base.contract_id.as_deref() == Some(run.loop_contract_id.as_str())
+                && base.snapshot_id == run.source_snapshot_id
+                && base.snapshot_hash == run.source_snapshot_hash
+                && base.task_context_hash == run.task_context_hash
+        });
+        let snapshot_hash_matches =
+            base.contract_snapshot_hash.as_deref() == Some(base.snapshot_hash.as_str());
+        let contract_binding_matches = base.contract_id.is_some()
+            && base.contract_id == base.assigned_contract_id
+            && base.contract_task_id.as_deref() == Some(base.task.id.as_str())
+            && base.contract_project_id.as_deref() == Some(base.project_id.as_str())
+            && base.contract_demand_id.as_deref() == Some(base.demand.id.as_str())
+            && base.contract_snapshot_id.as_deref() == Some(base.snapshot_id.as_str());
+        let task_context_matches =
+            base.contract_task_context_hash.as_deref() == Some(base.task_context_hash.as_str());
+        let source_of_truth_integrity = self.source_of_truth_integrity(&base)?;
+        let execution_authority_integrity = self.execution_authority_integrity(&base)?;
+        let loop_contract_hash = base
+            .contract_id
+            .as_deref()
+            .map(|contract_id| contract_hash_for_database(&self.db, contract_id))
+            .transpose()?;
+        let current = base.snapshot_status == "current"
+            && base.contract_status.as_deref() == Some("confirmed")
+            && source_of_truth_integrity
+            && execution_authority_integrity
+            && run_binding_matches
+            && snapshot_hash_matches
+            && contract_binding_matches
+            && task_context_matches;
+        let acceptance_integrity = acceptance_integrity(
+            &base,
+            run.as_ref(),
+            &acceptance_policy,
+            loop_contract_hash.as_deref(),
+            acceptance.as_ref(),
+            &artifacts,
+        );
+        let knowledge_candidate_integrity = knowledge_candidate_integrity(
+            &base,
+            run.as_ref(),
+            acceptance.as_ref(),
+            knowledge_candidate.as_ref(),
+        );
+        Ok(TaskEvidence {
+            task: base.task,
+            demand: base.demand,
+            run,
+            bindings: TaskEvidenceBindings {
+                current,
+                source_of_truth_integrity,
+                execution_authority_integrity,
+                snapshot_id: base.snapshot_id,
+                snapshot_hash: base.snapshot_hash,
+                snapshot_hash_matches,
+                loop_contract_id: base.contract_id.clone(),
+                loop_contract_hash,
+                contract_binding_matches,
+                run_binding_matches,
+                task_context_hash: base.task_context_hash,
+                task_context_matches,
+            },
+            completion_integrity,
+            iterations,
+            evidence_items,
+            artifacts,
+            acceptance_policy,
+            acceptance_integrity,
+            acceptance,
+            knowledge_candidate_integrity,
+            knowledge_candidate,
+            feedback,
+        })
+    }
+
+    fn source_of_truth_integrity(
+        &self,
+        base: &TaskEvidenceBase,
+    ) -> Result<bool, EvidenceServiceError> {
+        let snapshot = SourceOfTruthRepository::new(self.db.clone())
+            .find(&SourceOfTruthSnapshotId::new(&base.snapshot_id))?;
+        let Some(snapshot) = snapshot else {
+            return Ok(false);
+        };
+        Ok(
+            verify_snapshot(&base.project_root, &snapshot).unwrap_or(false)
+                && current_projection_matches(&base.project_root, &snapshot).unwrap_or(false),
+        )
+    }
+
+    fn execution_authority_integrity(
+        &self,
+        base: &TaskEvidenceBase,
+    ) -> Result<bool, EvidenceServiceError> {
+        let bundle = DeliveryPlanRepository::new(self.db.clone())
+            .execution_artifact_for_task(&TaskId::new(&base.task.id));
+        let Ok(Some(bundle)) = bundle else {
+            return Ok(false);
+        };
+        Ok(confirmed_execution_authority_matches(&base.project_root, &bundle).unwrap_or(false))
+    }
+
+    fn load_task_evidence_base(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<TaskEvidenceBase, EvidenceServiceError> {
+        self.db
+            .with_connection(|connection| {
+                connection
+                    .query_row(
+                        "SELECT p.root_path, p.id,
+                                t.id, t.title, t.body, t.status,
+                                d.id, d.title, d.status,
+                                t.source_snapshot_id, t.task_context_hash, t.loop_contract_id,
+                                s.status, s.content_hash,
+                                c.id, c.project_id, c.demand_id, c.task_id,
+                                c.source_snapshot_id, c.source_snapshot_hash,
+                                c.task_context_hash, c.status
+                         FROM internal_tasks t
+                         JOIN projects p ON p.id = t.project_id
+                         JOIN demands d ON d.id = t.demand_id
+                         JOIN source_of_truth_snapshots s ON s.id = t.source_snapshot_id
+                         LEFT JOIN loop_contracts c ON c.id = t.loop_contract_id
+                         WHERE t.id = ?1",
+                        params![task_id.as_str()],
+                        |row| {
+                            Ok(TaskEvidenceBase {
+                                project_root: PathBuf::from(row.get::<_, String>(0)?),
+                                project_id: row.get(1)?,
+                                task: TaskEvidenceTask {
+                                    id: row.get(2)?,
+                                    title: row.get(3)?,
+                                    body: row.get(4)?,
+                                    status: row.get(5)?,
+                                },
+                                demand: TaskEvidenceDemand {
+                                    id: row.get(6)?,
+                                    title: row.get(7)?,
+                                    status: row.get(8)?,
+                                },
+                                snapshot_id: row.get(9)?,
+                                task_context_hash: row.get(10)?,
+                                assigned_contract_id: row.get(11)?,
+                                snapshot_status: row.get(12)?,
+                                snapshot_hash: row.get(13)?,
+                                contract_id: row.get(14)?,
+                                contract_project_id: row.get(15)?,
+                                contract_demand_id: row.get(16)?,
+                                contract_task_id: row.get(17)?,
+                                contract_snapshot_id: row.get(18)?,
+                                contract_snapshot_hash: row.get(19)?,
+                                contract_task_context_hash: row.get(20)?,
+                                contract_status: row.get(21)?,
+                            })
+                        },
+                    )
+                    .optional()?
+                    .ok_or(DbError::NotFound)
+            })
+            .map_err(|error| match error {
+                DbError::NotFound => EvidenceServiceError::TaskNotFound,
+                error => EvidenceServiceError::Database(error),
+            })
+    }
+
+    fn load_latest_run(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Option<TaskEvidenceRun>, EvidenceServiceError> {
+        Ok(self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT id, status, attempt, adapter_kind, loop_contract_id,
+                            source_snapshot_id, source_snapshot_hash, task_context_hash,
+                            started_at, finished_at, stop_reason
+                     FROM runs WHERE task_id = ?1
+                     ORDER BY attempt DESC, rowid DESC LIMIT 1",
+                    params![task_id.as_str()],
+                    |row| {
+                        Ok(TaskEvidenceRun {
+                            id: row.get(0)?,
+                            status: row.get(1)?,
+                            attempt: row.get(2)?,
+                            adapter_kind: row.get(3)?,
+                            loop_contract_id: row.get(4)?,
+                            source_snapshot_id: row.get(5)?,
+                            source_snapshot_hash: row.get(6)?,
+                            task_context_hash: row.get(7)?,
+                            started_at: row.get(8)?,
+                            finished_at: row.get(9)?,
+                            stop_reason: row.get(10)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(DbError::from)
+        })?)
+    }
+
+    fn load_iterations(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<TaskEvidenceIteration>, EvidenceServiceError> {
+        self.db
+            .with_connection(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT i.id, i.sequence, i.status, i.observed_state_hash,
+                            ir.status, ir.observed_state_hash, ir.changed_files_json,
+                            ir.summary, ir.change_summary, ir.completion_recommended,
+                            ir.metadata_json,
+                            vr.status, vr.failure_class, vr.summary, vr.evidence_json,
+                            rr.status, rr.findings_json, rr.finding_details_json, rr.summary,
+                            rr.criterion_results_json, rr.evidence_results_json,
+                            rr.criterion_evidence_refs_json, rr.evidence_evidence_refs_json,
+                            cd.disposition
+                     FROM run_iterations i
+                     LEFT JOIN iteration_results ir ON ir.iteration_id = i.id
+                     LEFT JOIN verification_results vr ON vr.iteration_id = i.id
+                     LEFT JOIN reviewer_results rr ON rr.iteration_id = i.id
+                     LEFT JOIN coordinator_dispositions cd ON cd.iteration_id = i.id
+                     WHERE i.run_id = ?1 ORDER BY i.sequence",
+                )?;
+                let mut rows = statement.query(params![run_id])?;
+                let mut iterations = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let result_status = row.get::<_, Option<String>>(4)?;
+                    let verification_status = row.get::<_, Option<String>>(11)?;
+                    let reviewer_status = row.get::<_, Option<String>>(15)?;
+                    iterations.push(TaskEvidenceIteration {
+                        id: row.get(0)?,
+                        sequence: row.get(1)?,
+                        status: row.get(2)?,
+                        observed_state_hash: row.get(3)?,
+                        result: result_status
+                            .map(|status| {
+                                Ok::<Value, DbError>(json!({
+                                    "status": status,
+                                    "observed_state_hash": row.get::<_, String>(5)?,
+                                    "changed_files": parse_json(&row.get::<_, String>(6)?)?,
+                                    "summary": row.get::<_, String>(7)?,
+                                    "change_summary": row.get::<_, String>(8)?,
+                                    "completion_recommended": row.get::<_, bool>(9)?,
+                                    "metadata": parse_json(&row.get::<_, String>(10)?)?,
+                                }))
+                            })
+                            .transpose()?,
+                        verification: verification_status
+                            .map(|status| {
+                                Ok::<Value, DbError>(json!({
+                                    "status": status,
+                                    "failure_class": row.get::<_, Option<String>>(12)?,
+                                    "summary": row.get::<_, String>(13)?,
+                                    "evidence": parse_json(&row.get::<_, String>(14)?)?,
+                                }))
+                            })
+                            .transpose()?,
+                        reviewer: reviewer_status
+                            .map(|status| {
+                                Ok::<Value, DbError>(json!({
+                                    "status": status,
+                                    "findings": parse_json(&row.get::<_, String>(16)?)?,
+                                    "finding_details": parse_json(&row.get::<_, String>(17)?)?,
+                                    "summary": row.get::<_, String>(18)?,
+                                    "criterion_results": parse_json(&row.get::<_, String>(19)?)?,
+                                    "evidence_results": parse_json(&row.get::<_, String>(20)?)?,
+                                    "criterion_evidence_refs": parse_json(&row.get::<_, String>(21)?)?,
+                                    "evidence_evidence_refs": parse_json(&row.get::<_, String>(22)?)?,
+                                }))
+                            })
+                            .transpose()?,
+                        disposition: row.get(23)?,
+                    });
+                }
+                Ok(iterations)
+            })
+            .map_err(EvidenceServiceError::from)
+    }
+
+    fn load_evidence_items(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<TaskEvidenceItem>, EvidenceServiceError> {
+        self.db
+            .with_connection(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT id, kind, title, status, command, artifact_path,
+                            COALESCE(summary, ''), metadata_json
+                     FROM evidence_items WHERE run_id = ?1 ORDER BY created_at, rowid",
+                )?;
+                let rows = statement.query_map(params![run_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                    ))
+                })?;
+                rows.map(|row| {
+                    let (id, kind, title, status, command, artifact_path, summary, metadata) = row?;
+                    Ok(TaskEvidenceItem {
+                        id,
+                        kind,
+                        title,
+                        status,
+                        command,
+                        artifact_path,
+                        summary,
+                        metadata: serde_json::from_str(&metadata)?,
+                    })
+                })
+                .collect()
+            })
+            .map_err(EvidenceServiceError::from)
+    }
+
+    fn load_acceptance_policy(
+        &self,
+        project_id: &str,
+    ) -> Result<AcceptancePolicyEvidence, EvidenceServiceError> {
+        let policy = acceptance::bundled_policy().map_err(|error| {
+            EvidenceServiceError::Integrity(format!("acceptance policy is invalid: {error}"))
+        })?;
+        let acknowledgement_id = self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT id FROM project_policy_acknowledgements
+                     WHERE project_id = ?1 AND policy_id = ?2
+                       AND policy_version = ?3 AND policy_hash = ?4",
+                    params![
+                        project_id,
+                        policy.policy_id,
+                        policy.version,
+                        policy.content_hash
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(DbError::from)
+        })?;
+        Ok(AcceptancePolicyEvidence {
+            policy_id: policy.policy_id,
+            version: policy.version,
+            content_hash: policy.content_hash,
+            acknowledged: acknowledgement_id.is_some(),
+            acknowledgement_id,
+        })
+    }
+
+    fn completion_integrity(
+        &self,
+        run: Option<&TaskEvidenceRun>,
+        artifacts: &[TaskEvidenceArtifact],
+    ) -> CompletionIntegrity {
+        let Some(run) = run else {
+            return CompletionIntegrity {
+                status: "not_available".to_string(),
+                reason: None,
+            };
+        };
+        if run.status != "passed" {
+            return CompletionIntegrity {
+                status: "not_available".to_string(),
+                reason: None,
+            };
+        }
+        if let Err(error) = self.integrity_check(&RunId::new(&run.id)) {
+            return CompletionIntegrity {
+                status: "invalid".to_string(),
+                reason: Some(error.to_string()),
+            };
+        }
+        let invalid = artifacts
+            .iter()
+            .find(|artifact| artifact.integrity != "valid");
+        CompletionIntegrity {
+            status: if invalid.is_some() {
+                "invalid"
+            } else {
+                "valid"
+            }
+            .to_string(),
+            reason: invalid.map(|artifact| {
+                format!(
+                    "{} artifact has {} integrity",
+                    artifact.kind, artifact.integrity
+                )
+            }),
+        }
     }
 
     pub fn finalize(
@@ -694,6 +1254,339 @@ struct FinalizationInput {
     change_summaries: Vec<(i64, String)>,
     changed_files: Vec<(i64, Vec<String>)>,
     evidence_ids: Vec<String>,
+}
+
+struct TaskEvidenceBase {
+    project_root: PathBuf,
+    project_id: String,
+    task: TaskEvidenceTask,
+    demand: TaskEvidenceDemand,
+    snapshot_id: String,
+    task_context_hash: String,
+    assigned_contract_id: Option<String>,
+    snapshot_status: String,
+    snapshot_hash: String,
+    contract_id: Option<String>,
+    contract_project_id: Option<String>,
+    contract_demand_id: Option<String>,
+    contract_task_id: Option<String>,
+    contract_snapshot_id: Option<String>,
+    contract_snapshot_hash: Option<String>,
+    contract_task_context_hash: Option<String>,
+    contract_status: Option<String>,
+}
+
+fn parse_json(value: &str) -> Result<Value, DbError> {
+    serde_json::from_str(value).map_err(DbError::from)
+}
+
+fn contract_hash_for_database(db: &Database, contract_id: &str) -> Result<String, DbError> {
+    db.with_connection(|connection| contract_hash(connection, contract_id))
+}
+
+fn acceptance_integrity(
+    base: &TaskEvidenceBase,
+    run: Option<&TaskEvidenceRun>,
+    policy: &AcceptancePolicyEvidence,
+    loop_contract_hash: Option<&str>,
+    acceptance: Option<&AcceptanceRecord>,
+    artifacts: &[TaskEvidenceArtifact],
+) -> RecordIntegrity {
+    let Some(record) = acceptance else {
+        return unavailable_record_integrity();
+    };
+    let artifact = inspect_record_artifact(
+        &base.project_root,
+        "acceptance_record",
+        &record.record_path,
+        Some(&record.record_hash),
+    );
+    let manifest_hash = artifacts
+        .iter()
+        .find(|artifact| artifact.kind == "evidence_manifest")
+        .and_then(|artifact| artifact.expected_hash.as_deref());
+    let change_summary_hash = artifact_hash(artifacts, "change_summary");
+    let reviewer_hash = artifact_hash(artifacts, "reviewer");
+    let binding_matches = run.is_some_and(|run| {
+        record.project_id.as_str() == base.project_id
+            && record.demand_id.as_str() == base.demand.id
+            && record.task_id.as_str() == base.task.id
+            && record.run_id.as_str() == run.id
+            && record.policy.policy_id == policy.policy_id
+            && record.policy.version == policy.version
+            && record.policy.content_hash == policy.content_hash
+            && policy.acknowledgement_id.as_deref()
+                == Some(record.policy_acknowledgement_id.as_str())
+            && record.source_snapshot_id.as_str() == run.source_snapshot_id
+            && record.source_snapshot_hash == run.source_snapshot_hash
+            && record.task_context_hash == run.task_context_hash
+            && record.loop_contract_id.as_str() == run.loop_contract_id
+            && loop_contract_hash == Some(record.loop_contract_hash.as_str())
+            && manifest_hash == Some(record.evidence_manifest_hash.as_str())
+            && change_summary_hash == Some(record.change_summary_hash.as_str())
+            && reviewer_hash == Some(record.reviewer_result_hash.as_str())
+    });
+    record_integrity(binding_matches, artifact)
+}
+
+fn knowledge_candidate_integrity(
+    base: &TaskEvidenceBase,
+    run: Option<&TaskEvidenceRun>,
+    acceptance: Option<&AcceptanceRecord>,
+    candidate: Option<&KnowledgeCandidateRecord>,
+) -> RecordIntegrity {
+    let Some(candidate) = candidate else {
+        return unavailable_record_integrity();
+    };
+    let path = candidate
+        .metadata
+        .get("record_path")
+        .and_then(Value::as_str);
+    let hash = candidate
+        .metadata
+        .get("record_hash")
+        .and_then(Value::as_str);
+    let artifact = path
+        .map(|path| inspect_record_artifact(&base.project_root, "knowledge_candidate", path, hash));
+    let binding_matches = run.is_some_and(|run| {
+        acceptance.is_some_and(|acceptance| {
+            acceptance.knowledge_candidate_id.as_ref() == Some(&candidate.id)
+                && candidate.project_id.as_str() == base.project_id
+                && candidate.demand_id.as_ref().map(|id| id.as_str())
+                    == Some(base.demand.id.as_str())
+                && candidate.task_id.as_ref().map(|id| id.as_str()) == Some(base.task.id.as_str())
+                && candidate.metadata.get("run_id").and_then(Value::as_str) == Some(run.id.as_str())
+                && candidate
+                    .metadata
+                    .get("acceptance_id")
+                    .and_then(Value::as_str)
+                    == Some(acceptance.id.as_str())
+        })
+    });
+    record_integrity(
+        binding_matches,
+        artifact
+            .unwrap_or_else(|| invalid_record_artifact("knowledge_candidate", "", "invalid_path")),
+    )
+}
+
+fn record_integrity(binding_matches: bool, artifact: TaskEvidenceArtifact) -> RecordIntegrity {
+    let valid = binding_matches && artifact.integrity == "valid";
+    RecordIntegrity {
+        status: if valid { "valid" } else { "invalid" }.to_string(),
+        reason: (!valid).then(|| {
+            if !binding_matches {
+                "record binding does not match the reviewed evidence chain".to_string()
+            } else {
+                format!("record projection has {} integrity", artifact.integrity)
+            }
+        }),
+        artifact: Some(artifact),
+    }
+}
+
+fn unavailable_record_integrity() -> RecordIntegrity {
+    RecordIntegrity {
+        status: "not_available".to_string(),
+        reason: None,
+        artifact: None,
+    }
+}
+
+fn artifact_hash<'a>(artifacts: &'a [TaskEvidenceArtifact], kind: &str) -> Option<&'a str> {
+    artifacts
+        .iter()
+        .find(|artifact| artifact.kind == kind)
+        .and_then(|artifact| artifact.actual_hash.as_deref())
+}
+
+fn inspect_record_artifact(
+    root: &Path,
+    kind: &str,
+    path: &str,
+    expected_hash: Option<&str>,
+) -> TaskEvidenceArtifact {
+    let inspected = read_allowed_artifact(root, path, expected_hash);
+    TaskEvidenceArtifact {
+        kind: kind.to_string(),
+        path: path.to_string(),
+        expected_hash: expected_hash.map(ToString::to_string),
+        actual_hash: inspected.actual_hash,
+        integrity: inspected.integrity,
+        content: inspected.content,
+        content_truncated: inspected.content_truncated,
+    }
+}
+
+fn invalid_record_artifact(kind: &str, path: &str, integrity: &str) -> TaskEvidenceArtifact {
+    TaskEvidenceArtifact {
+        kind: kind.to_string(),
+        path: path.to_string(),
+        expected_hash: None,
+        actual_hash: None,
+        integrity: integrity.to_string(),
+        content: None,
+        content_truncated: false,
+    }
+}
+
+fn inspect_task_artifacts(root: &Path, items: &[TaskEvidenceItem]) -> Vec<TaskEvidenceArtifact> {
+    let manifest_item = items.iter().find(|item| item.kind == "evidence_manifest");
+    let manifest = manifest_item.and_then(|item| {
+        item.artifact_path
+            .as_deref()
+            .and_then(|path| read_allowed_artifact(root, path, None).content)
+            .and_then(|content| serde_json::from_str::<CompletionManifest>(&content).ok())
+    });
+    let manifest_hash = manifest_item.and_then(|item| {
+        item.metadata
+            .get("manifest_hash")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    });
+    let mut requests = Vec::<(String, String, Option<String>)>::new();
+    if let Some(item) = manifest_item {
+        if let Some(path) = &item.artifact_path {
+            requests.push(("evidence_manifest".to_string(), path.clone(), manifest_hash));
+        }
+    }
+    if let Some(manifest) = manifest {
+        for artifact in manifest.artifacts {
+            requests.push((artifact.kind, artifact.path, Some(artifact.sha256)));
+        }
+    }
+    for item in items {
+        let Some(path) = &item.artifact_path else {
+            continue;
+        };
+        let kind = match item.kind.as_str() {
+            "verification_summary" => "verification",
+            "verification_command" => "test_output",
+            "browser_verification" => "browser_check",
+            "evidence_manifest" => continue,
+            kind => kind,
+        };
+        let duplicate = requests
+            .iter()
+            .any(|(request_kind, request_path, _)| request_kind == kind && request_path == path);
+        if !duplicate {
+            requests.push((kind.to_string(), path.clone(), None));
+        }
+    }
+    requests.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+    requests
+        .into_iter()
+        .map(|(kind, path, expected_hash)| {
+            let inspected = read_allowed_artifact(root, &path, expected_hash.as_deref());
+            TaskEvidenceArtifact {
+                kind,
+                path,
+                expected_hash,
+                actual_hash: inspected.actual_hash,
+                integrity: inspected.integrity,
+                content: inspected.content,
+                content_truncated: inspected.content_truncated,
+            }
+        })
+        .collect()
+}
+
+struct InspectedArtifact {
+    actual_hash: Option<String>,
+    integrity: String,
+    content: Option<String>,
+    content_truncated: bool,
+}
+
+const ARTIFACT_PREVIEW_LIMIT: usize = 256 * 1024;
+
+fn read_allowed_artifact(
+    root: &Path,
+    stored_path: &str,
+    expected_hash: Option<&str>,
+) -> InspectedArtifact {
+    let relative = Path::new(stored_path);
+    if !is_allowed_relative_artifact_path(relative) {
+        return invalid_artifact("invalid_path");
+    }
+    let root = match root.canonicalize() {
+        Ok(root) => root,
+        Err(_) => return invalid_artifact("invalid_path"),
+    };
+    let path = root.join(relative);
+    let canonical = match path.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return invalid_artifact("missing")
+        }
+        Err(_) => return invalid_artifact("invalid_path"),
+    };
+    if !canonical.is_file() || !canonical_is_allowed(&root, &canonical) {
+        return invalid_artifact("invalid_path");
+    }
+    let mut file = match File::open(canonical) {
+        Ok(file) => file,
+        Err(_) => return invalid_artifact("missing"),
+    };
+    let mut hasher = Sha256::new();
+    let mut preview = Vec::with_capacity(ARTIFACT_PREVIEW_LIMIT);
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut total = 0_usize;
+    loop {
+        let read = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(_) => return invalid_artifact("missing"),
+        };
+        hasher.update(&buffer[..read]);
+        total += read;
+        let remaining = ARTIFACT_PREVIEW_LIMIT.saturating_sub(preview.len());
+        preview.extend_from_slice(&buffer[..read.min(remaining)]);
+    }
+    let actual_hash = format!("{:x}", hasher.finalize());
+    let integrity = if expected_hash.is_some_and(|expected| expected != actual_hash) {
+        "hash_mismatch"
+    } else {
+        "valid"
+    };
+    InspectedArtifact {
+        actual_hash: Some(actual_hash),
+        integrity: integrity.to_string(),
+        content: Some(String::from_utf8_lossy(&preview).into_owned()),
+        content_truncated: total > preview.len(),
+    }
+}
+
+fn invalid_artifact(integrity: &str) -> InspectedArtifact {
+    InspectedArtifact {
+        actual_hash: None,
+        integrity: integrity.to_string(),
+        content: None,
+        content_truncated: false,
+    }
+}
+
+fn canonical_is_allowed(root: &Path, canonical: &Path) -> bool {
+    ["evidence", "changes", "acceptance", "knowledge"]
+        .into_iter()
+        .any(|directory| canonical.starts_with(root.join(".ai-dev").join(directory)))
+}
+
+fn is_allowed_relative_artifact_path(path: &Path) -> bool {
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return false;
+    }
+    let mut components = path.components();
+    matches!(components.next(), Some(Component::Normal(value)) if value == ".ai-dev")
+        && matches!(
+            components.next(),
+            Some(Component::Normal(value))
+                if matches!(value.to_str(), Some("evidence" | "changes" | "acceptance" | "knowledge"))
+        )
 }
 
 fn artifact(
