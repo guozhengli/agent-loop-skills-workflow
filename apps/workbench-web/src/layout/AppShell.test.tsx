@@ -1,15 +1,25 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
+  AcceptanceRecord,
   Demand,
   DiscoveryWorkbenchSnapshot,
   LoopContractReview,
+  RunSummary,
   PolicyReference,
   Project,
   SourceOfTruthView,
   SystemLoopPolicy
 } from "../api/client";
+import { evidenceFixture } from "../features/evidence/evidenceTestFixture";
+import { useRunEventStream } from "../features/runs/useRunEventStream";
 import { AppShell, type WorkbenchApi } from "./AppShell";
+
+vi.mock("../features/runs/useRunEventStream", () => ({
+  useRunEventStream: vi.fn()
+}));
+
+const mockedUseRunEventStream = vi.mocked(useRunEventStream);
 
 const policy: SystemLoopPolicy = {
   policy_id: "system.demand-discovery",
@@ -206,11 +216,55 @@ function createApi(overrides: Partial<WorkbenchApi> = {}): WorkbenchApi {
     }),
     listLoopContracts: vi.fn().mockResolvedValue([]),
     confirmLoopContract: vi.fn().mockResolvedValue(createContract()),
+    startTaskRun: vi.fn().mockResolvedValue(runSummary("running")),
+    getRun: vi.fn().mockResolvedValue(runSummary("passed")),
+    cancelRun: vi.fn().mockResolvedValue(runSummary("cancelled")),
+    getTaskEvidence: vi.fn().mockResolvedValue(pendingEvidence()),
+    acknowledgePolicy: vi.fn().mockResolvedValue({
+      id: "acceptance_ack_1",
+      project_id: project.id,
+      policy: {
+        policy_id: "system.acceptance",
+        version: "1.0.0",
+        content_hash: "acceptance-hash"
+      }
+    }),
+    recordAcceptance: vi.fn().mockResolvedValue(acceptanceRecord("accepted")),
+    recordKnowledgeFeedback: vi.fn().mockResolvedValue({
+      candidate: {
+        id: "knowledge_1",
+        project_id: project.id,
+        demand_id: demand.id,
+        task_id: "task_1",
+        title: "Accepted learning",
+        body: "Reusable guidance",
+        status: "trusted",
+        source_kind: "acceptance",
+        usage_count: 0,
+        metadata: {},
+        created_at: "2026-07-13 10:03:00"
+      },
+      feedback: {
+        id: "feedback_1",
+        knowledge_candidate_id: "knowledge_1",
+        value: 1,
+        note: null,
+        created_at: "2026-07-13 10:04:00"
+      }
+    }),
     ...overrides
   };
 }
 
 describe("AppShell", () => {
+  beforeEach(() => {
+    mockedUseRunEventStream.mockReturnValue({
+      events: [],
+      cursor: 0,
+      status: "idle",
+      error: null
+    });
+  });
   it("registers the first local project from the empty workbench", async () => {
     const api = createApi();
     render(<AppShell api={api} />);
@@ -486,4 +540,240 @@ describe("AppShell", () => {
     });
     expect(screen.queryByRole("heading", { name: secondDemand.title })).not.toBeInTheDocument();
   });
+
+  it("starts a confirmed task through the backend and switches to the run workspace", async () => {
+    const completed = completedSnapshot();
+    const contract = confirmedContract();
+    const api = createApi({
+      listProjects: vi.fn().mockResolvedValue([project]),
+      getPolicyAcknowledgementStatus: acknowledgedDiscoveryPolicy(),
+      listDemands: vi.fn().mockResolvedValue([{ ...demand, status: "planned" }]),
+      getLatestDiscovery: vi.fn().mockResolvedValue(completed),
+      listLoopContracts: vi.fn().mockResolvedValue([contract])
+    });
+    render(<AppShell api={api} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Run task" }));
+
+    await waitFor(() => expect(api.startTaskRun).toHaveBeenCalledWith("task_1"));
+    expect(await screen.findByText("Codex-backed task loop")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel run" })).toBeInTheDocument();
+    expect(screen.queryByText(/coordinator is not connected/i)).not.toBeInTheDocument();
+  });
+
+  it("restores the latest passed run and exposes the Evidence inspector after reload", async () => {
+    const restored = evidenceFixture();
+    const api = executionShellApi({
+      getTaskEvidence: vi.fn().mockResolvedValue(restored),
+      getRun: vi.fn().mockResolvedValue(runSummary("passed"))
+    });
+    render(<AppShell api={api} />);
+
+    expect(await screen.findByText("Run passed")).toBeInTheDocument();
+    const sidebar = within(screen.getByRole("complementary", { name: "Projects" }));
+    expect(await sidebar.findByText("awaiting_acceptance")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Evidence" }));
+
+    expect(screen.getByText("Binding integrity")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Accept" })).toBeInTheDocument();
+    expect(mockedUseRunEventStream).toHaveBeenCalledWith("run_1", expect.any(Object));
+  });
+
+  it("restores an immutable acceptance record after reload", async () => {
+    const restored = evidenceFixture();
+    restored.acceptance = acceptanceRecord("accepted");
+    restored.acceptance_integrity = { status: "valid", reason: null, artifact: null };
+    const api = executionShellApi({ getTaskEvidence: vi.fn().mockResolvedValue(restored) });
+    render(<AppShell api={api} />);
+
+    await screen.findByText("Run passed");
+    fireEvent.click(screen.getByRole("button", { name: "Evidence" }));
+
+    expect(screen.getByRole("region", { name: "Acceptance record" })).toHaveTextContent("accepted");
+    expect(screen.queryByRole("button", { name: "Accept" })).not.toBeInTheDocument();
+  });
+
+  it("records Request changes without starting another task run", async () => {
+    const restored = evidenceFixture();
+    const changed = acceptanceRecord("change_requested", "Tighten the edge case");
+    const refreshed = {
+      ...restored,
+      task: { ...restored.task, status: "change_requested" },
+      demand: { ...restored.demand, status: "change_requested" },
+      acceptance: changed
+    };
+    const getTaskEvidence = vi
+      .fn()
+      .mockResolvedValueOnce(restored)
+      .mockResolvedValueOnce(restored)
+      .mockResolvedValueOnce(refreshed);
+    const api = executionShellApi({
+      getTaskEvidence,
+      recordAcceptance: vi.fn().mockResolvedValue(changed)
+    });
+    render(<AppShell api={api} />);
+
+    await screen.findByText("Run passed");
+    fireEvent.click(screen.getByRole("button", { name: "Evidence" }));
+    fireEvent.click(screen.getByRole("button", { name: "Request changes" }));
+    fireEvent.change(screen.getByLabelText("Change request reason"), {
+      target: { value: "Tighten the edge case" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Submit change request" }));
+
+    await waitFor(() => expect(api.recordAcceptance).toHaveBeenCalledWith(
+      "run_1",
+      "change_requested",
+      "Tighten the edge case"
+    ));
+    expect(api.startTaskRun).not.toHaveBeenCalled();
+    expect(await screen.findByText("Tighten the edge case")).toBeInTheDocument();
+    expect(document.querySelector(".topbar-authority")).toHaveTextContent("Change requested");
+    const sidebar = within(screen.getByRole("complementary", { name: "Projects" }));
+    expect(sidebar.getByText("change_requested")).toBeInTheDocument();
+    expect(sidebar.getByText("Execution locked")).toBeInTheDocument();
+    expect(sidebar.getByText("New confirmed task loop required")).toBeInTheDocument();
+  });
+
+  it("unbinds the active run stream when another demand is selected", async () => {
+    const secondDemand = { ...demand, id: "demand_2", title: "Second demand", status: "planned" };
+    const secondSnapshot = {
+      ...completedSnapshot(),
+      demand: secondDemand,
+      session: { ...completedSnapshot().session, demand_id: secondDemand.id }
+    };
+    const secondContract = { ...confirmedContract(), id: "contract_2", task_id: "task_2" };
+    const api = createApi({
+      listProjects: vi.fn().mockResolvedValue([project]),
+      getPolicyAcknowledgementStatus: acknowledgedDiscoveryPolicy(),
+      listDemands: vi.fn().mockResolvedValue([secondDemand, { ...demand, status: "planned" }]),
+      getLatestDiscovery: vi.fn().mockImplementation((id: string) =>
+        Promise.resolve(id === secondDemand.id ? secondSnapshot : completedSnapshot())
+      ),
+      listLoopContracts: vi.fn().mockImplementation((id: string) =>
+        Promise.resolve(id === secondDemand.id ? [secondContract] : [confirmedContract()])
+      ),
+      getTaskEvidence: vi.fn().mockImplementation((taskId: string) =>
+        Promise.resolve(taskId === "task_1" ? evidenceFixture() : pendingEvidence("task_2"))
+      )
+    });
+    render(<AppShell api={api} />);
+
+    await screen.findByText("Run passed");
+    fireEvent.click(screen.getByRole("button", { name: /Second demand/ }));
+
+    await waitFor(() => expect(api.getTaskEvidence).toHaveBeenCalledWith("task_2"));
+    await waitFor(() => {
+      const lastCall = mockedUseRunEventStream.mock.calls.at(-1);
+      expect(lastCall?.[0]).toBeNull();
+    });
+    expect(screen.queryByText("Run passed")).not.toBeInTheDocument();
+  });
+
+  it("keeps the run workspace before inspector content in mobile DOM order", async () => {
+    const api = executionShellApi();
+    render(<AppShell api={api} />);
+
+    const runWorkspace = (await screen.findByText("Run passed")).closest(".workspace");
+    const inspector = screen.getByRole("complementary", { name: "Source and evidence" });
+    expect(runWorkspace).not.toBeNull();
+    expect(runWorkspace!.compareDocumentPosition(inspector) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
 });
+
+function acknowledgedDiscoveryPolicy() {
+  return vi.fn().mockResolvedValue({
+    acknowledged: true,
+    policy,
+    acknowledgement: { id: "policy_ack_1", project_id: project.id, policy }
+  });
+}
+
+function completedSnapshot() {
+  const snapshot = createSnapshot();
+  snapshot.session.status = "completed";
+  return snapshot;
+}
+
+function confirmedContract() {
+  return {
+    ...createContract(),
+    status: "confirmed" as const,
+    execution_authorized: true
+  };
+}
+
+function executionShellApi(overrides: Partial<WorkbenchApi> = {}) {
+  return createApi({
+    listProjects: vi.fn().mockResolvedValue([project]),
+    getPolicyAcknowledgementStatus: acknowledgedDiscoveryPolicy(),
+    listDemands: vi.fn().mockResolvedValue([{ ...demand, status: "planned" }]),
+    getLatestDiscovery: vi.fn().mockResolvedValue(completedSnapshot()),
+    listLoopContracts: vi.fn().mockResolvedValue([confirmedContract()]),
+    getTaskEvidence: vi.fn().mockResolvedValue(evidenceFixture()),
+    getRun: vi.fn().mockResolvedValue(runSummary("passed")),
+    ...overrides
+  });
+}
+
+function pendingEvidence(taskId = "task_1") {
+  const evidence = evidenceFixture();
+  evidence.task = { ...evidence.task, id: taskId, status: "ready" };
+  evidence.demand.status = "planned";
+  evidence.run = null;
+  evidence.completion_integrity = { status: "not_available", reason: null };
+  evidence.iterations = [];
+  evidence.evidence_items = [];
+  evidence.artifacts = [];
+  return evidence;
+}
+
+function runSummary(status: RunSummary["status"]): RunSummary {
+  return {
+    id: "run_1",
+    task_id: "task_1",
+    demand_id: demand.id,
+    project_id: project.id,
+    loop_contract_id: "contract_1",
+    source_snapshot_id: "snapshot_1",
+    source_snapshot_hash: "snapshot-hash",
+    task_context_hash: "task-context-hash",
+    adapter_kind: "codex_cli",
+    status,
+    stage: status === "passed" ? "run_passed" : "execution_started",
+    attempt: 1,
+    cancellation_requested_at: null,
+    started_at: "2026-07-13 10:00:00",
+    finished_at: status === "running" ? null : "2026-07-13 10:01:00",
+    stop_reason: null
+  };
+}
+
+function acceptanceRecord(
+  decision: AcceptanceRecord["decision"],
+  reason: string | null = null
+): AcceptanceRecord {
+  return {
+    id: "acceptance_1",
+    project_id: project.id,
+    demand_id: demand.id,
+    task_id: "task_1",
+    run_id: "run_1",
+    policy: { policy_id: "system.acceptance", version: "1.0.0", content_hash: "acceptance-hash" },
+    policy_acknowledgement_id: "acceptance_ack_1",
+    decision,
+    reason,
+    source_snapshot_id: "snapshot_1",
+    source_snapshot_hash: "snapshot-hash",
+    task_context_hash: "task-context-hash",
+    loop_contract_id: "contract_1",
+    loop_contract_hash: "contract-hash",
+    evidence_manifest_hash: "manifest-hash",
+    change_summary_hash: "change-hash",
+    reviewer_result_hash: "reviewer-hash",
+    knowledge_candidate_id: decision === "accepted" ? "knowledge_1" : null,
+    record_path: ".ai-dev/acceptance/demand_1/acceptance_1.md",
+    record_hash: "record-hash",
+    created_at: "2026-07-13 10:02:00"
+  };
+}

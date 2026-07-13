@@ -30,8 +30,27 @@ describe("AcceptanceBar", () => {
     const evidence = evidenceFixture();
     const refreshed = evidenceFixture();
     const accepted = acceptanceRecord("accepted");
+    const projected = {
+      ...refreshed,
+      acceptance: accepted,
+      knowledge_candidate: {
+        id: "knowledge_1",
+        project_id: "project_1",
+        demand_id: "demand_1",
+        task_id: "task_1",
+        title: "Accepted learning",
+        body: "The backend-generated candidate",
+        status: "suggested",
+        source_kind: "acceptance",
+        usage_count: 0,
+        metadata: {},
+        created_at: "2026-07-13 10:02:00"
+      }
+    } satisfies TaskEvidence;
     const actions = acceptanceActions({
-      getTaskEvidence: vi.fn().mockResolvedValue(refreshed),
+      getTaskEvidence: vi.fn()
+        .mockResolvedValueOnce(refreshed)
+        .mockResolvedValueOnce(projected),
       recordAcceptance: vi.fn().mockResolvedValue(accepted)
     });
     const onEvidenceChange = vi.fn();
@@ -39,9 +58,9 @@ describe("AcceptanceBar", () => {
     render(<AcceptanceBar projectId="project_1" evidence={evidence} actions={actions} onEvidenceChange={onEvidenceChange} />);
     fireEvent.click(screen.getByRole("button", { name: "Accept" }));
 
-    await waitFor(() => expect(actions.getTaskEvidence).toHaveBeenCalledWith("task_1"));
+    await waitFor(() => expect(actions.getTaskEvidence).toHaveBeenCalledTimes(2));
     expect(actions.recordAcceptance).toHaveBeenCalledWith("run_1", "accepted", undefined);
-    expect(onEvidenceChange).toHaveBeenCalledWith({ ...refreshed, acceptance: accepted });
+    expect(onEvidenceChange).toHaveBeenCalledWith(projected);
   });
 
   it("posts acceptance against the refreshed latest passed run", async () => {

@@ -189,6 +189,13 @@ export function useTaskExecution(taskId: string | null, api: TaskExecutionApi = 
     }
   }, [api, refresh, run, taskId]);
 
+  const updateEvidence = useCallback((nextEvidence: TaskEvidence) => {
+    if (!taskId || taskSelectionRef.current.taskId !== taskId || nextEvidence.task.id !== taskId) {
+      return;
+    }
+    setEvidence(nextEvidence);
+  }, [taskId]);
+
   return {
     run,
     evidence,
@@ -200,7 +207,8 @@ export function useTaskExecution(taskId: string | null, api: TaskExecutionApi = 
     error: error ?? stream.error,
     start,
     cancel,
-    refresh
+    refresh,
+    updateEvidence
   };
 }
 

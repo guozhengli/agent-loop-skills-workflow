@@ -78,6 +78,14 @@ impl AppState {
     }
 
     pub fn authorize_browser_command(&self, headers: &HeaderMap) -> Result<(), AppError> {
+        self.authorize_browser_session(headers)?;
+        if headers.get(header::ORIGIN) != Some(&self.web_origin) {
+            return Err(AppError::Forbidden);
+        }
+        Ok(())
+    }
+
+    pub fn authorize_browser_session(&self, headers: &HeaderMap) -> Result<(), AppError> {
         let token = headers
             .get("x-workbench-token")
             .and_then(|value| value.to_str().ok());
@@ -85,7 +93,7 @@ impl AppState {
             return Err(AppError::Unauthorized);
         }
         let origin = headers.get(header::ORIGIN);
-        if origin != Some(&self.web_origin) {
+        if origin.is_some_and(|origin| origin != self.web_origin) {
             return Err(AppError::Forbidden);
         }
         Ok(())

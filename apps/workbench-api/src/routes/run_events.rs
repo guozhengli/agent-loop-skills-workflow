@@ -32,7 +32,7 @@ async fn stream_run_events(
     Query(query): Query<StreamQuery>,
     headers: HeaderMap,
 ) -> Result<Sse<impl futures_core::Stream<Item = Result<Event, Infallible>>>, AppError> {
-    state.authorize_browser_command(&headers)?;
+    state.authorize_browser_session(&headers)?;
     let run_id = RunId::new(run_id);
     crate::routes::runs::load_summary(&state, &run_id)?;
     let (sender, receiver) = mpsc::channel(32);

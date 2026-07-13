@@ -1,7 +1,9 @@
-import { AlertTriangle, LoaderCircle, LockKeyhole } from "lucide-react";
+import { AlertTriangle, Check, LoaderCircle, LockKeyhole } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   acknowledgeDiscoveryPolicy,
+  acknowledgePolicy,
+  cancelRun,
   confirmDiscoveryCheckpoint,
   confirmLoopContract,
   createDemand,
@@ -11,10 +13,15 @@ import {
   getDiscoveryPolicy,
   getLatestDiscovery,
   getPolicyAcknowledgementStatus,
+  getRun,
   getSourceOfTruth,
+  getTaskEvidence,
   listDemands,
   listLoopContracts,
   listProjects,
+  recordAcceptance,
+  recordKnowledgeFeedback,
+  startTaskRun,
   type Demand,
   type DiscoveryWorkbenchSnapshot,
   type LoopContractReview,
@@ -23,17 +30,21 @@ import {
   type Project,
   type SourceOfTruthView,
   type SystemLoopPolicy,
+  type TaskEvidence,
   WorkbenchApiError
 } from "../api/client";
+import { type AcceptanceActions } from "../features/acceptance/AcceptanceBar";
 import { DemandComposer } from "../features/demands/DemandComposer";
 import { LoopContractReview as LoopContractReviewPage } from "../features/contracts/LoopContractReview";
 import { DiscoveryBoard } from "../features/discovery/DiscoveryBoard";
 import { PolicyGate } from "../features/policy/PolicyGate";
 import { ProjectRegistration } from "../features/projects/ProjectRegistration";
+import { RunWorkspace } from "../features/runs/RunWorkspace";
+import { useTaskExecution, type TaskExecutionApi } from "../features/runs/useTaskExecution";
 import { InspectorPanel } from "./InspectorPanel";
-import { ProjectSidebar } from "./ProjectSidebar";
+import { ProjectSidebar, type ExecutionAuthorityView } from "./ProjectSidebar";
 
-export interface WorkbenchApi {
+export interface WorkbenchApi extends TaskExecutionApi, AcceptanceActions {
   listProjects: typeof listProjects;
   createProject: typeof createProject;
   getDiscoveryPolicy: typeof getDiscoveryPolicy;
@@ -48,6 +59,7 @@ export interface WorkbenchApi {
   freezeSourceOfTruth: typeof freezeSourceOfTruth;
   listLoopContracts: typeof listLoopContracts;
   confirmLoopContract: typeof confirmLoopContract;
+  recordKnowledgeFeedback: typeof recordKnowledgeFeedback;
 }
 
 const defaultApi: WorkbenchApi = {
@@ -64,7 +76,14 @@ const defaultApi: WorkbenchApi = {
   confirmDiscoveryCheckpoint,
   freezeSourceOfTruth,
   listLoopContracts,
-  confirmLoopContract
+  confirmLoopContract,
+  startTaskRun,
+  getRun,
+  cancelRun,
+  getTaskEvidence,
+  acknowledgePolicy,
+  recordAcceptance,
+  recordKnowledgeFeedback
 };
 
 export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
@@ -77,6 +96,8 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
   const [snapshot, setSnapshot] = useState<DiscoveryWorkbenchSnapshot | null>(null);
   const [sourceOfTruth, setSourceOfTruth] = useState<SourceOfTruthView | null>(null);
   const [contracts, setContracts] = useState<LoopContractReview[]>([]);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [pendingRunTaskId, setPendingRunTaskId] = useState<string | null>(null);
   const [pendingDiscoveryDemand, setPendingDiscoveryDemand] = useState<Demand | null>(null);
   const [showProjectRegistration, setShowProjectRegistration] = useState(false);
   const [booting, setBooting] = useState(true);
@@ -93,6 +114,33 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
     () => demands.find((demand) => demand.id === selectedDemandId) ?? snapshot?.demand ?? null,
     [demands, selectedDemandId, snapshot]
   );
+  const authorizedTaskId = useMemo(
+    () => contracts.find((contract) => contract.execution_authorized)?.task_id ?? null,
+    [contracts]
+  );
+  const activeTaskId = selectedTaskId && contracts.some((contract) => contract.task_id === selectedTaskId)
+    ? selectedTaskId
+    : authorizedTaskId;
+  const activeContract = contracts.find((contract) => contract.task_id === activeTaskId) ?? null;
+  const execution = useTaskExecution(activeTaskId, api);
+  const executionAuthority = authorityView(contracts, execution.evidence);
+
+  useEffect(() => {
+    const evidence = execution.evidence;
+    if (!evidence) return;
+    setDemands((current) => {
+      let changed = false;
+      const next = current.map((demand) => {
+        if (
+          demand.id !== evidence.demand.id ||
+          demand.status === evidence.demand.status
+        ) return demand;
+        changed = true;
+        return { ...demand, status: evidence.demand.status };
+      });
+      return changed ? next : current;
+    });
+  }, [execution.evidence]);
 
   useEffect(() => {
     let active = true;
@@ -120,6 +168,8 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
       setSnapshot(null);
       setSourceOfTruth(null);
       setContracts([]);
+      setSelectedTaskId(null);
+      setPendingRunTaskId(null);
       setPendingDiscoveryDemand(null);
       return;
     }
@@ -133,6 +183,8 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
     setSnapshot(null);
     setSourceOfTruth(null);
     setContracts([]);
+    setSelectedTaskId(null);
+    setPendingRunTaskId(null);
     setPendingDiscoveryDemand(null);
     Promise.all([
       api.getPolicyAcknowledgementStatus(selectedProjectId),
@@ -248,6 +300,8 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
     setSnapshot(null);
     setSourceOfTruth(null);
     setContracts([]);
+    setSelectedTaskId(null);
+    setPendingRunTaskId(null);
     try {
       await refreshDemandContext(demandId);
     } catch (reason) {
@@ -318,8 +372,36 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
     }
   }
 
-  function handleRunTask() {
-    setError("The task execution coordinator is not connected yet. Task 12 will wire this confirmed contract to a guarded run.");
+  function handleRunTask(taskId: string) {
+    setError(null);
+    setSelectedTaskId(taskId);
+    if (activeTaskId === taskId && !execution.loading) {
+      void execution.start();
+    } else {
+      setPendingRunTaskId(taskId);
+    }
+  }
+
+  useEffect(() => {
+    if (!pendingRunTaskId || activeTaskId !== pendingRunTaskId || execution.loading) return;
+    setPendingRunTaskId(null);
+    void execution.start();
+  }, [activeTaskId, execution.loading, execution.start, pendingRunTaskId]);
+
+  async function handleKnowledgeFeedback(candidateId: string, value: -1 | 1, note?: string) {
+    const result = await api.recordKnowledgeFeedback(candidateId, value, note);
+    if (execution.evidence?.knowledge_candidate?.id === candidateId) {
+      execution.updateEvidence({
+        ...execution.evidence,
+        knowledge_candidate: result.candidate,
+        feedback: result.feedback
+      });
+    }
+    return result;
+  }
+
+  function handleEvidenceChange(nextEvidence: TaskEvidence) {
+    execution.updateEvidence(nextEvidence);
   }
 
   const workspaceContent = (() => {
@@ -333,6 +415,22 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
           policy={policy}
           submitting={submitting}
           onAcknowledge={handleAcknowledgePolicy}
+        />
+      );
+    }
+    if (activeContract && execution.run) {
+      return (
+        <RunWorkspace
+          contract={activeContract}
+          run={execution.run}
+          evidence={execution.evidence}
+          events={execution.events}
+          streamStatus={execution.streamStatus}
+          starting={execution.starting}
+          cancelling={execution.cancelling}
+          error={execution.error}
+          onStart={() => void execution.start()}
+          onCancel={() => void execution.cancel()}
         />
       );
     }
@@ -390,9 +488,11 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
           <span className="breadcrumb-separator">/</span>
           <strong>{snapshot?.demand.title ?? selectedDemand?.title ?? "Demand Discovery"}</strong>
         </div>
-        <div className="topbar-authority">
-          <LockKeyhole size={14} aria-hidden="true" />
-          {contracts.some((contract) => contract.execution_authorized) ? "Contract confirmed" : "Planning only"}
+        <div className={`topbar-authority ${executionAuthority.state}`}>
+          {executionAuthority.state === "accepted"
+            ? <Check size={14} aria-hidden="true" />
+            : <LockKeyhole size={14} aria-hidden="true" />}
+          {executionAuthority.topbarLabel}
         </div>
       </header>
 
@@ -408,7 +508,7 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
           }}
           onSelectDemand={handleSelectDemand}
           onCreateProject={() => setShowProjectRegistration(true)}
-          executionAuthorized={contracts.some((contract) => contract.execution_authorized)}
+          executionAuthority={executionAuthority}
         />
         <main className="workspace" aria-label="Active demand workspace">
           {error && (
@@ -426,10 +526,58 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
           snapshot={snapshot}
           sourceOfTruth={sourceOfTruth}
           contracts={contracts}
+          evidence={execution.evidence}
+          executionAuthority={executionAuthority}
+          acceptanceActions={api}
+          onEvidenceChange={handleEvidenceChange}
+          onKnowledgeFeedback={handleKnowledgeFeedback}
         />
       </div>
     </div>
   );
+}
+
+function authorityView(
+  contracts: LoopContractReview[],
+  evidence: TaskEvidence | null
+): ExecutionAuthorityView {
+  if (
+    evidence?.acceptance?.decision === "change_requested" ||
+    evidence?.task.status === "change_requested" ||
+    evidence?.demand.status === "change_requested"
+  ) {
+    return {
+      state: "change_requested",
+      topbarLabel: "Change requested",
+      sidebarLabel: "Execution locked",
+      detail: "New confirmed task loop required"
+    };
+  }
+  if (
+    evidence?.acceptance?.decision === "accepted" ||
+    evidence?.demand.status === "accepted"
+  ) {
+    return {
+      state: "accepted",
+      topbarLabel: "Task accepted",
+      sidebarLabel: "Task accepted",
+      detail: "Task loop closed"
+    };
+  }
+  if (contracts.some((contract) => contract.execution_authorized)) {
+    return {
+      state: "authorized",
+      topbarLabel: "Contract confirmed",
+      sidebarLabel: "Contract confirmed",
+      detail: "Coordinator is next gate"
+    };
+  }
+  return {
+    state: "locked",
+    topbarLabel: "Planning only",
+    sidebarLabel: "Execution locked",
+    detail: "Confirmed Task Contract required"
+  };
 }
 
 function LoadingWorkspace() {

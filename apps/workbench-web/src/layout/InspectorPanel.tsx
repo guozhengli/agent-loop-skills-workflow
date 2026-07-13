@@ -5,10 +5,16 @@ import type {
   PolicyAcknowledgementStatus,
   Project,
   SourceOfTruthView,
-  SystemLoopPolicy
+  SystemLoopPolicy,
+  TaskEvidence,
+  KnowledgeFeedbackResult
 } from "../api/client";
 import { useState } from "react";
+import { AcceptanceBar, type AcceptanceActions } from "../features/acceptance/AcceptanceBar";
+import { EvidenceInspector } from "../features/evidence/EvidenceInspector";
+import { KnowledgeCandidateCard } from "../features/knowledge/KnowledgeCandidateCard";
 import { SourceOfTruthPanel } from "../features/source-of-truth/SourceOfTruthPanel";
+import type { ExecutionAuthorityView } from "./ProjectSidebar";
 
 interface Props {
   project: Project | null;
@@ -17,6 +23,15 @@ interface Props {
   snapshot: DiscoveryWorkbenchSnapshot | null;
   sourceOfTruth: SourceOfTruthView | null;
   contracts: LoopContractReview[];
+  evidence: TaskEvidence | null;
+  executionAuthority: ExecutionAuthorityView;
+  acceptanceActions: AcceptanceActions;
+  onEvidenceChange: (evidence: TaskEvidence) => void;
+  onKnowledgeFeedback: (
+    candidateId: string,
+    value: -1 | 1,
+    note?: string
+  ) => Promise<KnowledgeFeedbackResult>;
 }
 
 const gateLabels: Record<string, string> = {
@@ -38,8 +53,20 @@ const confirmationLabels: Record<string, string> = {
   delivery_plan_confirmation: "Delivery plan confirmation"
 };
 
-export function InspectorPanel({ project, policy, policyStatus, snapshot, sourceOfTruth, contracts }: Props) {
-  const [activeTab, setActiveTab] = useState<"readiness" | "source" | "contract">("readiness");
+export function InspectorPanel({
+  project,
+  policy,
+  policyStatus,
+  snapshot,
+  sourceOfTruth,
+  contracts,
+  evidence,
+  executionAuthority,
+  acceptanceActions,
+  onEvidenceChange,
+  onKnowledgeFeedback
+}: Props) {
+  const [activeTab, setActiveTab] = useState<"readiness" | "source" | "contract" | "evidence">("readiness");
   const passedGates = snapshot?.readiness_gates.filter((gate) => gate.passed).length ?? 0;
   return (
     <aside className="inspector-panel" aria-label="Source and evidence">
@@ -47,8 +74,32 @@ export function InspectorPanel({ project, policy, policyStatus, snapshot, source
         <button className={activeTab === "readiness" ? "active" : ""} type="button" onClick={() => setActiveTab("readiness")}>Readiness</button>
         <button className={activeTab === "source" ? "active" : ""} type="button" onClick={() => setActiveTab("source")}>Source</button>
         <button className={activeTab === "contract" ? "active" : ""} type="button" onClick={() => setActiveTab("contract")}>Contract</button>
+        <button className={activeTab === "evidence" ? "active" : ""} type="button" onClick={() => setActiveTab("evidence")}>Evidence</button>
       </div>
       <div className="inspector-content">
+        {activeTab === "evidence" && (
+          evidence && project
+            ? (
+              <div className="evidence-inspector-stack">
+                <EvidenceInspector evidence={evidence} />
+                <AcceptanceBar
+                  projectId={project.id}
+                  evidence={evidence}
+                  actions={acceptanceActions}
+                  onEvidenceChange={onEvidenceChange}
+                />
+                {evidence.knowledge_candidate && (
+                  <KnowledgeCandidateCard
+                    candidate={evidence.knowledge_candidate}
+                    feedback={evidence.feedback}
+                    onFeedback={onKnowledgeFeedback}
+                  />
+                )}
+              </div>
+            )
+            : <p className="inspector-empty">Evidence becomes available when a confirmed task is selected.</p>
+        )}
+
         {activeTab === "source" && (
           sourceOfTruth
             ? <SourceOfTruthPanel source={sourceOfTruth} />
@@ -117,9 +168,9 @@ export function InspectorPanel({ project, policy, policyStatus, snapshot, source
           </p>
         </section>
 
-        <div className="execution-lock">
-          <strong><LockKeyhole size={14} aria-hidden="true" /> {contracts.some((contract) => contract.execution_authorized) ? "Contract confirmed" : "Execution locked"}</strong>
-          <p>{contracts.some((contract) => contract.execution_authorized) ? "A task contract is confirmed. The guarded coordinator is the next runtime gate." : "Discovery may write planning artifacts only. No task runner or project command is available here."}</p>
+        <div className={`execution-lock ${executionAuthority.state}`}>
+          <strong><LockKeyhole size={14} aria-hidden="true" /> {executionAuthority.sidebarLabel}</strong>
+          <p>{executionAuthority.detail}</p>
         </div>
           </>
         )}

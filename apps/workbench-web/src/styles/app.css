@@ -63,6 +63,10 @@ button {
   align-items: center;
 }
 
+.topbar-authority.accepted {
+  color: var(--color-green);
+}
+
 .topbar-brand {
   gap: 9px;
   padding: 0 14px;
@@ -296,13 +300,15 @@ button {
   color: var(--color-amber);
 }
 
-.permission-chip.authorized {
+.permission-chip.authorized,
+.permission-chip.accepted {
   border-color: #315b49;
   background: var(--color-green-bg);
   color: var(--color-green);
 }
 
-.permission-chip.authorized small {
+.permission-chip.authorized small,
+.permission-chip.accepted small {
   color: #9ac9b4;
 }
 
@@ -831,7 +837,7 @@ button {
   display: grid;
   height: 43px;
   flex: 0 0 auto;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px;
   padding: 5px;
   border-bottom: 1px solid var(--color-border-soft);
@@ -1478,6 +1484,19 @@ button {
   color: #c9b98f;
   font-size: 10px;
   line-height: 1.45;
+}
+
+.execution-lock.accepted {
+  border-color: #315b49;
+  background: var(--color-green-bg);
+}
+
+.execution-lock.accepted strong {
+  color: var(--color-green);
+}
+
+.execution-lock.accepted p {
+  color: #9ac9b4;
 }
 
 @media (max-width: 1120px) {

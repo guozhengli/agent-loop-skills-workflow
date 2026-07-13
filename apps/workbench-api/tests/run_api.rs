@@ -347,7 +347,7 @@ async fn assert_phase_cancellation(phase: WaitingPhase) {
 }
 
 #[tokio::test]
-async fn sse_requires_browser_command_auth_resumes_after_cursor_and_closes_at_terminal() {
+async fn sse_requires_browser_session_auth_resumes_after_cursor_and_closes_at_terminal() {
     let fixture = RunApiFixture::new(Arc::new(SuccessfulFactory));
     let started = fixture
         .request(
@@ -377,6 +377,21 @@ async fn sse_requires_browser_command_auth_resumes_after_cursor_and_closes_at_te
         )
         .await;
     assert_eq!(wrong_origin.status, StatusCode::FORBIDDEN);
+
+    let proxied_same_origin = fixture
+        .raw_request(
+            Method::GET,
+            &format!("/api/runs/{run_id}/events/stream"),
+            None,
+            Some(TOKEN),
+        )
+        .await;
+    assert_eq!(proxied_same_origin.status, StatusCode::OK);
+    assert!(proxied_same_origin
+        .body
+        .as_str()
+        .unwrap()
+        .contains("event: run_passed"));
 
     let connection = fixture.connection();
     let cursor: i64 = connection

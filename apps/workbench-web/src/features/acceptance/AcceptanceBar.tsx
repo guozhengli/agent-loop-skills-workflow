@@ -132,9 +132,11 @@ export function AcceptanceBar({ projectId, evidence, actions = defaultActions, o
       }
       if (!acceptanceReady(refreshed)) throw new Error("Evidence changed; acceptance is locked.");
       const trimmedReason = decision === "change_requested" ? reason.trim() : undefined;
-      const record = await actions.recordAcceptance(refreshed.run!.id, decision, trimmedReason);
+      await actions.recordAcceptance(refreshed.run!.id, decision, trimmedReason);
       if (!isCurrentView(viewRef.current, selection)) return;
-      onEvidenceChange({ ...refreshed, acceptance: record });
+      const projected = await actions.getTaskEvidence(evidence.task.id);
+      if (!isCurrentView(viewRef.current, selection)) return;
+      onEvidenceChange(projected);
     } catch (cause) {
       if (isCurrentView(viewRef.current, selection)) setError(errorMessage(cause));
     } finally {

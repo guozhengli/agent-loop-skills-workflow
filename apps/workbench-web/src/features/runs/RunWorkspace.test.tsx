@@ -708,6 +708,26 @@ describe("useTaskExecution", () => {
     await waitFor(() => expect(result.current.run?.status).toBe("passed"));
     expect(result.current.evidence?.run?.status).toBe("passed");
   });
+
+  it("updates evidence only for the currently selected task", async () => {
+    const api = executionApi({
+      getTaskEvidence: vi.fn().mockResolvedValue(evidence("running")),
+      getRun: vi.fn().mockResolvedValue(run("running"))
+    });
+    const { result, rerender } = renderHook(
+      ({ taskId }) => useTaskExecution(taskId, api),
+      { initialProps: { taskId: "task_1" } }
+    );
+    await waitFor(() => expect(result.current.evidence?.task.id).toBe("task_1"));
+    const accepted = evidence("passed");
+
+    act(() => result.current.updateEvidence(accepted));
+    expect(result.current.evidence).toEqual(accepted);
+
+    rerender({ taskId: "task_2" });
+    act(() => result.current.updateEvidence(accepted));
+    expect(result.current.evidence).toBeNull();
+  });
 });
 
 function withinStageLabels(stages: HTMLElement) {

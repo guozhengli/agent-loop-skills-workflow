@@ -9,7 +9,14 @@ interface Props {
   onSelectProject: (projectId: string) => void;
   onSelectDemand: (demandId: string) => void;
   onCreateProject: () => void;
-  executionAuthorized: boolean;
+  executionAuthority: ExecutionAuthorityView;
+}
+
+export interface ExecutionAuthorityView {
+  state: "locked" | "authorized" | "accepted" | "change_requested";
+  topbarLabel: string;
+  sidebarLabel: string;
+  detail: string;
 }
 
 export function ProjectSidebar({
@@ -20,7 +27,7 @@ export function ProjectSidebar({
   onSelectProject,
   onSelectDemand,
   onCreateProject,
-  executionAuthorized
+  executionAuthority
 }: Props) {
   const executingDemand = demands.find((demand) => demand.status === "executing") ?? null;
 
@@ -81,11 +88,13 @@ export function ProjectSidebar({
           <span>Execution slot</span>
           <strong>{executingDemand?.title ?? "No executing demand"}</strong>
         </div>
-        <div className={`permission-chip ${executionAuthorized ? "authorized" : ""}`}>
-          {executionAuthorized ? <Check size={14} aria-hidden="true" /> : <LockKeyhole size={14} aria-hidden="true" />}
+        <div className={`permission-chip ${executionAuthority.state}`}>
+          {executionAuthority.state === "authorized" || executionAuthority.state === "accepted"
+            ? <Check size={14} aria-hidden="true" />
+            : <LockKeyhole size={14} aria-hidden="true" />}
           <span>
-            <strong>{executionAuthorized ? "Contract confirmed" : "Execution locked"}</strong>
-            <small>{executionAuthorized ? "Coordinator is next gate" : "Confirmed Task Contract required"}</small>
+            <strong>{executionAuthority.sidebarLabel}</strong>
+            <small>{executionAuthority.detail}</small>
           </span>
         </div>
       </div>
