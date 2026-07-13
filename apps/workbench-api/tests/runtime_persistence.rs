@@ -9,16 +9,19 @@ use workbench_api::agent::fake::{
     FakeIteration, ScriptedFakeAdapter, ScriptedReviewer, ScriptedVerificationRunner,
 };
 use workbench_api::db::repositories::{
-    DeliveryPlanRepository, DemandRepository, LoopContractRepository,
-    PolicyAcknowledgementRepository, ProjectRepository, RunEventRepository,
+    DeliveryPlanRepository, DemandRepository, InternalTaskRepository, LoopContractRepository,
+    PolicyAcknowledgementRepository, ProjectRepository, RunEventRepository, RunRepository,
     SystemLoopPolicyRepository,
 };
-use workbench_api::db::Database;
+use workbench_api::db::{Database, DbError};
+use workbench_api::domain::demand::DemandStatus;
 use workbench_api::domain::discovery::{
     DiscoveryCheckpoint, DiscoveryDomainResolution, DiscoverySessionStatus, NewDeliveryPlan,
     NewDiscoveryStory, NewDiscoveryTask, REQUIRED_DISCOVERY_DOMAINS, REQUIRED_READINESS_GATES,
 };
-use workbench_api::domain::ids::{DiscoverySessionId, RunId};
+use workbench_api::domain::ids::{DemandId, DiscoverySessionId, RunId};
+use workbench_api::domain::run::RunStatus;
+use workbench_api::domain::task::TaskStatus;
 use workbench_api::orchestration::coordinator::LoopCoordinator;
 use workbench_api::orchestration::reviewer::{ReviewerResult, VerificationResult};
 use workbench_api::policies::demand_discovery::bundled_policy;
@@ -222,6 +225,376 @@ fn coordinator_runtime_events_remain_redacted() {
     assert!(persisted.contains("[REDACTED]"));
 }
 
+#[test]
+fn conditional_transitions_reject_stale_expected_status_and_illegal_edges() {
+    let fixture = CoordinatorFixture::new();
+    let run = fixture
+        .runs
+        .prepare_execution(&fixture.task_id, "fake")
+        .unwrap();
+
+    let stale = fixture
+        .runs
+        .transition(&run.id, RunStatus::Queued, RunStatus::Preparing)
+        .unwrap_err();
+    let illegal = fixture
+        .runs
+        .transition(&run.id, RunStatus::Preparing, RunStatus::Reviewing)
+        .unwrap_err();
+
+    assert!(matches!(stale, DbError::InvalidStateTransition));
+    assert!(matches!(illegal, DbError::InvalidStateTransition));
+    assert_eq!(
+        fixture.runs.find(&run.id).unwrap().unwrap().status,
+        RunStatus::Preparing
+    );
+}
+
+#[test]
+fn public_run_and_task_transitions_reject_iteration_back_edges() {
+    let fixture = CoordinatorFixture::new();
+    let run = fixture
+        .runs
+        .prepare_execution(&fixture.task_id, "fake")
+        .unwrap();
+    fixture
+        .runs
+        .transition(&run.id, RunStatus::Preparing, RunStatus::Running)
+        .unwrap();
+    fixture
+        .runs
+        .transition(&run.id, RunStatus::Running, RunStatus::Verifying)
+        .unwrap();
+    fixture
+        .tasks
+        .transition(&fixture.task_id, TaskStatus::Running, TaskStatus::Verifying)
+        .unwrap();
+    fixture
+        .runs
+        .transition(&run.id, RunStatus::Verifying, RunStatus::Reviewing)
+        .unwrap();
+
+    let run_error = fixture
+        .runs
+        .transition(&run.id, RunStatus::Reviewing, RunStatus::Running)
+        .unwrap_err();
+    let task_error = fixture
+        .tasks
+        .transition(&fixture.task_id, TaskStatus::Verifying, TaskStatus::Running)
+        .unwrap_err();
+
+    assert!(matches!(run_error, DbError::InvalidStateTransition));
+    assert!(matches!(task_error, DbError::InvalidStateTransition));
+    assert_eq!(
+        fixture.runs.find(&run.id).unwrap().unwrap().status,
+        RunStatus::Reviewing
+    );
+    assert_eq!(
+        fixture
+            .tasks
+            .find(&fixture.task_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Verifying
+    );
+}
+
+#[test]
+fn typed_task_and_demand_transitions_use_expected_status() {
+    let fixture = CoordinatorFixture::new();
+
+    fixture
+        .tasks
+        .transition(&fixture.task_id, TaskStatus::Ready, TaskStatus::Running)
+        .unwrap();
+    fixture
+        .demands
+        .transition(
+            &fixture.demand_id,
+            DemandStatus::Planned,
+            DemandStatus::Executing,
+        )
+        .unwrap();
+
+    assert!(matches!(
+        fixture
+            .tasks
+            .transition(&fixture.task_id, TaskStatus::Ready, TaskStatus::Running)
+            .unwrap_err(),
+        DbError::InvalidStateTransition
+    ));
+    assert!(matches!(
+        fixture
+            .demands
+            .transition(
+                &fixture.demand_id,
+                DemandStatus::Planned,
+                DemandStatus::Executing,
+            )
+            .unwrap_err(),
+        DbError::InvalidStateTransition
+    ));
+}
+
+#[test]
+fn prepare_execution_atomically_claims_run_task_and_demand() {
+    let fixture = CoordinatorFixture::new();
+
+    let run = fixture
+        .runs
+        .prepare_execution(&fixture.task_id, "fake")
+        .unwrap();
+
+    assert_eq!(run.status, RunStatus::Preparing);
+    assert_eq!(
+        fixture
+            .tasks
+            .find(&fixture.task_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Running
+    );
+    assert_eq!(
+        fixture
+            .demands
+            .find(&fixture.demand_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        DemandStatus::Executing
+    );
+    let events = fixture.events.list_after(&run.id, 0, usize::MAX).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect::<Vec<_>>(),
+        vec!["run_prepared"]
+    );
+}
+
+#[test]
+fn create_delegates_to_atomic_execution_preparation() {
+    let fixture = CoordinatorFixture::new();
+
+    let run = fixture.runs.create(&fixture.task_id, "fake").unwrap();
+
+    assert_eq!(run.status, RunStatus::Preparing);
+    assert_eq!(
+        fixture
+            .tasks
+            .find(&fixture.task_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Running
+    );
+    assert_eq!(
+        fixture
+            .demands
+            .find(&fixture.demand_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        DemandStatus::Executing
+    );
+}
+
+#[test]
+fn concurrent_prepare_execution_returns_a_domain_conflict_instead_of_database_busy() {
+    let fixture = CoordinatorFixture::new();
+    let first = RunRepository::new(Database::open(&fixture.database_path).unwrap());
+    let second = RunRepository::new(Database::open(&fixture.database_path).unwrap());
+    let barrier = Arc::new(Barrier::new(2));
+
+    let first_task_id = fixture.task_id.clone();
+    let first_barrier = barrier.clone();
+    let first_handle = std::thread::spawn(move || {
+        first_barrier.wait();
+        first.prepare_execution(&first_task_id, "fake")
+    });
+    let second_task_id = fixture.second_task_id.clone();
+    let second_barrier = barrier.clone();
+    let second_handle = std::thread::spawn(move || {
+        second_barrier.wait();
+        second.prepare_execution(&second_task_id, "fake")
+    });
+
+    let outcomes = [first_handle.join().unwrap(), second_handle.join().unwrap()];
+    assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
+    let error = outcomes
+        .iter()
+        .find_map(|outcome| outcome.as_ref().err())
+        .unwrap();
+    assert!(matches!(
+        error,
+        DbError::ActiveRunExists | DbError::ExecutingDemandExists
+    ));
+
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    let active_runs: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM runs
+             WHERE status IN ('queued', 'preparing', 'running', 'verifying', 'reviewing')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let executing_demands: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM demands WHERE status = 'executing'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(active_runs, 1);
+    assert_eq!(executing_demands, 1);
+}
+
+#[test]
+fn prepare_execution_reports_a_busy_execution_slot_after_the_local_wait_window() {
+    let fixture = CoordinatorFixture::new();
+    let runs = RunRepository::new(
+        Database::open_with_busy_timeout(
+            &fixture.database_path,
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap(),
+    );
+    let mut lock_holder = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    let transaction = lock_holder
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+
+    let started_at = std::time::Instant::now();
+    let error = runs
+        .prepare_execution(&fixture.task_id, "fake")
+        .unwrap_err();
+
+    assert!(error.is_execution_slot_busy(), "{error}");
+    assert!(started_at.elapsed() < std::time::Duration::from_secs(1));
+    drop(transaction);
+}
+
+#[test]
+fn repositories_reject_unknown_persisted_run_task_and_demand_statuses() {
+    let fixture = CoordinatorFixture::new();
+    let run = fixture
+        .runs
+        .prepare_execution(&fixture.task_id, "fake")
+        .unwrap();
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+
+    connection
+        .execute(
+            "UPDATE runs SET status = 'bogus_run' WHERE id = ?1",
+            [run.id.as_str()],
+        )
+        .unwrap();
+    let run_error = fixture.runs.find(&run.id).unwrap_err();
+    assert!(run_error.to_string().contains("invalid persisted state"));
+    assert!(run_error.to_string().contains("run"));
+    assert!(run_error.to_string().contains("bogus_run"));
+
+    connection
+        .execute(
+            "UPDATE internal_tasks SET status = 'bogus_task' WHERE id = ?1",
+            [fixture.task_id.as_str()],
+        )
+        .unwrap();
+    let task_error = fixture.tasks.find(&fixture.task_id).unwrap_err();
+    assert!(task_error.to_string().contains("invalid persisted state"));
+    assert!(task_error.to_string().contains("task"));
+    assert!(task_error.to_string().contains("bogus_task"));
+
+    connection
+        .execute(
+            "UPDATE demands SET status = 'bogus_demand' WHERE id = ?1",
+            [fixture.demand_id.as_str()],
+        )
+        .unwrap();
+    let demand_error = fixture.demands.find(&fixture.demand_id).unwrap_err();
+    assert!(demand_error.to_string().contains("invalid persisted state"));
+    assert!(demand_error.to_string().contains("demand"));
+    assert!(demand_error.to_string().contains("bogus_demand"));
+}
+
+#[test]
+fn prepare_execution_rolls_back_all_state_when_event_persistence_fails() {
+    let fixture = CoordinatorFixture::new();
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_run_prepared
+             BEFORE INSERT ON run_events
+             WHEN NEW.event_type = 'run_prepared'
+             BEGIN
+               SELECT RAISE(FAIL, 'injected run_prepared failure');
+             END;",
+        )
+        .unwrap();
+
+    let error = fixture
+        .runs
+        .prepare_execution(&fixture.task_id, "fake")
+        .unwrap_err();
+
+    assert!(matches!(error, DbError::Sqlite(_)));
+    assert_eq!(
+        fixture
+            .tasks
+            .find(&fixture.task_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Ready
+    );
+    assert_eq!(
+        fixture
+            .demands
+            .find(&fixture.demand_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        DemandStatus::Planned
+    );
+    let run_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM runs WHERE task_id = ?1",
+            [&fixture.task_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(run_count, 0);
+}
+
+#[test]
+fn cancellation_request_preserves_first_timestamp_and_emits_one_event() {
+    let fixture = CoordinatorFixture::new();
+    let run = fixture
+        .runs
+        .prepare_execution(&fixture.task_id, "fake")
+        .unwrap();
+
+    fixture.runs.request_cancellation(&run.id).unwrap();
+    let first_timestamp = cancellation_requested_at(&fixture.database_path, &run.id);
+    fixture.runs.request_cancellation(&run.id).unwrap();
+    let second_timestamp = cancellation_requested_at(&fixture.database_path, &run.id);
+
+    assert!(first_timestamp.is_some());
+    assert_eq!(second_timestamp, first_timestamp);
+    let events = fixture.events.list_after(&run.id, 0, usize::MAX).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.event_type == "run_cancellation_requested")
+            .count(),
+        1
+    );
+}
+
 struct RunEventFixture {
     _temp: TempDir,
     database_path: std::path::PathBuf,
@@ -261,7 +634,13 @@ impl RunEventFixture {
 
 struct CoordinatorFixture {
     _temp: TempDir,
+    database_path: std::path::PathBuf,
     task_id: workbench_api::domain::ids::TaskId,
+    second_task_id: workbench_api::domain::ids::TaskId,
+    demand_id: DemandId,
+    runs: RunRepository,
+    tasks: InternalTaskRepository,
+    demands: DemandRepository,
     events: RunEventRepository,
     coordinator: LoopCoordinator,
 }
@@ -276,7 +655,8 @@ impl CoordinatorFixture {
             "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         )
         .unwrap();
-        let db = Database::open(&temp.path().join("workbench.db")).unwrap();
+        let database_path = temp.path().join("workbench.db");
+        let db = Database::open(&database_path).unwrap();
         let projects = ProjectRepository::new(db.clone());
         let demands = DemandRepository::new(db.clone());
         let acknowledgements = PolicyAcknowledgementRepository::new(db.clone());
@@ -297,27 +677,47 @@ impl CoordinatorFixture {
             .unwrap();
         complete_discovery(&discovery, &session.id);
         let plans = DeliveryPlanRepository::new(db.clone());
-        let contract_id = plans
-            .find_for_session(&session.id)
-            .unwrap()
-            .unwrap()
-            .contract_ids[0]
-            .clone();
         let contracts = ContractService::new(db.clone());
-        contracts.confirm(&contract_id).unwrap();
-        let task_id = LoopContractRepository::new(db.clone())
-            .find(&contract_id)
+        let plan = plans.find_for_session(&session.id).unwrap().unwrap();
+        for contract_id in &plan.contract_ids {
+            contracts.confirm(contract_id).unwrap();
+        }
+        let contract_repository = LoopContractRepository::new(db.clone());
+        let task_id = contract_repository
+            .find(&plan.contract_ids[0])
+            .unwrap()
+            .unwrap()
+            .task_id;
+        let second_task_id = contract_repository
+            .find(&plan.contract_ids[1])
             .unwrap()
             .unwrap()
             .task_id;
 
         Self {
             _temp: temp,
+            database_path,
             task_id,
+            second_task_id,
+            demand_id: demand.id,
+            runs: RunRepository::new(db.clone()),
+            tasks: InternalTaskRepository::new(db.clone()),
+            demands: DemandRepository::new(db.clone()),
             events: RunEventRepository::new(db.clone()),
             coordinator: LoopCoordinator::new(db),
         }
     }
+}
+
+fn cancellation_requested_at(path: &std::path::Path, run_id: &RunId) -> Option<String> {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT cancellation_requested_at FROM runs WHERE id = ?1",
+            [run_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap()
 }
 
 fn complete_discovery(service: &DiscoveryService, session_id: &DiscoverySessionId) {
@@ -381,11 +781,18 @@ fn complete_discovery(service: &DiscoveryService, session_id: &DiscoverySessionI
                 "First vertical slice",
                 "Deliver one testable path",
                 vec!["The task produces observable evidence"],
-                vec![NewDiscoveryTask::new(
-                    "Implement vertical slice",
-                    "Implement only the confirmed slice",
-                    "Complete the first vertical slice",
-                )],
+                vec![
+                    NewDiscoveryTask::new(
+                        "Implement vertical slice",
+                        "Implement only the confirmed slice",
+                        "Complete the first vertical slice",
+                    ),
+                    NewDiscoveryTask::new(
+                        "Implement second vertical slice",
+                        "Implement only the second confirmed slice",
+                        "Complete the second vertical slice",
+                    ),
+                ],
             )]),
         )
         .unwrap();

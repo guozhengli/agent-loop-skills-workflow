@@ -88,7 +88,11 @@ impl TaskGuard {
     ) -> Result<GuardedTask, TaskGuardError> {
         let task = self.tasks.find(task_id)?.ok_or(DbError::NotFound)?;
         let task_status_allowed = match run_id {
-            Some(_) => task.status == crate::domain::task::TaskStatus::Running,
+            Some(_) => matches!(
+                task.status,
+                crate::domain::task::TaskStatus::Running
+                    | crate::domain::task::TaskStatus::Verifying
+            ),
             None => matches!(
                 task.status,
                 crate::domain::task::TaskStatus::NotStarted
@@ -149,8 +153,10 @@ impl TaskGuard {
                     .optional()?;
                 let open_decisions = connection.query_row(
                     "SELECT COUNT(*) FROM decisions
-                     WHERE task_id = ?1 AND status = 'open'",
-                    params![task.id.as_str()],
+                     WHERE task_id = ?1
+                       AND status = 'open'
+                       AND (run_id IS NULL OR run_id = ?2)",
+                    params![task.id.as_str(), run_id.map(RunId::as_str)],
                     |row| row.get::<_, i64>(0),
                 )?;
                 let other_active_runs = connection.query_row(

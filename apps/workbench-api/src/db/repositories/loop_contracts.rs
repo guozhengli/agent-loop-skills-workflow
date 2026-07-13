@@ -56,17 +56,34 @@ impl LoopContractRepository {
     pub fn confirm(&self, contract_id: &LoopContractId) -> Result<(), DbError> {
         self.db.with_connection(|connection| {
             let transaction = connection.unchecked_transaction()?;
-            let status = transaction
+            let contract_state = transaction
                 .query_row(
-                    "SELECT status FROM loop_contracts WHERE id = ?1",
+                    "SELECT c.status, c.task_id, t.status, t.loop_contract_id
+                     FROM loop_contracts c
+                     JOIN internal_tasks t ON t.id = c.task_id
+                     WHERE c.id = ?1",
                     params![contract_id.as_str()],
-                    |row| row.get::<_, String>(0),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            let Some(status) = status else {
+            let Some((status, task_id, task_status, assigned_contract_id)) = contract_state else {
                 return Err(DbError::NotFound);
             };
-            if status != "draft" {
+            if assigned_contract_id.as_deref() != Some(contract_id.as_str()) {
+                return Err(DbError::ContractNotReady);
+            }
+            if status == "confirmed" && task_status != "not_started" {
+                transaction.commit()?;
+                return Ok(());
+            }
+            if !matches!(status.as_str(), "draft" | "confirmed") || task_status != "not_started" {
                 return Err(DbError::ContractNotReady);
             }
 
@@ -155,12 +172,28 @@ impl LoopContractRepository {
                 return Err(DbError::StaleContractBinding);
             }
 
-            transaction.execute(
-                "UPDATE loop_contracts
-                 SET status = 'confirmed', confirmed_at = CURRENT_TIMESTAMP
-                 WHERE id = ?1",
-                params![contract_id.as_str()],
+            if status == "draft" {
+                let confirmed = transaction.execute(
+                    "UPDATE loop_contracts
+                     SET status = 'confirmed', confirmed_at = CURRENT_TIMESTAMP
+                     WHERE id = ?1 AND status = 'draft'",
+                    params![contract_id.as_str()],
+                )?;
+                if confirmed != 1 {
+                    return Err(DbError::ContractNotReady);
+                }
+            }
+            let promoted = transaction.execute(
+                "UPDATE internal_tasks
+                 SET status = 'ready', updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?1
+                   AND loop_contract_id = ?2
+                   AND status = 'not_started'",
+                params![task_id, contract_id.as_str()],
             )?;
+            if promoted != 1 {
+                return Err(DbError::ContractNotReady);
+            }
             transaction.commit()?;
             Ok(())
         })

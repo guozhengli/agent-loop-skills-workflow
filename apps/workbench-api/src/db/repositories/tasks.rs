@@ -1,4 +1,4 @@
-use rusqlite::params;
+use rusqlite::{params, Transaction};
 
 use crate::db::{Database, DbError};
 use crate::domain::ids::{
@@ -98,6 +98,41 @@ impl InternalTaskRepository {
         })
     }
 
+    pub fn transition(
+        &self,
+        task_id: &TaskId,
+        expected: TaskStatus,
+        next: TaskStatus,
+    ) -> Result<(), DbError> {
+        self.db.with_connection(|connection| {
+            let transaction = connection.unchecked_transaction()?;
+            Self::transition_in_transaction(&transaction, task_id, expected, next)?;
+            transaction.commit()?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn transition_in_transaction(
+        transaction: &Transaction<'_>,
+        task_id: &TaskId,
+        expected: TaskStatus,
+        next: TaskStatus,
+    ) -> Result<(), DbError> {
+        if !is_allowed_transition(&expected, &next) {
+            return Err(DbError::InvalidStateTransition);
+        }
+        let changed = transaction.execute(
+            "UPDATE internal_tasks
+             SET status = ?1, updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?2 AND status = ?3",
+            params![next.as_str(), task_id.as_str(), expected.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(DbError::InvalidStateTransition);
+        }
+        Ok(())
+    }
+
     pub fn find(&self, task_id: &TaskId) -> Result<Option<InternalTask>, DbError> {
         self.db.with_connection(|connection| {
             let mut statement = connection.prepare(
@@ -123,7 +158,7 @@ impl InternalTaskRepository {
                         task_context_hash: text(row, "task_context_hash")?,
                         title: text(row, "title")?,
                         body: text(row, "body")?,
-                        status: parse_status(&text(row, "status")?),
+                        status: parse_status(&text(row, "status")?)?,
                     })
                 })
                 .transpose()
@@ -131,8 +166,21 @@ impl InternalTaskRepository {
     }
 }
 
-fn parse_status(status: &str) -> TaskStatus {
-    match status {
+fn is_allowed_transition(expected: &TaskStatus, next: &TaskStatus) -> bool {
+    matches!(
+        (expected.as_str(), next.as_str()),
+        ("ready", "running")
+            | ("running", "verifying")
+            | ("verifying", "passed")
+            | ("running", "failed" | "blocked")
+            | ("verifying", "failed" | "blocked")
+            | ("passed", "change_requested")
+    )
+}
+
+fn parse_status(status: &str) -> Result<TaskStatus, DbError> {
+    Ok(match status {
+        "not_started" => TaskStatus::NotStarted,
         "ready" => TaskStatus::Ready,
         "running" => TaskStatus::Running,
         "verifying" => TaskStatus::Verifying,
@@ -141,6 +189,11 @@ fn parse_status(status: &str) -> TaskStatus {
         "warning" => TaskStatus::Warning,
         "failed" => TaskStatus::Failed,
         "blocked" => TaskStatus::Blocked,
-        _ => TaskStatus::NotStarted,
-    }
+        _ => {
+            return Err(DbError::InvalidPersistedState {
+                entity: "task",
+                status: status.to_string(),
+            })
+        }
+    })
 }

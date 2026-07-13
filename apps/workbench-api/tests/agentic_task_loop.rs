@@ -5,7 +5,7 @@ use tempfile::TempDir;
 
 use workbench_api::agent::adapter::{
     ActionClass, ActionRequest, AdapterAvailability, AgentAdapter, AgentAdapterError,
-    AgentProposal, DecisionClass, IterationResult, MaterialAgentDecision,
+    AgentProposal, DecisionClass, IterationResult, IterationResultStatus, MaterialAgentDecision,
 };
 use workbench_api::agent::codex_cli::{CodexCliAdapter, CodexCliConfig};
 use workbench_api::agent::events::AgentEvent;
@@ -17,7 +17,7 @@ use workbench_api::db::repositories::{
     DeliveryPlanRepository, DemandRepository, LoopContractRepository,
     PolicyAcknowledgementRepository, ProjectRepository, SystemLoopPolicyRepository,
 };
-use workbench_api::db::Database;
+use workbench_api::db::{Database, DbError};
 use workbench_api::domain::acceptance::{ReviewerFinding, ReviewerFindingSeverity};
 use workbench_api::domain::discovery::{
     DiscoveryCheckpoint, DiscoveryDomainResolution, DiscoverySessionStatus, NewDeliveryPlan,
@@ -238,9 +238,20 @@ fn planning_and_execution_events_are_persisted_in_run_order() {
             .map(|event| event.event_type.as_str())
             .collect::<Vec<_>>(),
         vec![
+            "run_prepared",
+            "planning_started",
             "codex_jsonl",
+            "planning_completed",
+            "guard_authorized",
             "iteration_prepared",
+            "execution_started",
             "codex_stderr",
+            "execution_completed",
+            "verification_started",
+            "verification_completed",
+            "review_started",
+            "review_completed",
+            "iteration_disposition",
             "iteration_persisted",
         ]
     );
@@ -249,6 +260,564 @@ fn planning_and_execution_events_are_persisted_in_run_order() {
     assert!(!persisted.contains("sk-fixture-secret"));
     assert!(!persisted.contains("fixture-token"));
     assert!(persisted.contains("[REDACTED]"));
+}
+
+#[test]
+fn retry_rewind_rejects_a_missing_persisted_disposition() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER remove_retry_disposition
+             AFTER INSERT ON coordinator_dispositions
+             WHEN NEW.disposition = 'retry'
+             BEGIN
+               DELETE FROM coordinator_dispositions WHERE id = NEW.id;
+             END;",
+        )
+        .unwrap();
+    let mut adapter = retry_adapter();
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::failed(
+        "test_failure",
+        "one deterministic test failed",
+    )]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::changes_requested(vec![
+        "repair the failing check",
+    ])]);
+
+    let error = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        workbench_api::orchestration::coordinator::CoordinatorError::Database(
+            DbError::InvalidStateTransition
+        )
+    ));
+    let run = fixture.coordinator.latest_run(&task_id).unwrap().unwrap();
+    assert_eq!(run.status, workbench_api::domain::run::RunStatus::Reviewing);
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Verifying
+    );
+}
+
+#[test]
+fn retry_rewind_rejects_a_non_retry_disposition() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER replace_retry_disposition
+             AFTER INSERT ON coordinator_dispositions
+             WHEN NEW.disposition = 'retry'
+             BEGIN
+               UPDATE coordinator_dispositions SET disposition = 'passed' WHERE id = NEW.id;
+             END;",
+        )
+        .unwrap();
+    let mut adapter = retry_adapter();
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::failed(
+        "test_failure",
+        "one deterministic test failed",
+    )]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::changes_requested(vec![
+        "repair the failing check",
+    ])]);
+
+    let error = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        workbench_api::orchestration::coordinator::CoordinatorError::Database(
+            DbError::InvalidStateTransition
+        )
+    ));
+    let run = fixture.coordinator.latest_run(&task_id).unwrap().unwrap();
+    assert_eq!(run.status, workbench_api::domain::run::RunStatus::Reviewing);
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Verifying
+    );
+}
+
+#[test]
+fn passed_iteration_emits_one_terminal_event_after_the_disposition() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = successful_adapter();
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::passed("pass")]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::approved("approved")]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+    let events = fixture.coordinator.run_events(&outcome.run.id).unwrap();
+    let terminal = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "run_passed" | "run_failed" | "run_blocked"
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(terminal[0].event_type, "run_passed");
+    assert_eq!(terminal[0].payload["sequence"], 1);
+    assert_eq!(terminal[0].payload["disposition"], "passed");
+    let disposition_seq = events
+        .iter()
+        .find(|event| event.event_type == "iteration_disposition")
+        .unwrap()
+        .seq;
+    assert!(terminal[0].seq > disposition_seq);
+    assert_eq!(
+        outcome.run.status,
+        workbench_api::domain::run::RunStatus::Passed
+    );
+}
+
+#[test]
+fn blocked_iteration_emits_one_terminal_event_with_reason() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Attempt a forbidden deployment",
+            vec![ActionRequest::new(ActionClass::Deploy, "production")],
+        ),
+        IterationResult::no_change("workspace-v1"),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+    let events = fixture.coordinator.run_events(&outcome.run.id).unwrap();
+    let terminal = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "run_passed" | "run_failed" | "run_blocked"
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(terminal[0].event_type, "run_blocked");
+    assert_eq!(terminal[0].payload["sequence"], 1);
+    assert_eq!(terminal[0].payload["disposition"], "escalated");
+    assert!(terminal[0].payload["reason"].is_string());
+    assert_eq!(
+        outcome.run.status,
+        workbench_api::domain::run::RunStatus::Blocked
+    );
+}
+
+#[test]
+fn failed_iteration_emits_one_terminal_event_with_reason() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut result = IterationResult::no_change("workspace-v1");
+    result.status = IterationResultStatus::Failed;
+    result.summary = "adapter reported an unrecoverable iteration failure".to_string();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Attempt the bounded change",
+            vec![ActionRequest::new(
+                ActionClass::ModifyProjectFiles,
+                "src/feature.rs",
+            )],
+        ),
+        result,
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::not_run(
+        "verification was not run after the adapter failure",
+    )]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::blocked(
+        "review was blocked by the adapter failure",
+    )]);
+
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+    let events = fixture.coordinator.run_events(&outcome.run.id).unwrap();
+    let terminal = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "run_passed" | "run_failed" | "run_blocked"
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(outcome.disposition, CoordinatorDisposition::Failed);
+    assert_eq!(
+        outcome.run.status,
+        workbench_api::domain::run::RunStatus::Failed
+    );
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(terminal[0].event_type, "run_failed");
+    assert_eq!(terminal[0].payload["sequence"], 1);
+    assert_eq!(terminal[0].payload["disposition"], "failed");
+    assert!(terminal[0].payload["reason"].is_string());
+}
+
+#[test]
+fn pre_execution_failure_emits_one_failed_terminal_event() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ProposalFailingAdapter;
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap_err();
+
+    let run = fixture.coordinator.latest_run(&task_id).unwrap().unwrap();
+    let events = fixture.coordinator.run_events(&run.id).unwrap();
+    let terminal = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "run_passed" | "run_failed" | "run_blocked"
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(terminal[0].event_type, "run_failed");
+    assert!(terminal[0].payload["reason"]
+        .as_str()
+        .unwrap()
+        .contains("proposal failed before execution"));
+    assert_eq!(run.status, workbench_api::domain::run::RunStatus::Failed);
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Failed
+    );
+}
+
+#[test]
+fn terminal_event_failure_rolls_back_passed_status_and_disposition() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_run_passed
+             BEFORE INSERT ON run_events
+             WHEN NEW.event_type = 'run_passed'
+             BEGIN
+               SELECT RAISE(FAIL, 'injected run_passed failure');
+             END;",
+        )
+        .unwrap();
+    let mut adapter = successful_adapter();
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::passed("pass")]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::approved("approved")]);
+
+    let error = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap_err();
+
+    assert!(error.to_string().contains("injected run_passed failure"));
+    let run = fixture.coordinator.latest_run(&task_id).unwrap().unwrap();
+    assert_eq!(run.status, workbench_api::domain::run::RunStatus::Reviewing);
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Verifying
+    );
+    let events = fixture.coordinator.run_events(&run.id).unwrap();
+    assert!(!events.iter().any(|event| {
+        matches!(
+            event.event_type.as_str(),
+            "iteration_disposition" | "iteration_persisted" | "run_passed"
+        )
+    }));
+}
+
+#[test]
+fn pre_execution_failure_does_not_overwrite_concurrent_terminal_states() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = TerminalBeforeProposalFailureAdapter {
+        database_path: fixture.database_path.clone(),
+    };
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+
+    let error = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        workbench_api::orchestration::coordinator::CoordinatorError::Database(
+            DbError::InvalidStateTransition
+        )
+    ));
+    let run = fixture.coordinator.latest_run(&task_id).unwrap().unwrap();
+    assert_eq!(run.status, workbench_api::domain::run::RunStatus::Failed);
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Failed
+    );
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    let demand_status: String = connection
+        .query_row(
+            "SELECT status FROM demands WHERE id = (SELECT demand_id FROM internal_tasks WHERE id = ?1)",
+            [task_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(demand_status, "blocked");
+}
+
+#[test]
+fn escalation_resolution_requires_a_current_confirmed_binding() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Attempt a forbidden deployment",
+            vec![ActionRequest::new(ActionClass::Deploy, "production")],
+        ),
+        IterationResult::no_change("workspace-v1"),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+    fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute(
+            "UPDATE internal_tasks SET task_context_hash = 'stale-after-block' WHERE id = ?1",
+            [task_id.as_str()],
+        )
+        .unwrap();
+
+    let error = fixture
+        .coordinator
+        .resolve_escalation_for_retry(&task_id, "Retry after review")
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        workbench_api::orchestration::coordinator::CoordinatorError::Database(
+            DbError::StaleContractBinding
+        )
+    ));
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Blocked
+    );
+    let demand_status: String = connection
+        .query_row(
+            "SELECT status FROM demands WHERE id = (SELECT demand_id FROM internal_tasks WHERE id = ?1)",
+            [task_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let decision_status: String = connection
+        .query_row(
+            "SELECT status FROM decisions WHERE task_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            [task_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(demand_status, "blocked");
+    assert_eq!(decision_status, "open");
+}
+
+#[test]
+fn escalation_resolution_uses_only_the_recovery_decision_bound_to_the_blocked_run() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let run_id = block_forbidden_deployment(&fixture, &task_id);
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute(
+            "INSERT INTO decisions
+             (id, project_id, demand_id, task_id, run_id, status, reason, question, options_json)
+             SELECT 'decision_unrelated', project_id, demand_id, id, NULL, 'open',
+                    'Unrelated product choice', 'Choose a color',
+                    '{\"affected_boundary\":\"product_preference\",\"evidence\":[],\"options\":[],\"recommendation\":\"Choose later\",\"resumes_after\":\"Never\"}'
+             FROM internal_tasks WHERE id = ?1",
+            [task_id.as_str()],
+        )
+        .unwrap();
+
+    fixture
+        .coordinator
+        .resolve_escalation_for_retry(&task_id, "Keep deployment out of scope")
+        .unwrap();
+
+    let statuses = connection
+        .prepare("SELECT id, status FROM decisions WHERE task_id = ?1 ORDER BY id")
+        .unwrap()
+        .query_map([task_id.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(statuses
+        .iter()
+        .any(|(id, status)| id == "decision_unrelated" && status == "open"));
+    assert!(statuses
+        .iter()
+        .any(|(id, status)| id != "decision_unrelated" && status == "resolved"));
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Ready
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT status FROM runs WHERE id = ?1",
+                [run_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+        "blocked"
+    );
+}
+
+#[test]
+fn escalation_resolution_rejects_multiple_recovery_decisions_for_the_same_blocked_run() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let run_id = block_forbidden_deployment(&fixture, &task_id);
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute(
+            "INSERT INTO decisions
+             (id, project_id, demand_id, task_id, run_id, status, reason, question, options_json)
+             SELECT 'decision_duplicate_recovery', project_id, demand_id, id, ?1, 'open',
+                    'Duplicate recovery', 'Retry?',
+                    '{\"affected_boundary\":\"contract_or_scope\",\"evidence\":[],\"options\":[],\"recommendation\":\"Retry carefully\",\"resumes_after\":\"User resolution\"}'
+             FROM internal_tasks WHERE id = ?2",
+            [run_id.as_str(), task_id.as_str()],
+        )
+        .unwrap();
+
+    let error = fixture
+        .coordinator
+        .resolve_escalation_for_retry(&task_id, "Retry after review")
+        .unwrap_err();
+
+    assert!(error
+        .to_string()
+        .contains("multiple open recovery decisions"));
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Blocked
+    );
+}
+
+#[test]
+fn escalation_resolution_does_not_recover_without_a_bound_recovery_decision() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let run_id = block_forbidden_deployment(&fixture, &task_id);
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute(
+            "UPDATE decisions
+             SET run_id = NULL,
+                 options_json = '{\"affected_boundary\":\"product_preference\",\"evidence\":[],\"options\":[],\"recommendation\":\"Choose later\",\"resumes_after\":\"Never\"}'
+             WHERE task_id = ?1 AND run_id = ?2 AND status = 'open'",
+            [task_id.as_str(), run_id.as_str()],
+        )
+        .unwrap();
+
+    let error = fixture
+        .coordinator
+        .resolve_escalation_for_retry(&task_id, "Retry after review")
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        workbench_api::orchestration::coordinator::CoordinatorError::Database(DbError::NotFound)
+    ));
+    assert_eq!(
+        fixture.coordinator.task_status(&task_id).unwrap(),
+        TaskStatus::Blocked
+    );
+}
+
+#[test]
+fn coordinator_rejects_unknown_persisted_run_status_and_disposition() {
+    let fixture = LoopFixture::new();
+    let task_id = fixture.confirmed_task();
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Implement the bounded change",
+            vec![ActionRequest::new(
+                ActionClass::ModifyProjectFiles,
+                "src/feature.rs",
+            )],
+        ),
+        IterationResult::changed("workspace-v1", vec!["src/feature.rs"]),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![VerificationResult::failed(
+        "test_failure",
+        "one check failed",
+    )]);
+    let mut reviewer = ScriptedReviewer::new(vec![ReviewerResult::changes_requested(vec![
+        "repair the check",
+    ])]);
+    let outcome = fixture
+        .coordinator
+        .run_next_iteration(&task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap();
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+
+    connection
+        .execute(
+            "UPDATE runs SET status = 'bogus_coordinator_run' WHERE id = ?1",
+            [outcome.run.id.as_str()],
+        )
+        .unwrap();
+    let run_error = fixture.coordinator.latest_run(&task_id).unwrap_err();
+    assert!(run_error.to_string().contains("invalid persisted state"));
+    assert!(run_error.to_string().contains("bogus_coordinator_run"));
+
+    connection
+        .execute(
+            "UPDATE coordinator_dispositions
+             SET disposition = 'bogus_disposition'
+             WHERE iteration_id = (
+               SELECT id FROM run_iterations WHERE run_id = ?1 ORDER BY sequence DESC LIMIT 1
+             )",
+            [outcome.run.id.as_str()],
+        )
+        .unwrap();
+    let audit_error = fixture.coordinator.audit_run(&outcome.run.id).unwrap_err();
+    assert!(audit_error.to_string().contains("invalid persisted state"));
+    assert!(audit_error.to_string().contains("bogus_disposition"));
 }
 
 #[test]
@@ -700,6 +1269,10 @@ fn maker_completion_recommendation_cannot_bypass_verification_and_review() {
         fixture.coordinator.task_status(&task_id).unwrap(),
         TaskStatus::Running
     );
+    assert_eq!(
+        outcome.run.status,
+        workbench_api::domain::run::RunStatus::Running
+    );
 }
 
 #[test]
@@ -771,6 +1344,10 @@ fn restart_resumes_after_the_latest_persisted_disposition_without_repeating_work
 
     assert_eq!(resumed.run.id, first.run.id);
     assert_eq!(resumed.disposition, CoordinatorDisposition::Passed);
+    assert_eq!(
+        resumed.run.status,
+        workbench_api::domain::run::RunStatus::Passed
+    );
     assert_eq!(resumed_adapter.execution_count(), 1);
     assert_eq!(
         restarted
@@ -814,9 +1391,31 @@ fn terminal_disposition_and_workflow_statuses_commit_together() {
     assert!(error.to_string().contains("injected persistence failure"));
     assert_eq!(
         fixture.coordinator.task_status(&task_id).unwrap(),
-        TaskStatus::Running
+        TaskStatus::Verifying
     );
-    assert!(fixture.coordinator.active_run(&task_id).unwrap().is_some());
+    let active_run = fixture.coordinator.active_run(&task_id).unwrap().unwrap();
+    assert_eq!(
+        active_run.status,
+        workbench_api::domain::run::RunStatus::Reviewing
+    );
+    let events = fixture.coordinator.run_events(&active_run.id).unwrap();
+    assert!(!events.iter().any(|event| {
+        matches!(
+            event.event_type.as_str(),
+            "iteration_disposition" | "iteration_persisted"
+        )
+    }));
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    let demand_status: String = connection
+        .query_row(
+            "SELECT d.status FROM demands d
+             JOIN internal_tasks t ON t.demand_id = d.id
+             WHERE t.id = ?1",
+            [task_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(demand_status, "executing");
     assert_eq!(
         fixture
             .coordinator
@@ -1464,6 +2063,25 @@ fn task_guard_revalidates_frozen_files_before_every_iteration() {
         .open_escalation(&task_id)
         .unwrap()
         .is_some());
+    let run = fixture.coordinator.latest_run(&task_id).unwrap().unwrap();
+    let terminal = fixture
+        .coordinator
+        .run_events(&run.id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "run_passed" | "run_failed" | "run_blocked"
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(terminal[0].event_type, "run_blocked");
+    assert!(terminal[0].payload["reason"]
+        .as_str()
+        .unwrap()
+        .contains("stale"));
 }
 
 #[test]
@@ -1629,12 +2247,50 @@ fn an_interrupted_mutating_iteration_is_persisted_and_never_replayed() {
         TaskStatus::Blocked
     );
     let interrupted_run_id = restarted.latest_run(&task_id).unwrap().unwrap().id;
+    let terminal = restarted
+        .run_events(&interrupted_run_id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "run_passed" | "run_failed" | "run_blocked"
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(terminal[0].event_type, "run_blocked");
+    assert_eq!(terminal[0].payload["sequence"], 1);
+    assert!(terminal[0].payload["reason"]
+        .as_str()
+        .unwrap()
+        .contains("interrupted iteration"));
     let interrupted_audit = restarted.audit_run(&interrupted_run_id).unwrap();
     assert_eq!(interrupted_audit.iterations.len(), 1);
     assert!(interrupted_audit.iterations[0].proposal_persisted);
     assert!(interrupted_audit.iterations[0].guard_persisted);
     assert!(!interrupted_audit.iterations[0].result_persisted);
     assert!(!interrupted_audit.iterations[0].disposition_persisted);
+
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute(
+            "INSERT INTO decisions
+             (id, project_id, demand_id, task_id, run_id, status, reason, question, options_json)
+             SELECT 'decision_unrelated_interrupted', project_id, demand_id, id, ?1, 'open',
+                    'Unrelated product choice', 'Choose a color',
+                    '{\"affected_boundary\":\"product_preference\",\"evidence\":[],\"options\":[],\"recommendation\":\"Choose later\",\"resumes_after\":\"Never\"}'
+             FROM internal_tasks WHERE id = ?2",
+            [interrupted_run_id.as_str(), task_id.as_str()],
+        )
+        .unwrap();
+    let unresolved_error = restarted
+        .run_task(&task_id, &mut resumed_adapter, &mut verifier, &mut reviewer)
+        .unwrap_err();
+    assert!(unresolved_error
+        .to_string()
+        .contains("interrupted iteration"));
+    assert_eq!(resumed_adapter.execution_count, 0);
 
     restarted
         .resolve_escalation_for_retry(&task_id, "Inspected the partial workspace")
@@ -1666,6 +2322,16 @@ fn an_interrupted_mutating_iteration_is_persisted_and_never_replayed() {
         .unwrap();
     assert_eq!(retry.run.attempt, 2);
     assert_eq!(retry_adapter.execution_count(), 1);
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT status FROM decisions WHERE id = 'decision_unrelated_interrupted'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+        "open"
+    );
 }
 
 #[test]
@@ -1762,6 +2428,123 @@ struct FailingAfterMutationAdapter {
 }
 
 struct UnavailableAdapter;
+
+struct ProposalFailingAdapter;
+
+struct TerminalBeforeProposalFailureAdapter {
+    database_path: std::path::PathBuf,
+}
+
+fn retry_adapter() -> ScriptedFakeAdapter {
+    ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Implement the bounded change",
+            vec![ActionRequest::new(
+                ActionClass::ModifyProjectFiles,
+                "src/feature.rs",
+            )],
+        ),
+        IterationResult::changed("workspace-v1", vec!["src/feature.rs"]),
+    )])
+}
+
+fn block_forbidden_deployment(
+    fixture: &LoopFixture,
+    task_id: &TaskId,
+) -> workbench_api::domain::ids::RunId {
+    let mut adapter = ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Attempt a forbidden deployment",
+            vec![ActionRequest::new(ActionClass::Deploy, "production")],
+        ),
+        IterationResult::no_change("workspace-blocked"),
+    )]);
+    let mut verifier = ScriptedVerificationRunner::new(vec![]);
+    let mut reviewer = ScriptedReviewer::new(vec![]);
+    fixture
+        .coordinator
+        .run_task(task_id, &mut adapter, &mut verifier, &mut reviewer)
+        .unwrap()
+        .run
+        .id
+}
+
+fn successful_adapter() -> ScriptedFakeAdapter {
+    ScriptedFakeAdapter::new(vec![FakeIteration::new(
+        AgentProposal::new(
+            "Finish the bounded task",
+            vec![ActionRequest::new(
+                ActionClass::ModifyProjectFiles,
+                "src/feature.rs",
+            )],
+        ),
+        IterationResult::changed("workspace-v1", vec!["src/feature.rs"])
+            .with_change_summary("Implemented the confirmed task")
+            .recommending_completion(),
+    )])
+}
+
+impl AgentAdapter for ProposalFailingAdapter {
+    fn kind(&self) -> &str {
+        "fake"
+    }
+
+    fn propose(&mut self, _context: &IterationContext) -> Result<AgentProposal, AgentAdapterError> {
+        Err(AgentAdapterError::Runtime(
+            "proposal failed before execution".to_string(),
+        ))
+    }
+
+    fn execute(
+        &mut self,
+        _context: &IterationContext,
+        _proposal: &AgentProposal,
+        _authorized_actions: &[ActionRequest],
+    ) -> Result<IterationResult, AgentAdapterError> {
+        panic!("a failed proposal must not execute")
+    }
+}
+
+impl AgentAdapter for TerminalBeforeProposalFailureAdapter {
+    fn kind(&self) -> &str {
+        "fake"
+    }
+
+    fn propose(&mut self, context: &IterationContext) -> Result<AgentProposal, AgentAdapterError> {
+        let connection = rusqlite::Connection::open(&self.database_path)
+            .map_err(|error| AgentAdapterError::Runtime(error.to_string()))?;
+        connection
+            .execute(
+                "UPDATE runs SET status = 'failed', finished_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                [context.run_id.as_str()],
+            )
+            .map_err(|error| AgentAdapterError::Runtime(error.to_string()))?;
+        connection
+            .execute(
+                "UPDATE internal_tasks SET status = 'failed' WHERE id = ?1",
+                [context.task_id.as_str()],
+            )
+            .map_err(|error| AgentAdapterError::Runtime(error.to_string()))?;
+        connection
+            .execute(
+                "UPDATE demands SET status = 'blocked' WHERE id = (SELECT demand_id FROM internal_tasks WHERE id = ?1)",
+                [context.task_id.as_str()],
+            )
+            .map_err(|error| AgentAdapterError::Runtime(error.to_string()))?;
+        Err(AgentAdapterError::Runtime(
+            "proposal failed after a concurrent terminal transition".to_string(),
+        ))
+    }
+
+    fn execute(
+        &mut self,
+        _context: &IterationContext,
+        _proposal: &AgentProposal,
+        _authorized_actions: &[ActionRequest],
+    ) -> Result<IterationResult, AgentAdapterError> {
+        panic!("a failed proposal must not execute")
+    }
+}
 
 impl AgentAdapter for UnavailableAdapter {
     fn kind(&self) -> &str {

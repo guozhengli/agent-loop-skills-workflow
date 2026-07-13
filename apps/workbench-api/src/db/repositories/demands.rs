@@ -1,4 +1,4 @@
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, Transaction};
 
 use crate::db::{Database, DbError};
 use crate::domain::demand::{Demand, DemandStatus};
@@ -57,8 +57,12 @@ impl DemandRepository {
                 "SELECT id, project_id, title, raw_text, status, is_current
                  FROM demands WHERE project_id = ?1 ORDER BY created_at, rowid",
             )?;
-            let rows = statement.query_map(params![project_id.as_str()], map_demand)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+            let mut rows = statement.query(params![project_id.as_str()])?;
+            let mut demands = Vec::new();
+            while let Some(row) = rows.next()? {
+                demands.push(map_demand(row)?);
+            }
+            Ok(demands)
         })
     }
 
@@ -107,6 +111,41 @@ impl DemandRepository {
         })
     }
 
+    pub fn transition(
+        &self,
+        demand_id: &DemandId,
+        expected: DemandStatus,
+        next: DemandStatus,
+    ) -> Result<(), DbError> {
+        self.db.with_connection(|connection| {
+            let transaction = connection.unchecked_transaction()?;
+            Self::transition_in_transaction(&transaction, demand_id, expected, next)?;
+            transaction.commit()?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn transition_in_transaction(
+        transaction: &Transaction<'_>,
+        demand_id: &DemandId,
+        expected: DemandStatus,
+        next: DemandStatus,
+    ) -> Result<(), DbError> {
+        if !is_allowed_transition(&expected, &next) {
+            return Err(DbError::InvalidStateTransition);
+        }
+        let changed = transaction.execute(
+            "UPDATE demands
+             SET status = ?1, updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?2 AND status = ?3",
+            params![next.as_str(), demand_id.as_str(), expected.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(DbError::InvalidStateTransition);
+        }
+        Ok(())
+    }
+
     pub fn set_current(&self, project_id: &ProjectId, demand_id: &DemandId) -> Result<(), DbError> {
         self.db.with_connection(|connection| {
             let transaction = connection.unchecked_transaction()?;
@@ -137,15 +176,12 @@ impl DemandRepository {
 
     pub fn find(&self, demand_id: &DemandId) -> Result<Option<Demand>, DbError> {
         self.db.with_connection(|connection| {
-            connection
-                .query_row(
-                    "SELECT id, project_id, title, raw_text, status, is_current
+            let mut statement = connection.prepare(
+                "SELECT id, project_id, title, raw_text, status, is_current
                      FROM demands WHERE id = ?1",
-                    params![demand_id.as_str()],
-                    map_demand,
-                )
-                .optional()
-                .map_err(DbError::from)
+            )?;
+            let mut rows = statement.query(params![demand_id.as_str()])?;
+            rows.next()?.map(map_demand).transpose()
         })
     }
 
@@ -182,27 +218,37 @@ impl DemandRepository {
                 "SELECT id, project_id, title, raw_text, status, is_current
                  FROM demands WHERE project_id = ?1 AND {predicate}"
             );
-            connection
-                .query_row(&query, params![project_id.as_str()], map_demand)
-                .optional()
-                .map_err(DbError::from)
+            let mut statement = connection.prepare(&query)?;
+            let mut rows = statement.query(params![project_id.as_str()])?;
+            rows.next()?.map(map_demand).transpose()
         })
     }
 }
 
-fn map_demand(row: &rusqlite::Row<'_>) -> rusqlite::Result<Demand> {
+fn is_allowed_transition(expected: &DemandStatus, next: &DemandStatus) -> bool {
+    matches!(
+        (expected.as_str(), next.as_str()),
+        ("planned", "executing")
+            | ("executing", "awaiting_acceptance")
+            | ("awaiting_acceptance", "accepted" | "change_requested")
+            | ("executing", "blocked")
+    )
+}
+
+fn map_demand(row: &rusqlite::Row<'_>) -> Result<Demand, DbError> {
     Ok(Demand {
         id: DemandId::new(text(row, "id")?),
         project_id: ProjectId::new(text(row, "project_id")?),
         title: text(row, "title")?,
         raw_text: text(row, "raw_text")?,
-        status: parse_status(&text(row, "status")?),
+        status: parse_status(&text(row, "status")?)?,
         is_current: row.get::<_, i64>("is_current")? == 1,
     })
 }
 
-fn parse_status(status: &str) -> DemandStatus {
-    match status {
+fn parse_status(status: &str) -> Result<DemandStatus, DbError> {
+    Ok(match status {
+        "draft" => DemandStatus::Draft,
         "discovering" => DemandStatus::Discovering,
         "review_ready" => DemandStatus::ReviewReady,
         "frozen" => DemandStatus::Frozen,
@@ -216,6 +262,11 @@ fn parse_status(status: &str) -> DemandStatus {
         "blocked" => DemandStatus::Blocked,
         "paused" => DemandStatus::Paused,
         "cancelled" => DemandStatus::Cancelled,
-        _ => DemandStatus::Draft,
-    }
+        _ => {
+            return Err(DbError::InvalidPersistedState {
+                entity: "demand",
+                status: status.to_string(),
+            })
+        }
+    })
 }

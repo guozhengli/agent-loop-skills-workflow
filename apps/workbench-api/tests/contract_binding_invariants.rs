@@ -1,12 +1,13 @@
 use std::path::Path;
 
+use tempfile::TempDir;
 use workbench_api::db::repositories::{
     DemandRepository, InternalTaskRepository, LoopContractRepository, ProjectRepository,
     RunRepository, SourceOfTruthRepository, UserStoryRepository,
 };
-use workbench_api::db::Database;
+use workbench_api::db::{Database, DbError};
 use workbench_api::domain::loop_contract::{LoopContractStatus, NewLoopContract};
-use workbench_api::domain::task::NewInternalTask;
+use workbench_api::domain::task::{NewInternalTask, TaskStatus};
 use workbench_api::services::contract_service::ContractService;
 
 #[test]
@@ -45,7 +46,10 @@ fn unconfirmed_contract_rejects_run_creation() {
         .assign_contract(&task.id, &contract.id)
         .unwrap();
 
-    let error = fixture.runs.create(&task.id, "codex_cli").unwrap_err();
+    let error = fixture
+        .runs
+        .prepare_execution(&task.id, "codex_cli")
+        .unwrap_err();
 
     assert!(error.is_contract_not_confirmed());
 }
@@ -177,6 +181,10 @@ fn stale_snapshot_rejects_contract_confirmation() {
             "Implement the task",
         ))
         .unwrap();
+    fixture
+        .tasks
+        .assign_contract(&task.id, &contract.id)
+        .unwrap();
 
     fixture
         .snapshots
@@ -218,18 +226,21 @@ fn stale_task_context_rejects_run_creation() {
             "Implement the task",
         ))
         .unwrap();
-    fixture.contracts.confirm(&contract.id).unwrap();
     fixture
         .tasks
         .assign_contract(&task.id, &contract.id)
         .unwrap();
+    fixture.contracts.confirm(&contract.id).unwrap();
 
     fixture
         .tasks
         .update_context_hash(&task.id, "task_context_hash_2")
         .unwrap();
 
-    let error = fixture.runs.create(&task.id, "codex_cli").unwrap_err();
+    let error = fixture
+        .runs
+        .prepare_execution(&task.id, "codex_cli")
+        .unwrap_err();
     assert!(error.is_stale_contract_binding());
 }
 
@@ -276,6 +287,10 @@ fn contract_cannot_authorize_a_different_task() {
             "Implement only the authorized task",
         ))
         .unwrap();
+    fixture
+        .tasks
+        .assign_contract(&authorized_task.id, &contract.id)
+        .unwrap();
     fixture.contracts.confirm(&contract.id).unwrap();
     fixture
         .tasks
@@ -284,7 +299,7 @@ fn contract_cannot_authorize_a_different_task() {
 
     let error = fixture
         .runs
-        .create(&other_task.id, "codex_cli")
+        .prepare_execution(&other_task.id, "codex_cli")
         .unwrap_err();
 
     assert!(error.is_stale_contract_binding());
@@ -321,17 +336,162 @@ fn current_confirmed_binding_allows_run_creation() {
             "Implement the task",
         ))
         .unwrap();
-    fixture.contracts.confirm(&contract.id).unwrap();
     fixture
         .tasks
         .assign_contract(&task.id, &contract.id)
         .unwrap();
+    fixture.contracts.confirm(&contract.id).unwrap();
+    DemandRepository::new(Database::open(&fixture.database_path).unwrap())
+        .set_status(
+            &fixture.demand.id,
+            workbench_api::domain::demand::DemandStatus::Planned,
+        )
+        .unwrap();
 
-    let run = fixture.runs.create(&task.id, "codex_cli").unwrap();
+    let run = fixture
+        .runs
+        .prepare_execution(&task.id, "codex_cli")
+        .unwrap();
 
     assert_eq!(run.source_snapshot_id, snapshot.id);
     assert_eq!(run.source_snapshot_hash, snapshot.content_hash);
     assert_eq!(run.task_context_hash, task.task_context_hash);
+    assert_eq!(run.status, workbench_api::domain::run::RunStatus::Preparing);
+    assert_eq!(
+        fixture.tasks.find(&task.id).unwrap().unwrap().status,
+        TaskStatus::Running
+    );
+}
+
+#[test]
+fn confirmation_atomically_promotes_the_bound_task_to_ready() {
+    let fixture = Fixture::new();
+    let (task, contract) = fixture.bound_draft_contract();
+
+    assert_eq!(
+        fixture.tasks.find(&task.id).unwrap().unwrap().status,
+        TaskStatus::NotStarted
+    );
+
+    fixture.contracts.confirm(&contract.id).unwrap();
+
+    assert_eq!(
+        fixture
+            .contracts
+            .find(&contract.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        LoopContractStatus::Confirmed
+    );
+    assert_eq!(
+        fixture.tasks.find(&task.id).unwrap().unwrap().status,
+        TaskStatus::Ready
+    );
+}
+
+#[test]
+fn task_promotion_failure_rolls_back_contract_confirmation() {
+    let fixture = Fixture::new();
+    let (task, contract) = fixture.bound_draft_contract();
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_contract_task_promotion
+             BEFORE UPDATE OF status ON internal_tasks
+             WHEN OLD.id = '{}'
+              AND OLD.status = 'not_started'
+              AND NEW.status = 'ready'
+             BEGIN
+               SELECT RAISE(FAIL, 'injected task promotion failure');
+             END;",
+            task.id.as_str()
+        ))
+        .unwrap();
+
+    let error = fixture.contracts.confirm(&contract.id).unwrap_err();
+
+    assert!(matches!(error, DbError::Sqlite(_)));
+    assert_eq!(
+        fixture
+            .contracts
+            .find(&contract.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        LoopContractStatus::Draft
+    );
+    assert_eq!(
+        fixture.tasks.find(&task.id).unwrap().unwrap().status,
+        TaskStatus::NotStarted
+    );
+}
+
+#[test]
+fn repeated_confirmation_does_not_regress_a_running_task() {
+    let fixture = Fixture::new();
+    let (task, contract) = fixture.bound_draft_contract();
+    fixture.contracts.confirm(&contract.id).unwrap();
+    fixture
+        .tasks
+        .transition(&task.id, TaskStatus::Ready, TaskStatus::Running)
+        .unwrap();
+
+    fixture.contracts.confirm(&contract.id).unwrap();
+
+    assert_eq!(
+        fixture.tasks.find(&task.id).unwrap().unwrap().status,
+        TaskStatus::Running
+    );
+}
+
+#[test]
+fn repeated_confirmation_repairs_historical_confirmed_not_started_binding() {
+    let fixture = Fixture::new();
+    let (task, contract) = fixture.bound_draft_contract();
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute(
+            "UPDATE loop_contracts
+             SET status = 'confirmed', confirmed_at = CURRENT_TIMESTAMP
+             WHERE id = ?1",
+            [contract.id.as_str()],
+        )
+        .unwrap();
+
+    fixture.contracts.confirm(&contract.id).unwrap();
+
+    assert_eq!(
+        fixture.tasks.find(&task.id).unwrap().unwrap().status,
+        TaskStatus::Ready
+    );
+}
+
+#[test]
+fn historical_confirmed_not_started_binding_is_not_promoted_when_stale() {
+    let fixture = Fixture::new();
+    let (task, contract) = fixture.bound_draft_contract();
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    connection
+        .execute(
+            "UPDATE loop_contracts
+             SET status = 'confirmed', confirmed_at = CURRENT_TIMESTAMP
+             WHERE id = ?1",
+            [contract.id.as_str()],
+        )
+        .unwrap();
+    fixture
+        .snapshots
+        .create_current(&fixture.demand.id, "replacement_snapshot_hash")
+        .unwrap();
+
+    let error = fixture.contracts.confirm(&contract.id).unwrap_err();
+
+    assert!(error.is_stale_contract_binding());
+    assert_eq!(
+        fixture.tasks.find(&task.id).unwrap().unwrap().status,
+        TaskStatus::NotStarted
+    );
 }
 
 #[test]
@@ -365,6 +525,10 @@ fn verification_commands_are_immutable_after_contract_confirmation() {
             "Implement the task",
         ))
         .unwrap();
+    fixture
+        .tasks
+        .assign_contract(&task.id, &contract.id)
+        .unwrap();
     fixture.contracts.confirm(&contract.id).unwrap();
 
     let error = fixture
@@ -376,7 +540,7 @@ fn verification_commands_are_immutable_after_contract_confirmation() {
     let review = fixture.contracts.review(&contract.id).unwrap().unwrap();
     assert_eq!(review.task_id, task.id);
     assert_eq!(review.terms.verification_commands, vec!["cargo test"]);
-    assert!(!review.execution_authorized);
+    assert!(review.execution_authorized);
 }
 
 #[test]
@@ -458,6 +622,8 @@ fn public_contract_service_requires_completed_delivery_plan_provenance() {
 }
 
 struct Fixture {
+    _temp: TempDir,
+    database_path: std::path::PathBuf,
     project: workbench_api::domain::project::Project,
     demand: workbench_api::domain::demand::Demand,
     snapshots: SourceOfTruthRepository,
@@ -470,7 +636,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let db = Database::open_in_memory().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let database_path = temp.path().join("workbench.db");
+        let db = Database::open(&database_path).unwrap();
         let projects = ProjectRepository::new(db.clone());
         let demands = DemandRepository::new(db.clone());
         let project = projects
@@ -481,6 +649,8 @@ impl Fixture {
             .unwrap();
 
         Self {
+            _temp: temp,
+            database_path,
             project,
             demand,
             snapshots: SourceOfTruthRepository::new(db.clone()),
@@ -490,5 +660,43 @@ impl Fixture {
             contract_service: ContractService::new(db.clone()),
             runs: RunRepository::new(db),
         }
+    }
+
+    fn bound_draft_contract(
+        &self,
+    ) -> (
+        workbench_api::domain::task::InternalTask,
+        workbench_api::domain::loop_contract::LoopContract,
+    ) {
+        let snapshot = self
+            .snapshots
+            .create_current(&self.demand.id, "snapshot_hash_for_confirmation")
+            .unwrap();
+        let story = self
+            .stories
+            .create(&self.demand.id, &snapshot.id, "Story", "Body")
+            .unwrap();
+        let task = self
+            .tasks
+            .create(NewInternalTask::new(
+                &self.project.id,
+                &self.demand.id,
+                &story.id,
+                &snapshot.id,
+                "task_context_hash_for_confirmation",
+                "Task",
+                "Body",
+            ))
+            .unwrap();
+        let contract = self
+            .contracts
+            .create_draft(NewLoopContract::for_task(
+                &task,
+                &snapshot,
+                "Implement the task",
+            ))
+            .unwrap();
+        self.tasks.assign_contract(&task.id, &contract.id).unwrap();
+        (task, contract)
     }
 }

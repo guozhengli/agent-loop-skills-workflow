@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::agent::adapter::{
     AdapterAvailabilityStatus, AgentAdapter, AgentAdapterError, AgentEventSink, AgentProposal,
-    IterationResult,
+    IterationResult, IterationResultStatus,
 };
 use crate::agent::events::AgentEvent;
 use crate::agent::task_context::{
@@ -18,10 +18,13 @@ use crate::ai_dev_fs::layout::SOURCE_OF_TRUTH_FILES;
 use crate::ai_dev_fs::path_security::{read_file_within_root, PathAccessError};
 pub use crate::db::repositories::RunEventRecord;
 
-use crate::db::repositories::{InternalTaskRepository, RunEventRepository, RunRepository};
+use crate::db::repositories::{
+    DemandRepository, InternalTaskRepository, RunEventRepository, RunRepository,
+};
 use crate::db::{Database, DbError};
-use crate::domain::ids::{RunId, TaskId};
-use crate::domain::run::Run;
+use crate::domain::demand::DemandStatus;
+use crate::domain::ids::{DemandId, RunId, TaskId};
+use crate::domain::run::{Run, RunStatus};
 use crate::domain::task::TaskStatus;
 
 use super::disposition::CoordinatorDisposition;
@@ -92,8 +95,12 @@ impl LoopCoordinator {
         verifier: &mut impl VerificationRunner,
         reviewer: &mut impl ChangeReviewer,
     ) -> Result<CoordinatorOutcome, CoordinatorError> {
-        if let Some((run_id, sequence)) = self.interrupted_iteration_for_task(task_id)? {
-            self.block_interrupted_iteration(task_id, &run_id, sequence)?;
+        if let Some((run_id, sequence, needs_blocking)) =
+            self.interrupted_iteration_for_task(task_id)?
+        {
+            if needs_blocking {
+                self.block_interrupted_iteration(task_id, &run_id, sequence)?;
+            }
             return Err(CoordinatorError::InterruptedIteration { run_id, sequence });
         }
         let active_run = self.runs.active_for_task(task_id)?;
@@ -125,7 +132,7 @@ impl LoopCoordinator {
         }
         let run = match active_run {
             Some(run) => run,
-            None => self.runs.start_execution(task_id, adapter.kind())?,
+            None => self.runs.prepare_execution(task_id, adapter.kind())?,
         };
         let guarded = match self.guard.validate_task(task_id, Some(&run.id)) {
             Ok(guarded) => guarded,
@@ -144,6 +151,7 @@ impl LoopCoordinator {
         }
 
         let sequence = history.usage.iterations + 1;
+        self.begin_planning(&run, sequence)?;
         let context = IterationContext {
             run_id: run.id.clone(),
             task_id: guarded.task.id.clone(),
@@ -184,6 +192,7 @@ impl LoopCoordinator {
                         return Err(error.into());
                     }
                 };
+                self.mark_execution_started(&run, sequence)?;
                 let mut result = match adapter.execute_streaming(
                     &context,
                     &proposal,
@@ -215,6 +224,7 @@ impl LoopCoordinator {
                     "adapter_reported_changed_files": adapter_changed_files,
                     "workspace_observed_changed_files": actual_changed_files,
                 });
+                self.mark_execution_completed(&run, sequence)?;
                 let post_guard =
                     self.guard
                         .inspect_result(&guarded, &run.id, &guard, &result.changed_files);
@@ -237,6 +247,7 @@ impl LoopCoordinator {
                         Some(reason),
                     )
                 } else {
+                    self.mark_verification_started(&run, &guarded, sequence)?;
                     let verification_context = VerificationContext {
                         iteration: context.clone(),
                         authorized_commands: guard
@@ -255,6 +266,7 @@ impl LoopCoordinator {
                             return Err(error.into());
                         }
                     };
+                    self.mark_verification_completed(&run, sequence)?;
                     let review_context = match self.review_context(&guarded, &context) {
                         Ok(context) => context,
                         Err(error) => {
@@ -269,6 +281,7 @@ impl LoopCoordinator {
                             return Err(error.into());
                         }
                     };
+                    self.mark_review_completed(&run, sequence)?;
                     let progress = evaluate_progress(
                         history.last_state_hash.as_deref(),
                         history.last_failure_class.as_deref(),
@@ -358,33 +371,56 @@ impl LoopCoordinator {
     pub fn latest_run(&self, task_id: &TaskId) -> Result<Option<Run>, CoordinatorError> {
         self.db
             .with_connection(|connection| {
-                connection
+                let raw = connection
                     .query_row(
                         "SELECT id, task_id, loop_contract_id, source_snapshot_id,
                                 source_snapshot_hash, task_context_hash, adapter_kind, status, attempt
                          FROM runs WHERE task_id = ?1 ORDER BY attempt DESC LIMIT 1",
                         params![task_id.as_str()],
                         |row| {
-                            Ok(Run {
-                                id: RunId::new(row.get::<_, String>(0)?),
-                                task_id: TaskId::new(row.get::<_, String>(1)?),
-                                loop_contract_id: crate::domain::ids::LoopContractId::new(
-                                    row.get::<_, String>(2)?,
-                                ),
-                                source_snapshot_id:
-                                    crate::domain::ids::SourceOfTruthSnapshotId::new(
-                                        row.get::<_, String>(3)?,
-                                    ),
-                                source_snapshot_hash: row.get(4)?,
-                                task_context_hash: row.get(5)?,
-                                adapter_kind: row.get(6)?,
-                                status: parse_run_status(&row.get::<_, String>(7)?),
-                                attempt: row.get(8)?,
-                            })
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get::<_, String>(4)?,
+                                row.get::<_, String>(5)?,
+                                row.get::<_, String>(6)?,
+                                row.get::<_, String>(7)?,
+                                row.get::<_, i64>(8)?,
+                            ))
                         },
                     )
-                    .optional()
-                    .map_err(DbError::from)
+                    .optional()?;
+                raw.map(
+                    |(
+                        id,
+                        task_id,
+                        loop_contract_id,
+                        source_snapshot_id,
+                        source_snapshot_hash,
+                        task_context_hash,
+                        adapter_kind,
+                        status,
+                        attempt,
+                    )| {
+                        Ok(Run {
+                            id: RunId::new(id),
+                            task_id: TaskId::new(task_id),
+                            loop_contract_id: crate::domain::ids::LoopContractId::new(
+                                loop_contract_id,
+                            ),
+                            source_snapshot_id:
+                                crate::domain::ids::SourceOfTruthSnapshotId::new(source_snapshot_id),
+                            source_snapshot_hash,
+                            task_context_hash,
+                            adapter_kind,
+                            status: parse_run_status(&status)?,
+                            attempt,
+                        })
+                    },
+                )
+                .transpose()
             })
             .map_err(CoordinatorError::from)
     }
@@ -466,8 +502,10 @@ impl LoopCoordinator {
                  LEFT JOIN coordinator_dispositions cd ON cd.iteration_id = i.id
                  WHERE i.run_id = ?1 ORDER BY i.sequence",
             )?;
-            let rows = statement.query_map(params![run_id.as_str()], |row| {
-                Ok(IterationAudit {
+            let mut rows = statement.query(params![run_id.as_str()])?;
+            let mut iterations = Vec::new();
+            while let Some(row) = rows.next()? {
+                iterations.push(IterationAudit {
                     sequence: row.get(0)?,
                     proposal_persisted: row.get(1)?,
                     guard_persisted: row.get(2)?,
@@ -477,11 +515,11 @@ impl LoopCoordinator {
                     progress_persisted: row.get(6)?,
                     disposition_persisted: row.get(7)?,
                     material_decisions_persisted: row.get(8)?,
-                    disposition: parse_disposition(&row.get::<_, String>(9)?),
-                })
-            })?;
+                    disposition: parse_disposition(&row.get::<_, String>(9)?)?,
+                });
+            }
             Ok(RunAudit {
-                iterations: rows.collect::<Result<Vec<_>, _>>()?,
+                iterations,
             })
         })
         .map_err(CoordinatorError::from)
@@ -532,39 +570,47 @@ impl LoopCoordinator {
         }
         self.db.with_connection(|connection| {
             let transaction = connection.unchecked_transaction()?;
-            let task = transaction
+            let blocked_run_id = transaction
                 .query_row(
-                    "SELECT demand_id, status FROM internal_tasks WHERE id = ?1",
+                    "SELECT r.id
+                     FROM runs r
+                     WHERE r.task_id = ?1
+                       AND r.status = 'blocked'
+                       AND EXISTS(
+                         SELECT 1 FROM run_events e
+                         WHERE e.run_id = r.id AND e.event_type = 'run_blocked'
+                       )
+                     ORDER BY r.attempt DESC, r.rowid DESC LIMIT 1",
                     params![task_id.as_str()],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    |row| row.get::<_, String>(0),
                 )
                 .optional()?
                 .ok_or(DbError::NotFound)?;
-            if task.1 != "blocked" {
-                return Err(DbError::InvalidTaskStatus);
-            }
+            let blocked_run_id = RunId::new(blocked_run_id);
+            let recovery_decision_ids =
+                load_open_recovery_decisions(&transaction, task_id, &blocked_run_id)?;
+            let decision_id = match recovery_decision_ids.as_slice() {
+                [decision_id] => decision_id,
+                [] => return Err(DbError::NotFound),
+                _ => return Err(DbError::ConflictingRecoveryDecisions),
+            };
             let changed = transaction.execute(
                 "UPDATE decisions
                  SET status = 'resolved', resolution = ?1, resolved_at = CURRENT_TIMESTAMP
-                 WHERE id = (
-                   SELECT id FROM decisions
-                   WHERE task_id = ?2 AND status = 'open'
-                   ORDER BY created_at DESC, rowid DESC LIMIT 1
-                 )",
-                params![resolution, task_id.as_str()],
+                 WHERE id = ?2 AND task_id = ?3 AND run_id = ?4 AND status = 'open'",
+                params![
+                    resolution,
+                    decision_id,
+                    task_id.as_str(),
+                    blocked_run_id.as_str()
+                ],
             )?;
-            if changed == 0 {
-                return Err(DbError::NotFound);
+            if changed != 1 {
+                return Err(DbError::InvalidStateTransition);
             }
-            transaction.execute(
-                "UPDATE internal_tasks SET status = 'ready', updated_at = CURRENT_TIMESTAMP
-                 WHERE id = ?1",
-                params![task_id.as_str()],
-            )?;
-            transaction.execute(
-                "UPDATE demands SET status = 'planned', updated_at = CURRENT_TIMESTAMP
-                 WHERE id = ?1",
-                params![task.0],
+            RunRepository::recover_blocked_task_for_user_resolution_in_transaction(
+                &transaction,
+                task_id,
             )?;
             transaction.commit()?;
             Ok(())
@@ -575,30 +621,28 @@ impl LoopCoordinator {
     fn interrupted_iteration_for_task(
         &self,
         task_id: &TaskId,
-    ) -> Result<Option<(RunId, i64)>, CoordinatorError> {
+    ) -> Result<Option<(RunId, i64, bool)>, CoordinatorError> {
         self.db
             .with_connection(|connection| {
-                connection
-                    .query_row(
-                        "SELECT r.id, i.sequence FROM run_iterations i
-                         JOIN runs r ON r.id = i.run_id
-                         WHERE r.task_id = ?1
-                           AND (
-                             i.status = 'prepared'
-                             OR (
-                               i.status = 'interrupted'
-                               AND EXISTS (
-                                 SELECT 1 FROM decisions d
-                                 WHERE d.run_id = r.id AND d.status = 'open'
-                               )
-                             )
-                           )
-                         ORDER BY r.attempt DESC, i.sequence DESC LIMIT 1",
-                        params![task_id.as_str()],
-                        |row| Ok((RunId::new(row.get::<_, String>(0)?), row.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(DbError::from)
+                let mut statement = connection.prepare(
+                    "SELECT r.id, i.sequence, i.status FROM run_iterations i
+                     JOIN runs r ON r.id = i.run_id
+                     WHERE r.task_id = ?1
+                       AND i.status IN ('prepared', 'interrupted')
+                     ORDER BY r.attempt DESC, i.sequence DESC",
+                )?;
+                let mut rows = statement.query(params![task_id.as_str()])?;
+                while let Some(row) = rows.next()? {
+                    let run_id = RunId::new(row.get::<_, String>(0)?);
+                    let sequence = row.get(1)?;
+                    if row.get::<_, String>(2)? == "prepared" {
+                        return Ok(Some((run_id, sequence, true)));
+                    }
+                    if !load_open_recovery_decisions(connection, task_id, &run_id)?.is_empty() {
+                        return Ok(Some((run_id, sequence, false)));
+                    }
+                }
+                Ok(None)
             })
             .map_err(CoordinatorError::from)
     }
@@ -623,12 +667,145 @@ impl LoopCoordinator {
             self.run_events.append_in_transaction(
                 &transaction,
                 &run.id,
+                "planning_completed",
+                &json!({ "sequence": sequence }),
+            )?;
+            self.run_events.append_in_transaction(
+                &transaction,
+                &run.id,
+                if guard.status == GuardStatus::Authorized {
+                    "guard_authorized"
+                } else {
+                    "guard_blocked"
+                },
+                &json!({ "sequence": sequence, "status": guard.status.as_str() }),
+            )?;
+            self.run_events.append_in_transaction(
+                &transaction,
+                &run.id,
                 "iteration_prepared",
                 &json!({ "sequence": sequence }),
             )?;
             transaction.commit()?;
             Ok(())
         })?;
+        Ok(())
+    }
+
+    fn begin_planning(&self, run: &Run, sequence: i64) -> Result<(), CoordinatorError> {
+        self.db.with_connection(|connection| {
+            let transaction = connection.unchecked_transaction()?;
+            let status = transaction.query_row(
+                "SELECT status FROM runs WHERE id = ?1",
+                params![run.id.as_str()],
+                |row| row.get::<_, String>(0),
+            )?;
+            if status == "preparing" {
+                RunRepository::transition_in_transaction(
+                    &transaction,
+                    &run.id,
+                    RunStatus::Preparing,
+                    RunStatus::Running,
+                )?;
+            } else if status != "running" {
+                return Err(DbError::InvalidStateTransition);
+            }
+            self.run_events.append_in_transaction(
+                &transaction,
+                &run.id,
+                "planning_started",
+                &json!({ "sequence": sequence }),
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn mark_execution_started(&self, run: &Run, sequence: i64) -> Result<(), CoordinatorError> {
+        self.run_events.append(
+            &run.id,
+            "execution_started",
+            json!({ "sequence": sequence }),
+        )?;
+        Ok(())
+    }
+
+    fn mark_execution_completed(&self, run: &Run, sequence: i64) -> Result<(), CoordinatorError> {
+        self.run_events.append(
+            &run.id,
+            "execution_completed",
+            json!({ "sequence": sequence }),
+        )?;
+        Ok(())
+    }
+
+    fn mark_verification_started(
+        &self,
+        run: &Run,
+        guarded: &GuardedTask,
+        sequence: i64,
+    ) -> Result<(), CoordinatorError> {
+        self.db.with_connection(|connection| {
+            let transaction = connection.unchecked_transaction()?;
+            RunRepository::transition_in_transaction(
+                &transaction,
+                &run.id,
+                RunStatus::Running,
+                RunStatus::Verifying,
+            )?;
+            InternalTaskRepository::transition_in_transaction(
+                &transaction,
+                &guarded.task.id,
+                TaskStatus::Running,
+                TaskStatus::Verifying,
+            )?;
+            self.run_events.append_in_transaction(
+                &transaction,
+                &run.id,
+                "verification_started",
+                &json!({ "sequence": sequence }),
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn mark_verification_completed(
+        &self,
+        run: &Run,
+        sequence: i64,
+    ) -> Result<(), CoordinatorError> {
+        self.db.with_connection(|connection| {
+            let transaction = connection.unchecked_transaction()?;
+            RunRepository::transition_in_transaction(
+                &transaction,
+                &run.id,
+                RunStatus::Verifying,
+                RunStatus::Reviewing,
+            )?;
+            self.run_events.append_in_transaction(
+                &transaction,
+                &run.id,
+                "verification_completed",
+                &json!({ "sequence": sequence }),
+            )?;
+            self.run_events.append_in_transaction(
+                &transaction,
+                &run.id,
+                "review_started",
+                &json!({ "sequence": sequence }),
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn mark_review_completed(&self, run: &Run, sequence: i64) -> Result<(), CoordinatorError> {
+        self.run_events
+            .append(&run.id, "review_completed", json!({ "sequence": sequence }))?;
         Ok(())
     }
 
@@ -645,34 +822,23 @@ impl LoopCoordinator {
                 params![task_id.as_str()],
                 |row| row.get::<_, String>(0),
             )?;
-            transaction.execute(
-                "UPDATE runs SET status = 'blocked', finished_at = CURRENT_TIMESTAMP,
-                                 stop_reason = 'interrupted iteration requires review'
-                 WHERE id = ?1",
-                params![run_id.as_str()],
+            terminate_active_workflow_in_transaction(
+                &transaction,
+                run_id,
+                task_id,
+                &DemandId::new(demand_id.clone()),
+                WorkflowTerminalStatus::Blocked,
+                "interrupted iteration requires review",
             )?;
-            transaction.execute(
+            let interrupted = transaction.execute(
                 "UPDATE run_iterations SET status = 'interrupted', finished_at = CURRENT_TIMESTAMP
                  WHERE run_id = ?1 AND sequence = ?2 AND status = 'prepared'",
                 params![run_id.as_str(), sequence],
             )?;
-            transaction.execute(
-                "UPDATE internal_tasks SET status = 'blocked', updated_at = CURRENT_TIMESTAMP
-                 WHERE id = ?1",
-                params![task_id.as_str()],
-            )?;
-            transaction.execute(
-                "UPDATE demands SET status = 'blocked', updated_at = CURRENT_TIMESTAMP
-                 WHERE id = ?1",
-                params![demand_id],
-            )?;
-            let existing = transaction.query_row(
-                "SELECT COUNT(*) FROM decisions
-                 WHERE task_id = ?1 AND run_id = ?2 AND status = 'open'",
-                params![task_id.as_str(), run_id.as_str()],
-                |row| row.get::<_, i64>(0),
-            )?;
-            if existing == 0 {
+            if interrupted != 1 {
+                return Err(DbError::InvalidStateTransition);
+            }
+            if load_open_recovery_decisions(&transaction, task_id, run_id)?.is_empty() {
                 let packet = EscalationPacket {
                     affected_boundary: "runtime_recovery".to_string(),
                     evidence: vec![format!(
@@ -701,6 +867,15 @@ impl LoopCoordinator {
                     ],
                 )?;
             }
+            self.run_events.append_in_transaction(
+                &transaction,
+                run_id,
+                "run_blocked",
+                &json!({
+                    "sequence": sequence,
+                    "reason": "interrupted iteration requires review",
+                }),
+            )?;
             transaction.commit()?;
             Ok(())
         })?;
@@ -715,20 +890,46 @@ impl LoopCoordinator {
     ) -> Result<(), CoordinatorError> {
         self.db.with_connection(|connection| {
             let transaction = connection.unchecked_transaction()?;
-            transaction.execute(
-                "UPDATE runs SET status = 'failed', finished_at = CURRENT_TIMESTAMP,
-                                 stop_reason = ?1 WHERE id = ?2",
-                params![reason, run.id.as_str()],
+            terminate_active_workflow_in_transaction(
+                &transaction,
+                &run.id,
+                &guarded.task.id,
+                &guarded.task.demand_id,
+                WorkflowTerminalStatus::Failed,
+                reason,
             )?;
+            let packet = EscalationPacket {
+                affected_boundary: "runtime_failure".to_string(),
+                evidence: vec![reason.to_string()],
+                options: vec![
+                    "Inspect the failed attempt and revise the task or contract".to_string(),
+                    "Cancel the task".to_string(),
+                ],
+                recommendation: "Inspect the failure before authorizing any new work".to_string(),
+                resumes_after: "A user decides whether a replacement task or contract is required."
+                    .to_string(),
+            };
             transaction.execute(
-                "UPDATE internal_tasks SET status = 'ready', updated_at = CURRENT_TIMESTAMP
-                 WHERE id = ?1",
-                params![guarded.task.id.as_str()],
+                "INSERT INTO decisions
+                 (id, project_id, demand_id, task_id, run_id, status, reason,
+                  question, options_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7, ?8)",
+                params![
+                    id("decision"),
+                    guarded.task.project_id.as_str(),
+                    guarded.task.demand_id.as_str(),
+                    guarded.task.id.as_str(),
+                    run.id.as_str(),
+                    reason,
+                    "Review the failed attempt and choose the next bounded action.",
+                    json_text(&packet)?,
+                ],
             )?;
-            transaction.execute(
-                "UPDATE demands SET status = 'planned', updated_at = CURRENT_TIMESTAMP
-                 WHERE id = ?1",
-                params![guarded.task.demand_id.as_str()],
+            self.run_events.append_in_transaction(
+                &transaction,
+                &run.id,
+                "run_failed",
+                &json!({ "reason": reason }),
             )?;
             transaction.commit()?;
             Ok(())
@@ -749,20 +950,13 @@ impl LoopCoordinator {
                 params![task_id.as_str()],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )?;
-            transaction.execute(
-                "UPDATE runs SET status = 'blocked', finished_at = CURRENT_TIMESTAMP,
-                                 stop_reason = ?1 WHERE id = ?2",
-                params![reason, run_id.as_str()],
-            )?;
-            transaction.execute(
-                "UPDATE internal_tasks SET status = 'blocked', updated_at = CURRENT_TIMESTAMP
-                 WHERE id = ?1",
-                params![task_id.as_str()],
-            )?;
-            transaction.execute(
-                "UPDATE demands SET status = 'blocked', updated_at = CURRENT_TIMESTAMP
-                 WHERE id = ?1",
-                params![demand_id],
+            terminate_active_workflow_in_transaction(
+                &transaction,
+                run_id,
+                task_id,
+                &DemandId::new(demand_id.clone()),
+                WorkflowTerminalStatus::Blocked,
+                reason,
             )?;
             let packet = EscalationPacket {
                 affected_boundary: "execution_authority".to_string(),
@@ -794,6 +988,12 @@ impl LoopCoordinator {
                     "Resolve the stale execution authority before retrying this task.",
                     json_text(&packet)?,
                 ],
+            )?;
+            self.run_events.append_in_transaction(
+                &transaction,
+                run_id,
+                "run_blocked",
+                &json!({ "reason": reason }),
             )?;
             transaction.commit()?;
             Ok(())
@@ -836,11 +1036,20 @@ impl LoopCoordinator {
                             Ok((
                                 row.get::<_, String>(0)?,
                                 row.get::<_, Option<String>>(1)?,
-                                parse_disposition(&row.get::<_, String>(2)?),
+                                row.get::<_, String>(2)?,
                             ))
                         },
                     )
                     .optional()?;
+                let latest = latest
+                    .map(|(state_hash, failure_class, disposition)| {
+                        Ok::<(String, Option<String>, CoordinatorDisposition), DbError>((
+                            state_hash,
+                            failure_class,
+                            parse_disposition(&disposition)?,
+                        ))
+                    })
+                    .transpose()?;
                 let consecutive_no_progress = connection.query_row(
                     "SELECT COUNT(*) FROM progress_evaluations pe
                      JOIN run_iterations i ON i.id = pe.iteration_id
@@ -996,6 +1205,15 @@ impl LoopCoordinator {
             self.run_events.append_in_transaction(
                 &transaction,
                 &record.run.id,
+                "iteration_disposition",
+                &json!({
+                    "sequence": record.sequence,
+                    "disposition": record.disposition,
+                }),
+            )?;
+            self.run_events.append_in_transaction(
+                &transaction,
+                &record.run.id,
                 "iteration_persisted",
                 &json!({
                     "sequence": record.sequence,
@@ -1008,8 +1226,9 @@ impl LoopCoordinator {
             ) {
                 let reason = disposition_reasons(&record);
                 let packet = EscalationPacket {
-                    affected_boundary: affected_boundary(record.guard),
+                    affected_boundary: "contract_or_scope".to_string(),
                     evidence: vec![
+                        affected_boundary(record.guard),
                         record.verification.summary.clone(),
                         record.review.summary.clone(),
                     ],
@@ -1038,7 +1257,45 @@ impl LoopCoordinator {
                     ],
                 )?;
             }
-            persist_workflow_statuses(&transaction, &record)?;
+            persist_workflow_statuses(&transaction, &iteration_id, &record)?;
+            match record.disposition {
+                CoordinatorDisposition::Passed => {
+                    self.run_events.append_in_transaction(
+                        &transaction,
+                        &record.run.id,
+                        "run_passed",
+                        &json!({
+                            "sequence": record.sequence,
+                            "disposition": record.disposition.as_str(),
+                        }),
+                    )?;
+                }
+                CoordinatorDisposition::Failed => {
+                    self.run_events.append_in_transaction(
+                        &transaction,
+                        &record.run.id,
+                        "run_failed",
+                        &json!({
+                            "sequence": record.sequence,
+                            "disposition": record.disposition.as_str(),
+                            "reason": disposition_reasons(&record),
+                        }),
+                    )?;
+                }
+                CoordinatorDisposition::Paused | CoordinatorDisposition::Escalated => {
+                    self.run_events.append_in_transaction(
+                        &transaction,
+                        &record.run.id,
+                        "run_blocked",
+                        &json!({
+                            "sequence": record.sequence,
+                            "disposition": record.disposition.as_str(),
+                            "reason": disposition_reasons(&record),
+                        }),
+                    )?;
+                }
+                CoordinatorDisposition::Continue | CoordinatorDisposition::Retry => {}
+            }
             if self
                 .fail_after_iteration_persist
                 .swap(false, Ordering::SeqCst)
@@ -1113,29 +1370,195 @@ fn persist_proposal_and_guard(
 
 fn persist_workflow_statuses(
     transaction: &rusqlite::Transaction<'_>,
+    iteration_id: &str,
     record: &PersistIteration<'_>,
 ) -> Result<(), DbError> {
-    let statuses = match record.disposition {
-        CoordinatorDisposition::Continue | CoordinatorDisposition::Retry => return Ok(()),
-        CoordinatorDisposition::Passed => ("passed", "passed", "awaiting_acceptance"),
-        CoordinatorDisposition::Paused | CoordinatorDisposition::Escalated => {
-            ("blocked", "blocked", "blocked")
+    let stage = terminal_stage(transaction, record)?;
+    match record.disposition {
+        CoordinatorDisposition::Continue | CoordinatorDisposition::Retry => {
+            if stage != TerminalStage::Reviewed {
+                return Err(DbError::InvalidStateTransition);
+            }
+            RunRepository::rewind_review_for_next_iteration_in_transaction(
+                transaction,
+                iteration_id,
+                &record.run.id,
+                &record.guarded.task.id,
+            )?;
         }
-        CoordinatorDisposition::Failed => ("failed", "failed", "blocked"),
+        CoordinatorDisposition::Passed => {
+            if stage != TerminalStage::Reviewed {
+                return Err(DbError::InvalidStateTransition);
+            }
+            RunRepository::transition_in_transaction(
+                transaction,
+                &record.run.id,
+                RunStatus::Reviewing,
+                RunStatus::Passed,
+            )?;
+            InternalTaskRepository::transition_in_transaction(
+                transaction,
+                &record.guarded.task.id,
+                TaskStatus::Verifying,
+                TaskStatus::Passed,
+            )?;
+            DemandRepository::transition_in_transaction(
+                transaction,
+                &record.guarded.task.demand_id,
+                DemandStatus::Executing,
+                DemandStatus::AwaitingAcceptance,
+            )?;
+        }
+        CoordinatorDisposition::Paused | CoordinatorDisposition::Escalated => {
+            let (expected_run, expected_task) = terminal_expected_statuses(stage, record)?;
+            RunRepository::transition_in_transaction(
+                transaction,
+                &record.run.id,
+                expected_run,
+                RunStatus::Blocked,
+            )?;
+            InternalTaskRepository::transition_in_transaction(
+                transaction,
+                &record.guarded.task.id,
+                expected_task,
+                TaskStatus::Blocked,
+            )?;
+            DemandRepository::transition_in_transaction(
+                transaction,
+                &record.guarded.task.demand_id,
+                DemandStatus::Executing,
+                DemandStatus::Blocked,
+            )?;
+        }
+        CoordinatorDisposition::Failed => {
+            let (expected_run, expected_task) = terminal_expected_statuses(stage, record)?;
+            RunRepository::transition_in_transaction(
+                transaction,
+                &record.run.id,
+                expected_run,
+                RunStatus::Failed,
+            )?;
+            InternalTaskRepository::transition_in_transaction(
+                transaction,
+                &record.guarded.task.id,
+                expected_task,
+                TaskStatus::Failed,
+            )?;
+            DemandRepository::transition_in_transaction(
+                transaction,
+                &record.guarded.task.demand_id,
+                DemandStatus::Executing,
+                DemandStatus::Blocked,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum WorkflowTerminalStatus {
+    Failed,
+    Blocked,
+}
+
+fn terminate_active_workflow_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    run_id: &RunId,
+    task_id: &TaskId,
+    demand_id: &DemandId,
+    terminal: WorkflowTerminalStatus,
+    reason: &str,
+) -> Result<(), DbError> {
+    let (run_status, task_status) = transaction
+        .query_row(
+            "SELECT r.status, t.status
+             FROM runs r
+             JOIN internal_tasks t ON t.id = r.task_id
+             WHERE r.id = ?1 AND r.task_id = ?2 AND t.demand_id = ?3",
+            params![run_id.as_str(), task_id.as_str(), demand_id.as_str()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .ok_or(DbError::NotFound)?;
+    let (expected_run, expected_task) = match (run_status.as_str(), task_status.as_str()) {
+        ("queued", "running") => (RunStatus::Queued, TaskStatus::Running),
+        ("preparing", "running") => (RunStatus::Preparing, TaskStatus::Running),
+        ("running", "running") => (RunStatus::Running, TaskStatus::Running),
+        ("verifying", "verifying") => (RunStatus::Verifying, TaskStatus::Verifying),
+        ("reviewing", "verifying") => (RunStatus::Reviewing, TaskStatus::Verifying),
+        _ => return Err(DbError::InvalidStateTransition),
     };
+    let (terminal_run, terminal_task) = match terminal {
+        WorkflowTerminalStatus::Failed => (RunStatus::Failed, TaskStatus::Failed),
+        WorkflowTerminalStatus::Blocked => (RunStatus::Blocked, TaskStatus::Blocked),
+    };
+    RunRepository::transition_in_transaction(transaction, run_id, expected_run, terminal_run)?;
     transaction.execute(
-        "UPDATE internal_tasks SET status = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
-        params![statuses.0, record.guarded.task.id.as_str()],
+        "UPDATE runs SET stop_reason = ?1 WHERE id = ?2",
+        params![reason, run_id.as_str()],
     )?;
-    transaction.execute(
-        "UPDATE runs SET status = ?1, finished_at = CURRENT_TIMESTAMP WHERE id = ?2",
-        params![statuses.1, record.run.id.as_str()],
+    InternalTaskRepository::transition_in_transaction(
+        transaction,
+        task_id,
+        expected_task,
+        terminal_task,
     )?;
-    transaction.execute(
-        "UPDATE demands SET status = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
-        params![statuses.2, record.guarded.task.demand_id.as_str()],
+    DemandRepository::transition_in_transaction(
+        transaction,
+        demand_id,
+        DemandStatus::Executing,
+        DemandStatus::Blocked,
     )?;
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalStage {
+    GuardStopped,
+    Reviewed,
+}
+
+fn terminal_stage(
+    transaction: &rusqlite::Transaction<'_>,
+    record: &PersistIteration<'_>,
+) -> Result<TerminalStage, DbError> {
+    let statuses = transaction
+        .query_row(
+            "SELECT r.status, t.status
+             FROM runs r
+             JOIN internal_tasks t ON t.id = r.task_id
+             WHERE r.id = ?1 AND t.id = ?2",
+            params![record.run.id.as_str(), record.guarded.task.id.as_str()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .ok_or(DbError::NotFound)?;
+    match (statuses.0.as_str(), statuses.1.as_str()) {
+        ("reviewing", "verifying") => Ok(TerminalStage::Reviewed),
+        ("running", "running")
+            if record.guard.status != GuardStatus::Authorized
+                || record.post_guard_reason.is_some() =>
+        {
+            Ok(TerminalStage::GuardStopped)
+        }
+        _ => Err(DbError::InvalidStateTransition),
+    }
+}
+
+fn terminal_expected_statuses(
+    stage: TerminalStage,
+    record: &PersistIteration<'_>,
+) -> Result<(RunStatus, TaskStatus), DbError> {
+    match stage {
+        TerminalStage::Reviewed => Ok((RunStatus::Reviewing, TaskStatus::Verifying)),
+        TerminalStage::GuardStopped
+            if record.guard.status != GuardStatus::Authorized
+                || record.post_guard_reason.is_some() =>
+        {
+            Ok((RunStatus::Running, TaskStatus::Running))
+        }
+        TerminalStage::GuardStopped => Err(DbError::InvalidStateTransition),
+    }
 }
 
 fn decide(
@@ -1149,6 +1572,9 @@ fn decide(
 ) -> CoordinatorDisposition {
     if current_budget_violation(guarded, usage, result).is_some() {
         return CoordinatorDisposition::Paused;
+    }
+    if result.status == IterationResultStatus::Failed {
+        return CoordinatorDisposition::Failed;
     }
     if result.completion_recommended
         && !result.change_summary.trim().is_empty()
@@ -1242,19 +1668,26 @@ fn enum_json(value: &impl Serialize) -> Result<String, serde_json::Error> {
         .to_string())
 }
 
-fn parse_disposition(value: &str) -> CoordinatorDisposition {
-    match value {
+fn parse_disposition(value: &str) -> Result<CoordinatorDisposition, DbError> {
+    Ok(match value {
         "continue" => CoordinatorDisposition::Continue,
         "retry" => CoordinatorDisposition::Retry,
         "passed" => CoordinatorDisposition::Passed,
         "paused" => CoordinatorDisposition::Paused,
         "failed" => CoordinatorDisposition::Failed,
-        _ => CoordinatorDisposition::Escalated,
-    }
+        "escalated" => CoordinatorDisposition::Escalated,
+        _ => {
+            return Err(DbError::InvalidPersistedState {
+                entity: "coordinator disposition",
+                status: value.to_string(),
+            })
+        }
+    })
 }
 
-fn parse_run_status(value: &str) -> crate::domain::run::RunStatus {
-    match value {
+fn parse_run_status(value: &str) -> Result<crate::domain::run::RunStatus, DbError> {
+    Ok(match value {
+        "queued" => crate::domain::run::RunStatus::Queued,
         "preparing" => crate::domain::run::RunStatus::Preparing,
         "running" => crate::domain::run::RunStatus::Running,
         "verifying" => crate::domain::run::RunStatus::Verifying,
@@ -1264,8 +1697,13 @@ fn parse_run_status(value: &str) -> crate::domain::run::RunStatus {
         "cancelled" => crate::domain::run::RunStatus::Cancelled,
         "blocked" => crate::domain::run::RunStatus::Blocked,
         "policy_violation" => crate::domain::run::RunStatus::PolicyViolation,
-        _ => crate::domain::run::RunStatus::Queued,
-    }
+        _ => {
+            return Err(DbError::InvalidPersistedState {
+                entity: "run",
+                status: value.to_string(),
+            })
+        }
+    })
 }
 
 fn disposition_reasons(record: &PersistIteration<'_>) -> String {
@@ -1322,6 +1760,35 @@ fn recommendation(status: GuardStatus) -> String {
             "Review the accumulated evidence before increasing budgets or changing the task.".to_string()
         }
     }
+}
+
+fn is_recovery_boundary(affected_boundary: &str) -> bool {
+    matches!(
+        affected_boundary,
+        "runtime_recovery" | "execution_authority" | "contract_or_scope" | "runtime_failure"
+    )
+}
+
+fn load_open_recovery_decisions(
+    connection: &rusqlite::Connection,
+    task_id: &TaskId,
+    run_id: &RunId,
+) -> Result<Vec<String>, DbError> {
+    let mut statement = connection.prepare(
+        "SELECT id, options_json
+         FROM decisions
+         WHERE task_id = ?1 AND run_id = ?2 AND status = 'open'
+         ORDER BY created_at, rowid",
+    )?;
+    let mut rows = statement.query(params![task_id.as_str(), run_id.as_str()])?;
+    let mut recovery_decision_ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        let packet: EscalationPacket = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        if is_recovery_boundary(&packet.affected_boundary) {
+            recovery_decision_ids.push(row.get(0)?);
+        }
+    }
+    Ok(recovery_decision_ids)
 }
 
 struct RunHistory {

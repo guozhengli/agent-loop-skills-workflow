@@ -12,21 +12,28 @@ pub struct Database {
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self, DbError> {
+        Self::open_with_busy_timeout(path, Duration::from_secs(5))
+    }
+
+    pub fn open_with_busy_timeout(path: &Path, busy_timeout: Duration) -> Result<Self, DbError> {
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
             std::fs::create_dir_all(parent)?;
         }
-        Self::from_connection(Connection::open(path)?)
+        Self::from_connection(Connection::open(path)?, busy_timeout)
     }
 
     pub fn open_in_memory() -> Result<Self, DbError> {
-        Self::from_connection(Connection::open_in_memory()?)
+        Self::from_connection(Connection::open_in_memory()?, Duration::from_secs(5))
     }
 
-    fn from_connection(mut connection: Connection) -> Result<Self, DbError> {
-        connection.busy_timeout(Duration::from_secs(5))?;
+    fn from_connection(
+        mut connection: Connection,
+        busy_timeout: Duration,
+    ) -> Result<Self, DbError> {
+        connection.busy_timeout(busy_timeout)?;
         connection.execute_batch(include_str!("../../migrations/0001_initial.sql"))?;
         connection.execute_batch(include_str!("../../migrations/0002_agentic_loop.sql"))?;
         let has_verification_registry = connection.query_row(
@@ -106,6 +113,8 @@ pub enum DbError {
     ExecutingDemandExists,
     #[error("another task run is already active for this project")]
     ActiveRunExists,
+    #[error("the local execution slot stayed busy for the full wait window; retry the operation")]
+    ExecutionSlotBusy,
     #[error("the required system loop policy has not been acknowledged")]
     PolicyNotAcknowledged,
     #[error("the task or contract is bound to stale execution context")]
@@ -128,6 +137,15 @@ pub enum DbError {
     NotFound,
     #[error("the task status does not allow this operation")]
     InvalidTaskStatus,
+    #[error("invalid workflow state transition")]
+    InvalidStateTransition,
+    #[error("invalid persisted state for {entity}: {status}")]
+    InvalidPersistedState {
+        entity: &'static str,
+        status: String,
+    },
+    #[error("multiple open recovery decisions are bound to the blocked run")]
+    ConflictingRecoveryDecisions,
     #[error("injected persistence failure")]
     InjectedPersistenceFailure,
 }
@@ -143,6 +161,10 @@ impl DbError {
 
     pub fn is_executing_demand_exists(&self) -> bool {
         matches!(self, Self::ExecutingDemandExists)
+    }
+
+    pub fn is_execution_slot_busy(&self) -> bool {
+        matches!(self, Self::ExecutionSlotBusy)
     }
 
     pub fn is_policy_not_acknowledged(&self) -> bool {

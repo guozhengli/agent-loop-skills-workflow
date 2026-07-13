@@ -408,19 +408,23 @@ Allowed edges for this slice are fixed:
 
 ```text
 Run:  queued -> preparing -> running -> verifying -> reviewing -> passed
+Run:  reviewing -> running (coordinator-owned disposition transaction only)
 Run:  queued|preparing|running|verifying|reviewing -> cancelled|failed|blocked|policy_violation
 Task: ready -> running -> verifying -> passed
+Task: not_started -> ready (only in the user Loop Contract confirmation transaction)
+Task: verifying -> running (coordinator-owned disposition transaction only)
 Task: running|verifying -> failed|blocked
 Task: passed -> change_requested
 Demand: planned -> executing -> awaiting_acceptance -> accepted|change_requested
 Demand: executing -> blocked
+Task/Demand: blocked -> ready/planned (user-resolution transaction only)
 ```
 
-Each transition uses a parameterized `UPDATE` whose `WHERE` clause matches the concrete expected status passed to the repository method, and returns `DbError::InvalidStateTransition` when the affected-row count is not one. `prepare_execution` inserts the run as `queued`, performs `queued -> preparing`, sets task `ready -> running`, sets demand `planned -> executing`, and rejects any active project run/demand in one transaction; callers therefore receive a durable `preparing` run without skipping the normative edge. New runtime/acceptance code must not use unconditional `set_status`.
+Each transition uses a parameterized `UPDATE` whose `WHERE` clause matches the concrete expected status passed to the repository method, and returns `DbError::InvalidStateTransition` when the affected-row count is not one. User Loop Contract confirmation is the only operation allowed to perform `not_started -> ready`, in the same transaction as conditional `draft -> confirmed`; `ready` does not auto-execute. Historical matching `confirmed + not_started` pairs rerun discovery, readiness, verification-registry, assigned-contract, and current-binding checks before repair; stale pairs remain `not_started`. `prepare_execution` starts an SQLite `IMMEDIATE` transaction before checking the execution slot, inserts the run as `queued`, performs `queued -> preparing`, sets task `ready -> running`, sets demand `planned -> executing`, and rejects any active project run/demand in one transaction. Concurrent connections that obtain the write lock within the local wait window return a durable winner plus a domain conflict; exhausting the production five-second window returns the typed transient `ExecutionSlotBusy` error for retry instead of `ActiveRunExists`. The public Run/Task transition APIs reject the `reviewing -> running` and `verifying -> running` back-edges. Only a coordinator-owned helper may perform both after proving that the exact iteration belongs to the run/task and has a durable `Retry` or `Continue` disposition. `Passed` and every terminal state cannot take either back-edge. User resolution owns `blocked -> ready` plus Demand `blocked -> planned`; it requires the latest blocked Run with a terminal `run_blocked` event, exactly one open recovery-category Decision bound to that Run, and a still confirmed/current binding in the same transaction. Interrupted detection uses that same recovery-category parser for Decisions bound to the candidate Run; unrelated open Decisions cannot create `InterruptedIteration`, and resolving the recovery Decision permits a new attempt while unrelated Decisions remain open. Unknown persisted Run, Task, Demand, and coordinator-disposition values return `InvalidPersistedState` instead of defaulting. New runtime/acceptance code must not use unconditional `set_status`.
 
 - [ ] **Step 6: Refactor Coordinator to emit explicit stage events**
 
-Persist `planning_started/completed`, `guard_authorized/blocked`, `execution_started/completed`, `verification_started/completed`, `review_started/completed`, `iteration_disposition`, and terminal run events. Stage events describe backend-owned state; Maker/Checker events remain separate.
+Persist `planning_started/completed`, `guard_authorized/blocked`, `execution_started/completed`, `verification_started/completed`, `review_started/completed`, `iteration_disposition`, and terminal `run_passed`/`run_failed`/`run_blocked` events. Terminal state and event commit atomically; payloads include sequence/disposition/reason where applicable so SSE consumers can terminate deterministically. Stage events describe backend-owned state; Maker/Checker events remain separate. A `Retry` or `Continue` disposition returns the same run and task to `running` only after review completes; the next call begins a fresh planning stage and cannot skip any downstream stage or reuse the prior guard decision.
 
 - [ ] **Step 7: Run coordinator and persistence regressions**
 

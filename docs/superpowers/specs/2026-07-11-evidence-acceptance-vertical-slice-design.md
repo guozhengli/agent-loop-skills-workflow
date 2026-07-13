@@ -180,13 +180,15 @@ execute_prepared_run(run_id, task_id, maker, verifier, checker)
 
 `run_task` remains a convenience wrapper for tests and non-HTTP callers. Both paths must reuse the same guarded iteration implementation.
 
-Run and task stages are changed with conditional repository transitions, for example `preparing -> running -> verifying -> reviewing -> passed`. A stale or duplicate transition fails instead of overwriting a newer terminal state. Demand execution-slot changes occur in the same SQLite transaction as the corresponding run transition.
+User confirmation of a Loop Contract is the sole authority for the Task fixed edge `not_started -> ready`. The repository performs the contract `draft -> confirmed` update and the bound task promotion in one SQLite transaction after validating discovery completion, readiness, the verification registry, assignment, and current binding. `ready` grants execution eligibility only; it does not start work. `prepare_execution` later claims the task, demand, and new run atomically, using an SQLite `IMMEDIATE` transaction before its slot checks. Concurrent connections that obtain the write lock within the local wait window serialize into one winner and one workflow conflict; exhausting that window returns the typed transient `ExecutionSlotBusy` error for retry rather than `ActiveRunExists`. Production retains the five-second wait. Historical `confirmed + not_started` pairs rerun the same validation before reconciliation; a stale historical binding is not promoted, draft/rejected contracts are unaffected, and later task states never regress.
+
+Run and task stages are changed with conditional repository transitions, for example `preparing -> running -> verifying -> reviewing -> passed`. Public transition APIs reject `reviewing -> running` and `verifying -> running`; only the coordinator-owned disposition transaction may perform both after proving that the exact iteration belongs to the run/task and has a durable `Retry` or `Continue` disposition. These back-edges grant no new execution authority: the next iteration begins at planning and passes through a fresh guard decision, execution, verification, and review. `Passed` and all terminal states cannot loop back. Failure and recovery helpers use expected active states, so a stale or duplicate transition cannot overwrite a newer terminal state. User resolution alone owns Task `blocked -> ready` and Demand `blocked -> planned`; it must identify the latest blocked Run with a durable `run_blocked` event, require exactly one open recovery-category Decision bound to that Run, and revalidate the confirmed/current binding in the same transaction. Unknown persisted Run, Task, Demand, or coordinator-disposition values fail closed with `InvalidPersistedState` instead of being mapped to a valid fallback.
 
 At startup, reconciliation classifies every active run:
 
 - `preparing` with no prepared iteration: resume automatically after capabilities and bindings are revalidated;
 - active run whose latest iteration and disposition are fully persisted: resume from the next coordinator step;
-- a prepared mutating iteration without a persisted result: use the existing interrupted-iteration rule and block for human recovery instead of replaying mutation;
+- a prepared mutating iteration without a persisted result: use the existing interrupted-iteration rule and block for human recovery instead of replaying mutation; after blocking, only an open recovery-category Decision bound to that Run keeps the iteration interrupted, so resolving it permits a fresh attempt even if unrelated Decisions remain open;
 - stale bindings, unavailable capabilities, or an unresolved cancellation request: persist a blocked or cancelled terminal result and release the execution slot.
 
 `POST /api/runs/:run_id/cancel` sets `cancellation_requested_at` first, appends `run_cancellation_requested`, and then signals every live process handle. Coordinator phase boundaries also inspect the durable flag, so a request survives backend restart. Cancellation never deletes evidence or restores project files.
@@ -297,8 +299,12 @@ execution_started / maker_event / execution_completed
 verification_started / verification_completed
 review_started / checker_event / review_completed
 iteration_disposition
-run_completed / run_failed / run_blocked / run_cancelled
+run_passed / run_failed / run_blocked / run_cancelled
 ```
+
+`run_passed`, `run_failed`, and `run_blocked` are authoritative terminal events.
+They commit in the same transaction as the terminal Run/Task/Demand state and
+carry `sequence`, `disposition`, and `reason` where applicable for SSE consumers.
 
 Raw payloads remain redacted before persistence. The frontend may render a friendly label but must retain the original event type, sequence, and timestamp for audit inspection.
 
@@ -604,10 +610,12 @@ After acceptance, the Evidence inspector displays one compact candidate with sou
 ```text
 Task
 ready -> running -> verifying -> passed
+verifying -> running (same-run Retry | Continue only)
 passed -> change_requested
 
 Run
 queued -> preparing -> running -> verifying -> reviewing -> passed
+reviewing -> running (same-run Retry | Continue only)
 queued/preparing/running/verifying/reviewing -> cancelled | failed | blocked | policy_violation
 
 Demand
@@ -617,6 +625,8 @@ awaiting_acceptance -> accepted | change_requested
 Knowledge candidate
 suggested -> trusted | rejected
 ```
+
+The Retry/Continue back-edges are coordinator-owned persistence effects, not general shortcuts. They are valid only after the current iteration has completed review and its nonterminal disposition is written atomically. Every following iteration emits a new planning stage and repeats the full planning/guard/execution/verification/review sequence; prior authorization cannot be carried forward. Passed or terminal workflow records are never reopened by these edges.
 
 The frontend never invents these states optimistically. It may show a submitting indicator, but authoritative status comes back from the backend.
 
