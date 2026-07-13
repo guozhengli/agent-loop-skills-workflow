@@ -1,6 +1,7 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub mod repositories;
 
@@ -25,6 +26,7 @@ impl Database {
     }
 
     fn from_connection(mut connection: Connection) -> Result<Self, DbError> {
+        connection.busy_timeout(Duration::from_secs(5))?;
         connection.execute_batch(include_str!("../../migrations/0001_initial.sql"))?;
         connection.execute_batch(include_str!("../../migrations/0002_agentic_loop.sql"))?;
         let has_verification_registry = connection.query_row(
@@ -40,7 +42,7 @@ impl Database {
                 "../../migrations/0003_verification_registry.sql"
             ))?;
         }
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let has_cancellation_requested_at = transaction.query_row(
             "SELECT EXISTS(
                SELECT 1 FROM pragma_table_info('runs')

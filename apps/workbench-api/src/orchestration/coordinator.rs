@@ -16,7 +16,9 @@ use crate::agent::task_context::{
 };
 use crate::ai_dev_fs::layout::SOURCE_OF_TRUTH_FILES;
 use crate::ai_dev_fs::path_security::{read_file_within_root, PathAccessError};
-use crate::db::repositories::{InternalTaskRepository, RunRepository};
+pub use crate::db::repositories::RunEventRecord;
+
+use crate::db::repositories::{InternalTaskRepository, RunEventRepository, RunRepository};
 use crate::db::{Database, DbError};
 use crate::domain::ids::{RunId, TaskId};
 use crate::domain::run::Run;
@@ -35,38 +37,23 @@ use super::workspace::{WorkspaceSnapshot, WorkspaceSnapshotError};
 pub struct LoopCoordinator {
     db: Database,
     runs: RunRepository,
+    run_events: RunEventRepository,
     tasks: InternalTaskRepository,
     guard: TaskGuard,
     fail_after_iteration_persist: Arc<AtomicBool>,
 }
 
 struct SqliteRunEventSink {
-    db: Database,
+    run_events: RunEventRepository,
     run_id: RunId,
 }
 
 impl AgentEventSink for SqliteRunEventSink {
     fn emit(&self, event: AgentEvent) -> Result<(), AgentAdapterError> {
         let event = event.redacted();
-        self.db
-            .with_connection(|connection| {
-                let next_seq = connection.query_row(
-                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?1",
-                    params![self.run_id.as_str()],
-                    |row| row.get::<_, i64>(0),
-                )?;
-                connection.execute(
-                    "INSERT INTO run_events (run_id, seq, event_type, payload_json)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        self.run_id.as_str(),
-                        next_seq,
-                        event.event_type,
-                        serde_json::to_string(&event.payload)?,
-                    ],
-                )?;
-                Ok(())
-            })
+        self.run_events
+            .append(&self.run_id, &event.event_type, event.payload)
+            .map(|_| ())
             .map_err(|error| AgentAdapterError::Runtime(error.to_string()))
     }
 }
@@ -75,6 +62,7 @@ impl LoopCoordinator {
     pub fn new(db: Database) -> Self {
         Self {
             runs: RunRepository::new(db.clone()),
+            run_events: RunEventRepository::new(db.clone()),
             tasks: InternalTaskRepository::new(db.clone()),
             guard: TaskGuard::new(db.clone()),
             fail_after_iteration_persist: Arc::new(AtomicBool::new(false)),
@@ -171,7 +159,7 @@ impl LoopCoordinator {
             previous_failure_class: history.last_failure_class.clone(),
         };
         let event_sink: Arc<dyn AgentEventSink> = Arc::new(SqliteRunEventSink {
-            db: self.db.clone(),
+            run_events: self.run_events.clone(),
             run_id: run.id.clone(),
         });
         let proposal = match adapter.propose_streaming(&context, event_sink.clone()) {
@@ -402,26 +390,8 @@ impl LoopCoordinator {
     }
 
     pub fn run_events(&self, run_id: &RunId) -> Result<Vec<RunEventRecord>, CoordinatorError> {
-        self.db
-            .with_connection(|connection| {
-                let mut statement = connection.prepare(
-                    "SELECT seq, event_type, payload_json
-                     FROM run_events WHERE run_id = ?1 ORDER BY seq, id",
-                )?;
-                let rows = statement.query_map(params![run_id.as_str()], |row| {
-                    let payload: String = row.get(2)?;
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, payload))
-                })?;
-                rows.map(|row| {
-                    let (seq, event_type, payload) = row?;
-                    Ok(RunEventRecord {
-                        seq,
-                        event_type,
-                        payload: serde_json::from_str(&payload)?,
-                    })
-                })
-                .collect()
-            })
+        self.run_events
+            .list_after(run_id, 0, usize::MAX)
             .map_err(CoordinatorError::from)
     }
 
@@ -650,19 +620,11 @@ impl LoopCoordinator {
                 params![iteration_id, run.id.as_str(), sequence],
             )?;
             persist_proposal_and_guard(&transaction, &iteration_id, proposal, guard)?;
-            let next_event_seq = transaction.query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?1",
-                params![run.id.as_str()],
-                |row| row.get::<_, i64>(0),
-            )?;
-            transaction.execute(
-                "INSERT INTO run_events (run_id, seq, event_type, payload_json)
-                 VALUES (?1, ?2, 'iteration_prepared', ?3)",
-                params![
-                    run.id.as_str(),
-                    next_event_seq,
-                    json_text(&json!({ "sequence": sequence }))?,
-                ],
+            self.run_events.append_in_transaction(
+                &transaction,
+                &run.id,
+                "iteration_prepared",
+                &json!({ "sequence": sequence }),
             )?;
             transaction.commit()?;
             Ok(())
@@ -1031,22 +993,14 @@ impl LoopCoordinator {
                  WHERE id = ?2",
                 params![record.result.observed_state_hash, iteration_id],
             )?;
-            let next_event_seq = transaction.query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?1",
-                params![record.run.id.as_str()],
-                |row| row.get::<_, i64>(0),
-            )?;
-            transaction.execute(
-                "INSERT INTO run_events (run_id, seq, event_type, payload_json)
-                 VALUES (?1, ?2, 'iteration_persisted', ?3)",
-                params![
-                    record.run.id.as_str(),
-                    next_event_seq,
-                    json_text(&json!({
-                        "sequence": record.sequence,
-                        "disposition": record.disposition,
-                    }))?,
-                ],
+            self.run_events.append_in_transaction(
+                &transaction,
+                &record.run.id,
+                "iteration_persisted",
+                &json!({
+                    "sequence": record.sequence,
+                    "disposition": record.disposition,
+                }),
             )?;
             if matches!(
                 record.disposition,
@@ -1435,13 +1389,6 @@ pub struct IterationAudit {
     pub disposition_persisted: bool,
     pub material_decisions_persisted: i64,
     pub disposition: CoordinatorDisposition,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RunEventRecord {
-    pub seq: i64,
-    pub event_type: String,
-    pub payload: serde_json::Value,
 }
 
 #[derive(Debug, thiserror::Error)]
