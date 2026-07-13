@@ -574,3 +574,361 @@
     grid-template-columns: 1fr;
   }
 }
+
+.evidence-inspector {
+  min-width: 0;
+}
+
+.evidence-inspector-section {
+  border-bottom: 1px solid var(--color-border-soft);
+  padding: 11px 12px;
+}
+
+.evidence-inspector-section > header,
+.acceptance-policy-gate > header,
+.acceptance-record > header,
+.knowledge-candidate-card > header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 9px;
+}
+
+.evidence-inspector-section > header strong,
+.acceptance-policy-gate > header strong,
+.acceptance-record > header strong,
+.knowledge-candidate-card > header strong {
+  font-size: 10px;
+}
+
+.integrity-list,
+.evidence-command-list,
+.evidence-matrix,
+.artifact-list {
+  display: grid;
+  gap: 1px;
+  background: var(--color-border-soft);
+}
+
+.integrity-list > div,
+.evidence-command-list > div,
+.evidence-matrix > div,
+.artifact-list > button {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 8px;
+  border: 0;
+  background: var(--color-surface);
+  color: var(--color-muted);
+  text-align: left;
+}
+
+.integrity-list > div.passed svg,
+.evidence-command-list > div.passed svg,
+.evidence-matrix > div svg {
+  color: var(--color-green);
+}
+
+.integrity-list > div.failed svg,
+.evidence-command-list > div.failed svg {
+  color: var(--color-red);
+}
+
+.integrity-list span,
+.evidence-command-list strong,
+.evidence-command-list small,
+.artifact-list strong,
+.artifact-list small {
+  display: block;
+}
+
+.integrity-list span,
+.evidence-command-list strong,
+.artifact-list strong,
+.evidence-matrix span {
+  font-size: 9px;
+}
+
+.integrity-list strong,
+.evidence-command-list em,
+.artifact-list em,
+.evidence-matrix em {
+  font-size: 8px;
+  font-style: normal;
+  text-transform: uppercase;
+}
+
+.evidence-command-list small,
+.artifact-list small {
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+  color: var(--color-faint);
+  font-size: 8px;
+}
+
+.evidence-matrix {
+  margin-top: 8px;
+}
+
+.evidence-matrix > strong {
+  padding: 6px 8px;
+  background: #0f1213;
+  color: var(--color-faint);
+  font-size: 8px;
+  text-transform: uppercase;
+}
+
+.reviewer-finding-list p {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 7px 0 0;
+  color: var(--color-amber);
+  font-size: 9px;
+}
+
+.evidence-file-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.evidence-file-list code {
+  padding: 3px 5px;
+  border: 1px solid var(--color-border);
+  background: #0e1112;
+  color: var(--color-blue);
+  font-size: 8px;
+}
+
+.artifact-list > button {
+  cursor: pointer;
+}
+
+.artifact-list > button:hover,
+.artifact-list > button.selected {
+  background: var(--color-surface-hover);
+  color: var(--color-text);
+}
+
+.artifact-list > button svg {
+  color: var(--color-faint);
+}
+
+.evidence-artifact-viewer {
+  margin-top: 9px;
+  border: 1px solid var(--color-border-soft);
+  background: #0d0f10;
+}
+
+.evidence-artifact-viewer > header {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--color-border-soft);
+  color: var(--color-faint);
+}
+
+.evidence-artifact-viewer > header code {
+  overflow-wrap: anywhere;
+  font-size: 8px;
+}
+
+.evidence-artifact-viewer pre {
+  max-height: 310px;
+  overflow: auto;
+  margin: 0;
+  padding: 10px;
+  color: var(--color-muted);
+  font-size: 9px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.evidence-artifact-viewer > p,
+.evidence-inspector-empty {
+  margin: 0;
+  padding: 12px;
+  color: var(--color-faint);
+  font-size: 9px;
+}
+
+.acceptance-policy-gate,
+.acceptance-bar,
+.acceptance-record,
+.acceptance-locked,
+.acceptance-integrity-blocker,
+.knowledge-candidate-card {
+  border: 1px solid var(--color-border-soft);
+  background: var(--color-surface);
+  padding: 11px 12px;
+}
+
+.acceptance-policy-gate > div,
+.acceptance-record > div {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px 9px;
+  margin-bottom: 10px;
+  font-size: 8px;
+}
+
+.acceptance-policy-gate code,
+.acceptance-record code {
+  overflow-wrap: anywhere;
+}
+
+.acceptance-policy-gate button,
+.acceptance-bar button,
+.knowledge-feedback-actions button {
+  display: inline-flex;
+  min-height: 32px;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid var(--color-border);
+  background: var(--color-surface-hover);
+  color: var(--color-text);
+  font-size: 9px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.acceptance-bar > div:first-of-type {
+  display: flex;
+  justify-content: flex-end;
+  gap: 7px;
+}
+
+.acceptance-bar > div:first-of-type button:first-child {
+  border-color: #315b49;
+  background: var(--color-green-bg);
+  color: var(--color-green);
+}
+
+.acceptance-bar > p[role="alert"],
+.knowledge-candidate-card > p[role="alert"] {
+  color: var(--color-red);
+  font-size: 9px;
+}
+
+.change-request-composer label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.change-request-composer textarea {
+  width: 100%;
+  min-height: 78px;
+  resize: vertical;
+  border: 1px solid var(--color-border);
+  background: #0d0f10;
+  color: var(--color-text);
+  padding: 8px;
+  font: inherit;
+}
+
+.change-request-composer > div {
+  display: flex;
+  justify-content: flex-end;
+  gap: 7px;
+  margin-top: 7px;
+}
+
+.acceptance-record > header span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  color: var(--color-faint);
+  font-size: 8px;
+  text-transform: uppercase;
+}
+
+.acceptance-record.accepted > header {
+  color: var(--color-green);
+}
+
+.acceptance-record.change_requested > header {
+  color: var(--color-amber);
+}
+
+.acceptance-record > p,
+.knowledge-candidate-card > p {
+  color: var(--color-muted);
+  font-size: 9px;
+  line-height: 1.5;
+}
+
+.acceptance-locked {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 7px;
+  color: var(--color-amber);
+}
+
+.acceptance-integrity-blocker {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 7px;
+  color: var(--color-red);
+}
+
+.acceptance-integrity-blocker span {
+  grid-column: 2;
+  color: var(--color-muted);
+  font-size: 8px;
+}
+
+.acceptance-locked span {
+  grid-column: 2;
+  color: var(--color-muted);
+  font-size: 8px;
+}
+
+.knowledge-candidate-card > header span {
+  margin-left: auto;
+  color: var(--color-faint);
+  font-size: 8px;
+  text-transform: uppercase;
+}
+
+.knowledge-feedback-actions,
+.knowledge-feedback-record {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+}
+
+.knowledge-feedback-actions button {
+  width: 32px;
+  padding: 0;
+}
+
+.knowledge-feedback-record {
+  color: var(--color-green);
+  font-size: 9px;
+}
+
+@media (max-width: 700px) {
+  .acceptance-bar > div:first-of-type,
+  .change-request-composer > div {
+    flex-wrap: wrap;
+  }
+
+  .acceptance-bar button,
+  .acceptance-policy-gate button {
+    width: 100%;
+  }
+}
