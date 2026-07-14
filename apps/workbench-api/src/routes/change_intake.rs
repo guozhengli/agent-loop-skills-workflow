@@ -326,7 +326,11 @@ fn parse_clarification_field(value: &str) -> Result<ClarificationField, AppError
 }
 
 pub(crate) fn map_change_intake_error(error: ChangeIntakeServiceError) -> AppError {
-    let (status, code) = match error {
+    let technical_error = matches!(
+        &error,
+        ChangeIntakeServiceError::Serialization(_) | ChangeIntakeServiceError::Database(_)
+    );
+    let (status, code) = match &error {
         ChangeIntakeServiceError::NotFound => (StatusCode::NOT_FOUND, "change_intake_not_found"),
         ChangeIntakeServiceError::NotChangeRequested => (
             StatusCode::CONFLICT,
@@ -421,7 +425,12 @@ pub(crate) fn map_change_intake_error(error: ChangeIntakeServiceError) -> AppErr
             "change_intake_internal_error",
         ),
     };
-    AppError::coded(status, code, error.to_string())
+    let message = if technical_error {
+        "变更受理服务暂时不可用，请稍后重试".to_string()
+    } else {
+        error.to_string()
+    };
+    AppError::coded(status, code, message)
 }
 
 fn map_materializer_error(error: ChangeIntakeMaterializerError) -> AppError {
@@ -446,7 +455,7 @@ fn map_materializer_error(error: ChangeIntakeMaterializerError) -> AppError {
         | ChangeIntakeMaterializerError::Serialization(_) => AppError::coded(
             StatusCode::INTERNAL_SERVER_ERROR,
             "change_intake_internal_error",
-            error.to_string(),
+            "变更受理服务暂时不可用，请稍后重试",
         ),
     }
 }

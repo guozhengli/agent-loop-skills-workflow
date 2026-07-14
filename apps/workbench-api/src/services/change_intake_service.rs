@@ -429,7 +429,6 @@ impl ChangeIntakeService {
                 proposal.id == proposal_id && proposal.proposal_hash == proposal_hash
             })
             .ok_or(ChangeIntakeServiceError::ProposalStale)?;
-        let selected_blueprint = selected_blueprint(&proposal, selected_route)?;
         let override_reason = override_reason
             .as_deref()
             .map(str::trim)
@@ -449,18 +448,13 @@ impl ChangeIntakeService {
         } else if disposition.is_some() {
             return Err(ChangeIntakeServiceError::InvalidProposal);
         }
-        let subject = json!({
-            "policy": session.policy,
-            "presentation": session.presentation,
-            "context_hash": session.context_hash,
-            "proposal_id": proposal.id.as_str(),
-            "proposal_hash": proposal.proposal_hash,
-            "selected_route": selected_route.as_str(),
-            "override_reason": override_reason,
-            "current_delivery_disposition": disposition.map(|value| value.as_str()),
-            "selected_blueprint": selected_blueprint,
-        });
-        let subject_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&subject)?));
+        let (selected_blueprint, subject_hash) = canonical_confirmation_subject_hash(
+            &session,
+            &proposal,
+            selected_route,
+            override_reason,
+            disposition,
+        )?;
         Ok(repository.confirm_route(
             &NewChangeIntakeConfirmation {
                 id: ChangeIntakeConfirmationId::generate(),
@@ -563,8 +557,6 @@ impl ChangeIntakeService {
         }
         output.validate_for(&current_input)?;
         validate_proposal_semantics(&output)?;
-        let proposal_value = serde_json::to_value(&output)?;
-        let proposal_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&proposal_value)?));
         let sequence = self.db.with_connection(|connection| {
             connection
                 .query_row(
@@ -575,7 +567,7 @@ impl ChangeIntakeService {
                 )
                 .map_err(DbError::from)
         })?;
-        let proposal = ChangeIntakeProposal {
+        let mut proposal = ChangeIntakeProposal {
             id: ChangeIntakeProposalId::generate(),
             session_id: session_id.clone(),
             sequence,
@@ -589,9 +581,10 @@ impl ChangeIntakeService {
             changed_items: output.changed_items,
             route_blueprints: output.route_blueprints,
             missing_questions: output.missing_questions,
-            proposal_hash,
+            proposal_hash: String::new(),
             created_at: current_timestamp(&self.db)?,
         };
+        proposal.proposal_hash = canonical_proposal_hash(&proposal)?;
         Ok(ChangeIntakeRepository::new(self.db.clone())
             .insert_proposal(&proposal, expected_revision)?)
     }
@@ -725,6 +718,22 @@ impl ChangeIntakeService {
                 Ok(hash)
             })
             .map_err(ChangeIntakeServiceError::Database)
+    }
+
+    pub(crate) fn validate_materialization_context(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+    ) -> Result<(), ChangeIntakeServiceError> {
+        let session = self
+            .find(session_id)?
+            .ok_or(ChangeIntakeServiceError::NotFound)?;
+        let acceptance = self.load_acceptance(&session.acceptance_id)?;
+        validate_acceptance_projection(&self.db, &acceptance)?;
+        let input = self.load_advisor_input(session_id)?;
+        if input.context_hash != session.context_hash {
+            return Err(ChangeIntakeServiceError::StaleBinding);
+        }
+        Ok(())
     }
 
     fn ensure_no_active_run(
@@ -871,6 +880,49 @@ fn selected_blueprint(
             .transpose()?
             .ok_or(ChangeIntakeServiceError::RouteUnavailable),
     }
+}
+
+pub(crate) fn canonical_proposal_hash(
+    proposal: &ChangeIntakeProposal,
+) -> Result<String, serde_json::Error> {
+    let output = ChangeIntakeAdvisorOutput {
+        context_hash: proposal.context_hash.clone(),
+        summary: proposal.summary.clone(),
+        recommended_route: proposal.recommended_route,
+        rationale: proposal.rationale.clone(),
+        impact: proposal.impact.clone(),
+        preserved_items: proposal.preserved_items.clone(),
+        changed_items: proposal.changed_items.clone(),
+        route_blueprints: proposal.route_blueprints.clone(),
+        missing_questions: proposal.missing_questions.clone(),
+    };
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&output)?)
+    ))
+}
+
+pub(crate) fn canonical_confirmation_subject_hash(
+    session: &ChangeIntakeSession,
+    proposal: &ChangeIntakeProposal,
+    selected_route: ChangeRoute,
+    override_reason: Option<&str>,
+    disposition: Option<CurrentDeliveryDisposition>,
+) -> Result<(serde_json::Value, String), ChangeIntakeServiceError> {
+    let selected_blueprint = selected_blueprint(proposal, selected_route)?;
+    let subject = json!({
+        "policy": session.policy,
+        "presentation": session.presentation,
+        "context_hash": session.context_hash,
+        "proposal_id": proposal.id.as_str(),
+        "proposal_hash": proposal.proposal_hash,
+        "selected_route": selected_route.as_str(),
+        "override_reason": override_reason,
+        "current_delivery_disposition": disposition.map(|value| value.as_str()),
+        "selected_blueprint": selected_blueprint,
+    });
+    let subject_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&subject)?));
+    Ok((subject["selected_blueprint"].clone(), subject_hash))
 }
 
 fn contains_chinese(value: &str) -> bool {

@@ -4,11 +4,16 @@ use axum::http::StatusCode;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use support::change_intake::{confirmed_intake, fixture};
 use workbench_api::db::repositories::ChangeIntakeRepository;
 use workbench_api::domain::change_intake::MaterializationIntentStatus;
 use workbench_api::domain::ids::ChangeIntakeSessionId;
+use workbench_api::services::change_intake_materializer::{
+    ChangeIntakeMaterializationHooks, ChangeIntakeMaterializer, ChangeIntakeMaterializerError,
+};
 
 #[tokio::test]
 async fn materialize_prepares_deterministic_owned_outputs_and_commits_once() {
@@ -43,7 +48,11 @@ async fn materialize_prepares_deterministic_owned_outputs_and_commits_once() {
     );
     assert_eq!(intent.output_ids["record_id"], record.id.as_str());
     assert_eq!(intent.expected_state["output_refs"], record.output_refs);
-    assert_eq!(intent.owned_paths, vec![record.record_path.clone()]);
+    assert_eq!(intent.owned_paths[0], record.record_path);
+    assert_eq!(
+        intent.owned_paths[1],
+        format!("{}.{}.tmp", record.record_path, intent.id)
+    );
     assert!(intent
         .owned_paths
         .iter()
@@ -155,6 +164,322 @@ async fn materialize_rejects_an_intent_with_a_different_subject() {
         "change_intake_materialization_conflict"
     );
     assert_eq!(fixture.count("change_intake_records"), 0);
+}
+
+#[tokio::test]
+async fn materialize_rejects_a_self_consistent_tampered_intent_projection() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    let prepared =
+        workbench_api::services::change_intake_materializer::ChangeIntakeMaterializer::new(
+            fixture.database(),
+        )
+        .prepare(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap();
+    let original_proposal_hash = prepared.expected_state["record"]["proposal_hash"]
+        .as_str()
+        .unwrap();
+    let mut expected_state = prepared.expected_state.clone();
+    expected_state["record"]["proposal_hash"] = json!("tampered-proposal-hash");
+    let mut projection = prepared.projection.clone();
+    let bytes = projection["files"][0]["bytes"]
+        .as_str()
+        .unwrap()
+        .replace(original_proposal_hash, "tampered-proposal-hash");
+    let hash = sha256(bytes.as_bytes());
+    expected_state["record"]["record_hash"] = json!(hash);
+    projection["files"][0]["bytes"] = json!(bytes);
+    projection["files"][0]["sha256"] = json!(hash);
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_materialization_intents
+             SET expected_state_json = ?1, projection_json = ?2
+             WHERE id = ?3",
+            rusqlite::params![
+                serde_json::to_string(&expected_state).unwrap(),
+                serde_json::to_string(&projection).unwrap(),
+                prepared.id.as_str(),
+            ],
+        )
+        .unwrap();
+
+    let response = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/materialize"),
+            json!({}),
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.body);
+    assert_eq!(fixture.count("change_intake_records"), 0);
+}
+
+#[tokio::test]
+async fn materialize_recomputes_the_confirmation_subject_hash() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    let prepared =
+        workbench_api::services::change_intake_materializer::ChangeIntakeMaterializer::new(
+            fixture.database(),
+        )
+        .prepare(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap();
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_confirmations SET subject_hash = 'tampered-subject'
+             WHERE id = ?1",
+            [prepared.confirmation_id.as_str()],
+        )
+        .unwrap();
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_materialization_intents SET subject_hash = 'tampered-subject'
+             WHERE id = ?1",
+            [prepared.id.as_str()],
+        )
+        .unwrap();
+
+    let response = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/materialize"),
+            json!({}),
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.body);
+    assert_eq!(fixture.count("change_intake_records"), 0);
+}
+
+#[tokio::test]
+async fn materialize_rejects_installed_hashes_that_do_not_exactly_match_projection() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    let prepared =
+        workbench_api::services::change_intake_materializer::ChangeIntakeMaterializer::new(
+            fixture.database(),
+        )
+        .prepare(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap();
+    let record_path = fixture.project_root.join(&prepared.owned_paths[0]);
+    fs::create_dir_all(record_path.parent().unwrap()).unwrap();
+    fs::write(
+        &record_path,
+        prepared.projection["files"][0]["bytes"]
+            .as_str()
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_materialization_intents
+             SET status = 'files_installed', installed_hashes_json = '{\"unexpected\":\"hash\"}'
+             WHERE id = ?1",
+            [prepared.id.as_str()],
+        )
+        .unwrap();
+
+    let response = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/materialize"),
+            json!({}),
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.body);
+    assert_eq!(fixture.count("change_intake_records"), 0);
+}
+
+#[tokio::test]
+async fn materialize_does_not_commit_when_the_file_changes_after_audit() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    let prepared = ChangeIntakeMaterializer::new(fixture.database())
+        .prepare(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap();
+    let hooks = Arc::new(ReplaceAfterAudit {
+        path: fixture.project_root.join(&prepared.owned_paths[0]),
+    });
+
+    let result = ChangeIntakeMaterializer::with_hooks(fixture.database(), hooks)
+        .materialize(&ChangeIntakeSessionId::new(intake_id));
+
+    assert!(matches!(
+        result,
+        Err(ChangeIntakeMaterializerError::Integrity(_))
+            | Err(ChangeIntakeMaterializerError::Conflict)
+    ));
+    assert_eq!(fixture.count("change_intake_records"), 0);
+}
+
+#[tokio::test]
+async fn stale_revision_during_claim_is_a_conflict_not_in_progress() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    ChangeIntakeMaterializer::new(fixture.database())
+        .prepare(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap();
+    let hooks = Arc::new(BumpRevisionBeforeClaim {
+        database_path: fixture.database_path(),
+    });
+
+    let result = ChangeIntakeMaterializer::with_hooks(fixture.database(), hooks)
+        .materialize(&ChangeIntakeSessionId::new(intake_id));
+
+    assert!(matches!(
+        result,
+        Err(ChangeIntakeMaterializerError::Conflict)
+    ));
+    assert_eq!(fixture.count("change_intake_records"), 0);
+}
+
+#[tokio::test]
+async fn prepared_intent_persists_a_deterministic_owned_temp_path() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+
+    let prepared = ChangeIntakeMaterializer::new(fixture.database())
+        .prepare(&ChangeIntakeSessionId::new(intake_id))
+        .unwrap();
+
+    assert_eq!(prepared.owned_paths.len(), 2);
+    assert_eq!(
+        prepared.owned_paths[1],
+        format!("{}.{}.tmp", prepared.owned_paths[0], prepared.id)
+    );
+}
+
+#[tokio::test]
+async fn files_installed_recovery_cleans_only_the_owned_deterministic_temp() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    let prepared = ChangeIntakeMaterializer::new(fixture.database())
+        .prepare(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap();
+    let final_path = fixture.project_root.join(&prepared.owned_paths[0]);
+    let temp_path = fixture.project_root.join(&prepared.owned_paths[1]);
+    fs::create_dir_all(final_path.parent().unwrap()).unwrap();
+    fs::write(
+        &final_path,
+        prepared.projection["files"][0]["bytes"]
+            .as_str()
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    fs::write(&temp_path, b"owned interrupted write").unwrap();
+    let installed_hashes = json!({
+        prepared.owned_paths[0].clone(): prepared.projection["files"][0]["sha256"]
+    });
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_materialization_intents
+             SET status = 'files_installed', installed_hashes_json = ?1
+             WHERE id = ?2",
+            rusqlite::params![
+                serde_json::to_string(&installed_hashes).unwrap(),
+                prepared.id.as_str(),
+            ],
+        )
+        .unwrap();
+
+    let result = ChangeIntakeMaterializer::new(fixture.database())
+        .materialize(&ChangeIntakeSessionId::new(intake_id));
+
+    assert!(result.is_ok());
+    assert!(!temp_path.exists());
+    assert!(final_path.exists());
+}
+
+#[tokio::test]
+async fn materialization_database_errors_return_a_fixed_chinese_message() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    let prepared = ChangeIntakeMaterializer::new(fixture.database())
+        .prepare(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap();
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_materialization_intents
+             SET projection_json = 'not-json' WHERE id = ?1",
+            [prepared.id.as_str()],
+        )
+        .unwrap();
+
+    let response = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/materialize"),
+            json!({}),
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.body["code"], "change_intake_internal_error");
+    assert_eq!(response.body["error"], "变更受理服务暂时不可用，请稍后重试");
+}
+
+#[tokio::test]
+async fn aggregate_database_errors_return_a_fixed_chinese_message() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    let prepared = ChangeIntakeMaterializer::new(fixture.database())
+        .prepare(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap();
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_materialization_intents
+             SET expected_state_json = 'not-json' WHERE id = ?1",
+            [prepared.id.as_str()],
+        )
+        .unwrap();
+
+    let response = fixture
+        .get_uri(&format!("/api/change-intakes/{intake_id}"))
+        .await;
+
+    assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.body["code"], "change_intake_internal_error");
+    assert_eq!(response.body["error"], "变更受理服务暂时不可用，请稍后重试");
+}
+
+struct ReplaceAfterAudit {
+    path: PathBuf,
+}
+
+impl ChangeIntakeMaterializationHooks for ReplaceAfterAudit {
+    fn after_projection_audit(
+        &self,
+        _intent: &workbench_api::domain::change_intake::MaterializationIntent,
+    ) {
+        fs::write(&self.path, b"replaced after audit").unwrap();
+    }
+}
+
+struct BumpRevisionBeforeClaim {
+    database_path: PathBuf,
+}
+
+impl ChangeIntakeMaterializationHooks for BumpRevisionBeforeClaim {
+    fn before_lease_claim(
+        &self,
+        intent: &workbench_api::domain::change_intake::MaterializationIntent,
+    ) {
+        rusqlite::Connection::open(&self.database_path)
+            .unwrap()
+            .execute(
+                "UPDATE change_intake_materialization_intents
+                 SET state_revision = state_revision + 1 WHERE id = ?1",
+                [intent.id.as_str()],
+            )
+            .unwrap();
+    }
 }
 
 fn sha256(bytes: &[u8]) -> String {

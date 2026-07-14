@@ -8,7 +8,6 @@ use crate::db::DbError;
 use crate::domain::change_intake::{ChangeIntakeStage, ChangeIntakeStatus};
 use serde::Serialize;
 use serde_json::Value;
-use tempfile::NamedTempFile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeIntakeClarificationProjection<'a> {
@@ -190,6 +189,7 @@ pub fn write_draft(
 pub fn install_record_noclobber(
     project_root: &Path,
     path: &Path,
+    temporary_path: &Path,
     content: &[u8],
 ) -> Result<(), DbError> {
     let snapshot = crate::ai_dev_fs::file_transaction::capture(project_root, path)?;
@@ -198,19 +198,22 @@ pub fn install_record_noclobber(
     }
     let parent = path.parent().ok_or(DbError::ContextMismatch)?;
     fs::create_dir_all(parent)?;
+    crate::ai_dev_fs::file_transaction::capture(project_root, temporary_path)?;
     if crate::ai_dev_fs::file_transaction::capture(project_root, path)?
         .contents()
         .is_some()
     {
         return Err(DbError::ContextMismatch);
     }
-    let mut temporary = NamedTempFile::new_in(parent)?;
+    let mut temporary = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temporary_path)?;
     temporary.write_all(content)?;
     temporary.flush()?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist_noclobber(path)
-        .map_err(|error| DbError::FileSystem(error.error))?;
+    temporary.sync_all()?;
+    fs::hard_link(temporary_path, path)?;
+    fs::remove_file(temporary_path)?;
     fs::File::open(parent)?.sync_all()?;
     Ok(())
 }

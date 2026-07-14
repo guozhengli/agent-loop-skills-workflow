@@ -855,6 +855,7 @@ impl ChangeIntakeRepository {
         owner_token: &str,
         expected_revision: i64,
         record: &NewChangeIntakeRecord,
+        observed_files: &Value,
     ) -> Result<ChangeIntakeRecord, DbError> {
         self.db.with_connection(|connection| {
             let transaction =
@@ -885,6 +886,9 @@ impl ChangeIntakeRepository {
                 return Err(DbError::ChangeIntakeConflict);
             }
             if !record_matches_intent_expected_state(&intent, record)? {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            if !observed_files_match_intent(&intent, observed_files)? {
                 return Err(DbError::ChangeIntakeConflict);
             }
 
@@ -930,6 +934,89 @@ impl ChangeIntakeRepository {
         })
     }
 
+    pub fn seal_completed_materialization_intent(
+        &self,
+        intent_id: &ChangeIntakeMaterializationIntentId,
+        owner_token: &str,
+        expected_revision: i64,
+    ) -> Result<MaterializationIntent, DbError> {
+        self.db.with_connection(|connection| {
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            let intent = find_intent(&transaction, intent_id)?.ok_or(DbError::NotFound)?;
+            let session =
+                find_session(&transaction, &intent.session_id)?.ok_or(DbError::NotFound)?;
+            let record_exists = find_record_by_session(&transaction, &intent.session_id)?.is_some();
+            let lease_active = intent
+                .lease_expires_at
+                .as_deref()
+                .map(|expiry| lease_is_active(&transaction, expiry))
+                .transpose()?
+                .unwrap_or(false);
+            if session.status != ChangeIntakeStatus::Completed
+                || !record_exists
+                || intent.status != MaterializationIntentStatus::FilesInstalled
+                || intent.owner_token.as_deref() != Some(owner_token)
+                || intent.state_revision != expected_revision
+                || !lease_active
+            {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let changed = transaction.execute(
+                "UPDATE change_intake_materialization_intents
+                 SET status = 'committed', owner_token = NULL, lease_expires_at = NULL,
+                     failure_reason = NULL, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?1 AND owner_token = ?2 AND state_revision = ?3
+                   AND status = 'files_installed' AND lease_expires_at IS NOT NULL
+                   AND julianday(lease_expires_at) > julianday('now')",
+                params![intent_id.as_str(), owner_token, expected_revision],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let stored = find_intent(&transaction, intent_id)?.ok_or(DbError::NotFound)?;
+            transaction.commit()?;
+            Ok(stored)
+        })
+    }
+
+    pub fn block_committed_materialization_integrity(
+        &self,
+        intent_id: &ChangeIntakeMaterializationIntentId,
+        expected_revision: i64,
+        reason: &str,
+    ) -> Result<ChangeIntakeSession, DbError> {
+        self.db.with_connection(|connection| {
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            let intent = find_intent(&transaction, intent_id)?.ok_or(DbError::NotFound)?;
+            let session =
+                find_session(&transaction, &intent.session_id)?.ok_or(DbError::NotFound)?;
+            if intent.status != MaterializationIntentStatus::Committed
+                || intent.state_revision != expected_revision
+                || session.status != ChangeIntakeStatus::Completed
+            {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let changed = transaction.execute(
+                "UPDATE change_intake_sessions
+                 SET status = 'materialization_failed', stage = 'materialize',
+                     blocked_reason = ?1, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?2 AND status = 'completed'",
+                params![reason, intent.session_id.as_str()],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let stored =
+                find_session(&transaction, &intent.session_id)?.ok_or(DbError::NotFound)?;
+            transaction.commit()?;
+            Ok(stored)
+        })
+    }
+
     pub fn insert_final_record(
         &self,
         record: &NewChangeIntakeRecord,
@@ -951,6 +1038,42 @@ impl ChangeIntakeRepository {
             Ok(stored)
         })
     }
+}
+
+fn observed_files_match_intent(
+    intent: &MaterializationIntent,
+    observed_files: &Value,
+) -> Result<bool, DbError> {
+    let projected = intent
+        .projection
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or(DbError::ChangeIntakeConflict)?;
+    let mut expected_hashes = serde_json::Map::new();
+    let mut expected_observed = serde_json::Map::new();
+    for file in projected {
+        let path = file
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or(DbError::ChangeIntakeConflict)?;
+        let bytes = file
+            .get("bytes")
+            .and_then(Value::as_str)
+            .ok_or(DbError::ChangeIntakeConflict)?;
+        let sha256 = file
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or(DbError::ChangeIntakeConflict)?;
+        expected_hashes.insert(path.to_string(), Value::String(sha256.to_string()));
+        expected_observed.insert(
+            path.to_string(),
+            serde_json::json!({"bytes": bytes, "sha256": sha256}),
+        );
+    }
+    Ok(
+        intent.installed_hashes.as_ref() == Some(&Value::Object(expected_hashes))
+            && observed_files == &Value::Object(expected_observed),
+    )
 }
 
 fn insert_record(

@@ -1,7 +1,8 @@
 mod support;
 
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 use axum::http::StatusCode;
 use serde_json::json;
@@ -15,7 +16,9 @@ use workbench_api::domain::ids::ChangeIntakeSessionId;
 use workbench_api::orchestration::runtime::{
     RuntimeCapabilities, RuntimeError, RuntimeOrphanReport, TaskRuntimeBundle, TaskRuntimeFactory,
 };
-use workbench_api::services::change_intake_materializer::ChangeIntakeMaterializer;
+use workbench_api::services::change_intake_materializer::{
+    ChangeIntakeMaterializationHooks, ChangeIntakeMaterializer, MaterializationOutcome,
+};
 
 const TOKEN: &str = "test-workbench-token";
 const ORIGIN: &str = "http://127.0.0.1:5173";
@@ -111,6 +114,48 @@ async fn startup_recovery_and_api_respect_the_same_live_lease_owner() {
 }
 
 #[tokio::test]
+async fn two_database_connections_allow_only_one_materialization_owner() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    let session_id = ChangeIntakeSessionId::new(&intake_id);
+    ChangeIntakeMaterializer::new(fixture.database())
+        .prepare(&session_id)
+        .unwrap();
+    let claimed = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let hooks = Arc::new(BlockAfterClaim {
+        claimed: claimed.clone(),
+        release: release.clone(),
+    });
+    let database_path = fixture.database_path();
+    let worker_session = session_id.clone();
+    let worker = thread::spawn(move || {
+        let db = workbench_api::db::Database::open(&database_path).unwrap();
+        ChangeIntakeMaterializer::with_hooks(db, hooks).materialize(&worker_session)
+    });
+
+    claimed.wait();
+    let contender_db = workbench_api::db::Database::open(&fixture.database_path()).unwrap();
+    let contender = ChangeIntakeMaterializer::new(contender_db)
+        .reconcile_startup()
+        .unwrap();
+    assert_eq!(contender.in_progress, 1);
+    assert_eq!(fixture.count("change_intake_records"), 0);
+
+    release.wait();
+    assert_eq!(
+        worker.join().unwrap().unwrap(),
+        MaterializationOutcome::Completed
+    );
+    assert_eq!(fixture.count("change_intake_records"), 1);
+    let intent = ChangeIntakeRepository::new(fixture.database())
+        .find_materialization_intent_for_session(&session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(intent.status, MaterializationIntentStatus::Committed);
+}
+
+#[tokio::test]
 async fn recovery_finishes_partial_files_and_database_commit_before_intent_update() {
     let fixture = fixture();
     confirmed_intake(&fixture).await;
@@ -177,6 +222,166 @@ async fn mismatched_owned_file_fails_closed_without_deleting_history_or_the_mism
         .unwrap()
         .unwrap();
     assert_eq!(session.status, ChangeIntakeStatus::MaterializationFailed);
+}
+
+#[tokio::test]
+async fn committed_file_corruption_creates_a_durable_session_blocker() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    let materializer = ChangeIntakeMaterializer::new(fixture.database());
+    materializer
+        .materialize(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap();
+    let repository = ChangeIntakeRepository::new(fixture.database());
+    let intent = repository
+        .find_materialization_intent_for_session(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap()
+        .unwrap();
+    fs::write(
+        fixture.project_root.join(&intent.owned_paths[0]),
+        b"corrupted committed record",
+    )
+    .unwrap();
+
+    let report = materializer.reconcile_startup().unwrap();
+
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.integrity_issues, 1);
+    let session = repository
+        .find_session(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.status, ChangeIntakeStatus::MaterializationFailed);
+    assert!(session
+        .blocked_reason
+        .as_deref()
+        .is_some_and(contains_chinese));
+    let retained = repository
+        .find_materialization_intent(&intent.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.status, MaterializationIntentStatus::Committed);
+    let view = workbench_api::services::change_intake_service::ChangeIntakeService::new(
+        fixture.database(),
+    )
+    .workbench(&ChangeIntakeSessionId::new(intake_id))
+    .unwrap();
+    assert!(!view.execution_allowed);
+}
+
+#[tokio::test]
+async fn committed_record_row_corruption_creates_a_durable_session_blocker() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    let materializer = ChangeIntakeMaterializer::new(fixture.database());
+    materializer
+        .materialize(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap();
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_records SET proposal_hash = 'corrupted-row'
+             WHERE session_id = ?1",
+            [intake_id.as_str()],
+        )
+        .unwrap();
+
+    let report = materializer.reconcile_startup().unwrap();
+
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.integrity_issues, 1);
+    assert_eq!(fixture.count("change_intake_records"), 1);
+    let repository = ChangeIntakeRepository::new(fixture.database());
+    let session = repository
+        .find_session(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.status, ChangeIntakeStatus::MaterializationFailed);
+    assert!(session
+        .blocked_reason
+        .as_deref()
+        .is_some_and(contains_chinese));
+    let intent = repository
+        .find_materialization_intent_for_session(&ChangeIntakeSessionId::new(intake_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(intent.status, MaterializationIntentStatus::Committed);
+}
+
+#[tokio::test]
+async fn stale_files_installed_intent_with_mismatched_record_becomes_a_durable_blocker() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    let materializer = ChangeIntakeMaterializer::new(fixture.database());
+    materializer
+        .materialize(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap();
+    let repository = ChangeIntakeRepository::new(fixture.database());
+    let intent = repository
+        .find_materialization_intent_for_session(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap()
+        .unwrap();
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_materialization_intents
+             SET status = 'files_installed', state_revision = state_revision + 1
+             WHERE id = ?1",
+            [intent.id.as_str()],
+        )
+        .unwrap();
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_records SET context_hash = 'corrupted-row'
+             WHERE session_id = ?1",
+            [intake_id.as_str()],
+        )
+        .unwrap();
+
+    let report = materializer.reconcile_startup().unwrap();
+
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.integrity_issues, 1);
+    assert_eq!(fixture.count("change_intake_records"), 1);
+    let session = repository
+        .find_session(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.status, ChangeIntakeStatus::MaterializationFailed);
+    assert!(session
+        .blocked_reason
+        .as_deref()
+        .is_some_and(contains_chinese));
+    let retained = repository
+        .find_materialization_intent(&intent.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.status, MaterializationIntentStatus::Committed);
+}
+
+fn contains_chinese(value: &str) -> bool {
+    value.chars().any(|character| {
+        matches!(
+            character as u32,
+            0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff
+        )
+    })
+}
+
+struct BlockAfterClaim {
+    claimed: Arc<Barrier>,
+    release: Arc<Barrier>,
+}
+
+impl ChangeIntakeMaterializationHooks for BlockAfterClaim {
+    fn after_lease_claimed(
+        &self,
+        _intent: &workbench_api::domain::change_intake::MaterializationIntent,
+    ) {
+        self.claimed.wait();
+        self.release.wait();
+    }
 }
 
 fn seed_prepared_intent(
