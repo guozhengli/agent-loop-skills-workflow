@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
@@ -16,7 +17,7 @@ use crate::domain::change_intake::{
     ChangeIntakeSession, ChangeIntakeStage, ChangeIntakeStatus, NewChangeIntakeSession,
 };
 use crate::domain::ids::{
-    AcceptanceId, ChangeIntakeSessionId, PolicyAcknowledgementId,
+    AcceptanceId, ChangeIntakeInteractionId, ChangeIntakeSessionId, PolicyAcknowledgementId,
     PolicyPresentationAcknowledgementId,
 };
 use crate::domain::policy::PolicyPresentationReference;
@@ -32,6 +33,29 @@ const ACTIVE_RUN_STATUSES: &str = "'queued','preparing','running','verifying','r
 #[derive(Clone)]
 pub struct ChangeIntakeService {
     db: Database,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClarificationField {
+    ChangeReason,
+    NeededTiming,
+    ExpectedScope,
+    ExpectedOutcome,
+    SuccessCriteria,
+    PreservedItems,
+}
+
+impl ClarificationField {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ChangeReason => "change_reason",
+            Self::NeededTiming => "needed_timing",
+            Self::ExpectedScope => "expected_scope",
+            Self::ExpectedOutcome => "expected_outcome",
+            Self::SuccessCriteria => "success_criteria",
+            Self::PreservedItems => "preserved_items",
+        }
+    }
 }
 
 impl ChangeIntakeService {
@@ -140,6 +164,90 @@ impl ChangeIntakeService {
         Ok(stored)
     }
 
+    pub fn find(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+    ) -> Result<Option<ChangeIntakeSession>, ChangeIntakeServiceError> {
+        Ok(ChangeIntakeRepository::new(self.db.clone()).find_session(session_id)?)
+    }
+
+    pub fn record_clarification(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        field: ClarificationField,
+        answer: &str,
+    ) -> Result<ChangeIntakeSession, ChangeIntakeServiceError> {
+        let answer = answer.trim();
+        if answer.is_empty() {
+            return Err(ChangeIntakeServiceError::InvalidClarification);
+        }
+
+        self.db
+            .with_connection(|connection| {
+                let transaction =
+                    Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+                let context = load_clarification_context(&transaction, session_id)?
+                    .ok_or(DbError::NotFound)?;
+                if !matches!(context.status.as_str(), "created" | "clarifying") {
+                    return Err(DbError::InvalidStateTransition);
+                }
+                let draft_path = PathBuf::from(&context.project_root).join(&context.draft_path);
+                let snapshot = capture(Path::new(&context.project_root), &draft_path)?;
+                let sequence = transaction.query_row(
+                    "SELECT COALESCE(MAX(sequence), 0) + 1
+                 FROM change_intake_interactions WHERE session_id = ?1",
+                    [session_id.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                transaction.execute(
+                    "INSERT INTO change_intake_interactions
+                 (id, session_id, sequence, interaction_type, body_json, made_progress)
+                 VALUES (?1, ?2, ?3, 'clarification', ?4, 1)",
+                    params![
+                        ChangeIntakeInteractionId::generate().as_str(),
+                        session_id.as_str(),
+                        sequence,
+                        serde_json::to_string(&json!({
+                            "field": field.as_str(),
+                            "answer": answer,
+                        }))?,
+                    ],
+                )?;
+                let clarification = clarification_projection(&transaction, session_id)?;
+                let clarification_json = serde_json::to_string(&clarification)?;
+                let changed = transaction.execute(
+                    "UPDATE change_intake_sessions
+                 SET status = 'clarifying', stage = 'clarify_intent',
+                     clarification_json = ?1, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?2 AND status IN ('created', 'clarifying')",
+                    params![clarification_json, session_id.as_str()],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::InvalidStateTransition);
+                }
+                if let Err(error) = write_clarification_draft(&context, &clarification) {
+                    restore(Path::new(&context.project_root), &snapshot)?;
+                    return Err(error);
+                }
+                if let Err(error) = transaction.commit() {
+                    restore(Path::new(&context.project_root), &snapshot)?;
+                    return Err(error.into());
+                }
+                Ok(())
+            })
+            .map_err(|error| match error {
+                DbError::NotFound => ChangeIntakeServiceError::NotFound,
+                DbError::InvalidStateTransition => {
+                    ChangeIntakeServiceError::ClarificationNotAllowed
+                }
+                other => ChangeIntakeServiceError::Database(other),
+            })?;
+
+        self.find(session_id)?
+            .ok_or(ChangeIntakeServiceError::NotFound)
+    }
+
     fn ensure_no_active_run(
         &self,
         acceptance: &AcceptanceRecord,
@@ -186,6 +294,148 @@ impl ChangeIntakeService {
             .find_for_run(&crate::domain::ids::RunId::new(run_id))?
             .ok_or(ChangeIntakeServiceError::NotFound)
     }
+}
+
+#[derive(Debug)]
+struct ClarificationContext {
+    project_root: String,
+    demand_id: String,
+    session_id: String,
+    status: String,
+    acceptance_id: String,
+    run_id: String,
+    task_id: String,
+    loop_contract_id: String,
+    source_snapshot_id: String,
+    context_hash: String,
+    draft_path: String,
+    change_request: String,
+}
+
+fn load_clarification_context(
+    transaction: &Transaction<'_>,
+    session_id: &ChangeIntakeSessionId,
+) -> Result<Option<ClarificationContext>, DbError> {
+    transaction
+        .query_row(
+            "SELECT p.root_path, s.demand_id, s.id, s.status, s.acceptance_id, s.run_id,
+                    s.task_id, s.loop_contract_id, s.source_snapshot_id, s.context_hash,
+                    s.draft_path, COALESCE(a.reason, '')
+             FROM change_intake_sessions s
+             JOIN projects p ON p.id = s.project_id
+             JOIN acceptance_records a ON a.id = s.acceptance_id
+             WHERE s.id = ?1",
+            [session_id.as_str()],
+            |row| {
+                Ok(ClarificationContext {
+                    project_root: row.get(0)?,
+                    demand_id: row.get(1)?,
+                    session_id: row.get(2)?,
+                    status: row.get(3)?,
+                    acceptance_id: row.get(4)?,
+                    run_id: row.get(5)?,
+                    task_id: row.get(6)?,
+                    loop_contract_id: row.get(7)?,
+                    source_snapshot_id: row.get(8)?,
+                    context_hash: row.get(9)?,
+                    draft_path: row.get(10)?,
+                    change_request: row.get(11)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(DbError::from)
+}
+
+fn clarification_projection(
+    transaction: &Transaction<'_>,
+    session_id: &ChangeIntakeSessionId,
+) -> Result<BTreeMap<String, String>, DbError> {
+    let mut statement = transaction.prepare(
+        "SELECT body_json FROM change_intake_interactions
+         WHERE session_id = ?1 AND interaction_type = 'clarification'
+         ORDER BY sequence",
+    )?;
+    let mut rows = statement.query([session_id.as_str()])?;
+    let mut projection = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let body: serde_json::Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        let field = body
+            .get("field")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(DbError::ContextMismatch)?;
+        let answer = body
+            .get("answer")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(DbError::ContextMismatch)?;
+        if !is_clarification_field(field) || answer.trim().is_empty() {
+            return Err(DbError::ContextMismatch);
+        }
+        projection.insert(field.to_string(), answer.to_string());
+    }
+    Ok(projection)
+}
+
+fn is_clarification_field(field: &str) -> bool {
+    matches!(
+        field,
+        "change_reason"
+            | "needed_timing"
+            | "expected_scope"
+            | "expected_outcome"
+            | "success_criteria"
+            | "preserved_items"
+    )
+}
+
+fn write_clarification_draft(
+    context: &ClarificationContext,
+    clarification: &BTreeMap<String, String>,
+) -> Result<(), DbError> {
+    let unresolved = "待用户澄清";
+    write_draft(
+        Path::new(&context.project_root),
+        &ChangeIntakeDraftProjection {
+            demand_id: &context.demand_id,
+            intake_id: &context.session_id,
+            status: ChangeIntakeStatus::Clarifying,
+            stage: ChangeIntakeStage::ClarifyIntent,
+            acceptance_id: &context.acceptance_id,
+            run_id: &context.run_id,
+            task_id: &context.task_id,
+            loop_contract_id: &context.loop_contract_id,
+            source_snapshot_id: &context.source_snapshot_id,
+            context_hash: &context.context_hash,
+            change_request: &context.change_request,
+            clarification: ChangeIntakeClarificationProjection {
+                change_reason: clarification
+                    .get("change_reason")
+                    .map(String::as_str)
+                    .unwrap_or(unresolved),
+                needed_timing: clarification
+                    .get("needed_timing")
+                    .map(String::as_str)
+                    .unwrap_or(unresolved),
+                expected_scope: clarification
+                    .get("expected_scope")
+                    .map(String::as_str)
+                    .unwrap_or(unresolved),
+                expected_outcome: clarification
+                    .get("expected_outcome")
+                    .map(String::as_str)
+                    .unwrap_or(unresolved),
+                success_criteria: clarification
+                    .get("success_criteria")
+                    .map(String::as_str)
+                    .unwrap_or(unresolved),
+                preserved_items: clarification
+                    .get("preserved_items")
+                    .map(String::as_str)
+                    .unwrap_or(unresolved),
+            },
+        },
+    )?;
+    Ok(())
 }
 
 fn remove_empty_session_dir(draft_path: &Path) -> Result<(), DbError> {
@@ -816,6 +1066,10 @@ pub enum ChangeIntakeServiceError {
     Completed,
     #[error("the bundled Change Intake presentation is missing")]
     MissingPresentation,
+    #[error("clarification answer must be non-empty")]
+    InvalidClarification,
+    #[error("this Change Intake state does not accept clarification")]
+    ClarificationNotAllowed,
     #[error(transparent)]
     Evidence(#[from] EvidenceServiceError),
     #[error(transparent)]

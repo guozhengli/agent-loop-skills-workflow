@@ -9,7 +9,7 @@ use workbench_api::db::repositories::{
 use workbench_api::domain::ids::{AcceptanceId, ProjectId};
 use workbench_api::policies::change_intake;
 use workbench_api::policies::presentation::bundled_presentation;
-use workbench_api::services::change_intake_service::ChangeIntakeService;
+use workbench_api::services::change_intake_service::{ChangeIntakeService, ClarificationField};
 
 #[tokio::test]
 async fn starts_from_an_integral_change_requested_acceptance_with_dual_acknowledgement() {
@@ -212,6 +212,141 @@ async fn rejects_completed_history_and_rolls_back_a_draft_when_session_insert_fa
         .join(".ai-dev/change-intake")
         .join(&failed_insert.demand_id);
     assert!(!root.exists() || std::fs::read_dir(root).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn clarification_answers_are_append_only_and_rebuild_the_latest_chinese_draft() {
+    let fixture = AcceptanceFixture::new(true);
+    let acceptance_id = request_changes(&fixture).await;
+    acknowledge_change_intake(&fixture, &acceptance_id, true, true);
+    let service = ChangeIntakeService::new(fixture.database());
+    let session = service.start(&AcceptanceId::new(acceptance_id)).unwrap();
+
+    for (field, answer) in [
+        (ClarificationField::ChangeReason, "当前交付与验收标准不一致"),
+        (ClarificationField::NeededTiming, "当前交付继续前"),
+        (ClarificationField::ExpectedScope, "只修复登录按钮状态"),
+        (
+            ClarificationField::ExpectedOutcome,
+            "提交期间禁用并显示加载状态",
+        ),
+        (
+            ClarificationField::SuccessCriteria,
+            "鼠标和键盘提交都不会重复请求",
+        ),
+        (ClarificationField::PreservedItems, "保留接口协议和页面布局"),
+    ] {
+        service
+            .record_clarification(&session.id, field, answer)
+            .unwrap();
+    }
+    service
+        .record_clarification(
+            &session.id,
+            ClarificationField::ExpectedScope,
+            "修复登录按钮状态，并补充键盘提交场景",
+        )
+        .unwrap();
+
+    let stored = service.find(&session.id).unwrap().unwrap();
+    assert_eq!(stored.status.as_str(), "clarifying");
+    assert_eq!(stored.stage.as_str(), "clarify_intent");
+    assert_eq!(
+        stored.clarification["expected_scope"],
+        "修复登录按钮状态，并补充键盘提交场景"
+    );
+    assert_eq!(
+        stored.clarification["change_reason"],
+        "当前交付与验收标准不一致"
+    );
+    assert_eq!(fixture.count("change_intake_interactions"), 7);
+    let historical: Vec<String> = {
+        let connection = fixture.connection();
+        let mut statement = connection
+            .prepare(
+                "SELECT json_extract(body_json, '$.answer')
+                 FROM change_intake_interactions
+                 WHERE session_id = ?1
+                   AND json_extract(body_json, '$.field') = 'expected_scope'
+                 ORDER BY sequence",
+            )
+            .unwrap();
+        statement
+            .query_map([session.id.as_str()], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        historical,
+        ["只修复登录按钮状态", "修复登录按钮状态，并补充键盘提交场景"]
+    );
+    let draft = std::fs::read_to_string(fixture.project_root.join(&stored.draft_path)).unwrap();
+    assert!(draft.contains("### 预期范围\n\n修复登录按钮状态，并补充键盘提交场景"));
+    assert!(!draft.contains("### 预期范围\n\n只修复登录按钮状态"));
+    assert!(draft.contains("### 保留内容\n\n保留接口协议和页面布局"));
+}
+
+#[tokio::test]
+async fn clarification_rejects_empty_answers_terminal_sessions_and_rolls_back_on_db_failure() {
+    let fixture = AcceptanceFixture::new(true);
+    let acceptance_id = request_changes(&fixture).await;
+    acknowledge_change_intake(&fixture, &acceptance_id, true, true);
+    let service = ChangeIntakeService::new(fixture.database());
+    let session = service.start(&AcceptanceId::new(acceptance_id)).unwrap();
+
+    let error = service
+        .record_clarification(&session.id, ClarificationField::ChangeReason, "  ")
+        .unwrap_err();
+    assert!(error.to_string().contains("non-empty"));
+    assert_eq!(fixture.count("change_intake_interactions"), 0);
+
+    fixture
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER reject_clarification_projection
+             BEFORE UPDATE OF clarification_json ON change_intake_sessions
+             BEGIN SELECT RAISE(FAIL, 'injected clarification update failure'); END;",
+        )
+        .unwrap();
+    let original = std::fs::read(fixture.project_root.join(&session.draft_path)).unwrap();
+
+    let error = service
+        .record_clarification(
+            &session.id,
+            ClarificationField::ChangeReason,
+            "当前交付不符合验收",
+        )
+        .unwrap_err();
+
+    assert!(error
+        .to_string()
+        .contains("injected clarification update failure"));
+    assert_eq!(fixture.count("change_intake_interactions"), 0);
+    assert_eq!(
+        std::fs::read(fixture.project_root.join(&session.draft_path)).unwrap(),
+        original
+    );
+    fixture
+        .connection()
+        .execute_batch("DROP TRIGGER reject_clarification_projection;")
+        .unwrap();
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_sessions SET status = 'cancelled' WHERE id = ?1",
+            [session.id.as_str()],
+        )
+        .unwrap();
+
+    let error = service
+        .record_clarification(
+            &session.id,
+            ClarificationField::ChangeReason,
+            "不能写入终态",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("does not accept clarification"));
 }
 
 async fn request_changes(fixture: &AcceptanceFixture) -> String {
