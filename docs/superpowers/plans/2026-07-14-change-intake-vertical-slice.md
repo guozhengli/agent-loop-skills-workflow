@@ -945,7 +945,7 @@ git commit -m "feat: materialize change intake routes"
 - Modify: `apps/workbench-api/tests/support/mod.rs`
 - Modify: `docs/product/MVP_VERTICAL_SLICE.md`
 
-- [ ] **Step 1: Write the full failing smoke test**
+- [x] **Step 1: Write the full failing smoke test**
 
 Deterministic flow:
 
@@ -982,18 +982,18 @@ backlog + close_unaccepted
 
 Run the deferred-route smoke for both `backlog` and `new_demand` through a table-driven case.
 
-- [ ] **Step 2: Run smoke and verify RED**
+- [x] **Step 2: Run smoke and verify RED**
 
 ```bash
 cd apps/workbench-api
 cargo test --test change_intake_vertical_slice -- --nocapture
 ```
 
-- [ ] **Step 3: Add only missing integration glue**
+- [x] **Step 3: Add only missing integration glue**
 
 Do not add new abstractions unless required by the failing smoke. Keep production service boundaries intact.
 
-- [ ] **Step 4: Run smoke plus backend regression**
+- [x] **Step 4: Run smoke plus backend regression**
 
 ```bash
 cd apps/workbench-api
@@ -1004,7 +1004,7 @@ cargo fmt --check
 
 Expected: PASS.
 
-- [ ] **Step 5: Update the documented MVP scenario and commit**
+- [x] **Step 5: Update the documented MVP scenario and commit**
 
 ```bash
 git add apps/workbench-api/tests/change_intake_vertical_slice.rs apps/workbench-api/tests/support docs/product/MVP_VERTICAL_SLICE.md

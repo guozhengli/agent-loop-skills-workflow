@@ -32,6 +32,37 @@ create project
 -> record one knowledge candidate with +1/-1 feedback
 ```
 
+## 已证明的交付后变更闭环
+
+当一次运行已经通过并进入验收后，用户可以提交“需要修改”。系统不会改写旧 Acceptance、Run、Evidence、Source of Truth 或合同，而是进入受固定问题约束的 Change Intake。
+
+```text
+旧运行通过并生成不可变证据
+-> 用户提交 change_requested 验收记录
+-> 确认 Change Intake machine policy 与中文展示
+-> 回答固定的六项变更澄清问题
+-> Advisor 只读分析并给出四条路线之一
+-> 用户确认精确路线与完整 blueprint
+-> Materializer 写入不可变 Change Intake Record
+```
+
+第一版支持四条确定性路线：
+
+- `implementation_correction`：生成 replacement plan/story/task 与 draft contract；用户再次确认合同后，旧合同 superseded、新任务 ready，随后可以运行新的 fake/Codex-backed task loop，并重新回到验收。
+- `current_demand_change`：创建基于当前 snapshot 的 Change Discovery Session，复制当前 Source of Truth 作为可编辑草稿，并按已确认 domain plan 初始化全部 11 个领域；不自动 freeze、规划、生成合同或执行。
+- `backlog`：创建关联原需求的非 current backlog demand；不启动 Discovery 或执行。
+- `new_demand`：创建关联原需求的独立 draft demand；不启动 Discovery 或执行。
+
+Backlog 和新需求在 `close_unaccepted` 下只关闭当前未接受交付并生成草稿；在 `requires_correction` 下会额外生成受锁定的 replacement task/contract，但仍必须由用户单独确认合同。
+
+后端 smoke 已验证：
+
+- replacement contract 确认会原子 supersede 旧合同并解锁新任务；
+- 新 fake-backed task loop 通过后，demand 回到 `awaiting_acceptance`；
+- 原 Acceptance、Run、Evidence 行与 acceptance record 文件逐字保持不变；
+- current-demand-change 不自动新增 snapshot、plan、task、contract 或 run；
+- backlog/new-demand 不占用执行槽，也不会把草稿设置为 current。
+
 ## Demand Rule
 
 One project may have many draft or backlog demands, but only one demand in the `executing` state at a time. The demand currently selected in the UI is tracked separately from execution state.
