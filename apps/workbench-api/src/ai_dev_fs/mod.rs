@@ -1,4 +1,5 @@
 pub mod acceptance;
+pub mod change_intake;
 pub mod completion_evidence;
 pub mod discovery;
 pub mod execution_context;

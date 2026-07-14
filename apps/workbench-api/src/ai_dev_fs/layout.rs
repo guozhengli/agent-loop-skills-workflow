@@ -66,4 +66,21 @@ impl AiDevLayout {
             .join("source-of-truth-snapshots")
             .join(snapshot_id)
     }
+
+    pub fn change_intake_dir(&self, demand_id: &str, intake_id: &str) -> PathBuf {
+        self.ai_dev_dir()
+            .join("change-intake")
+            .join(demand_id)
+            .join(intake_id)
+    }
+
+    pub fn change_intake_draft_path(&self, demand_id: &str, intake_id: &str) -> PathBuf {
+        self.change_intake_dir(demand_id, intake_id)
+            .join("draft.md")
+    }
+
+    pub fn change_intake_record_path(&self, demand_id: &str, intake_id: &str) -> PathBuf {
+        self.change_intake_dir(demand_id, intake_id)
+            .join("record.md")
+    }
 }
