@@ -449,7 +449,7 @@ fn map_materializer_error(error: ChangeIntakeMaterializerError) -> AppError {
         ChangeIntakeMaterializerError::Integrity(_) => AppError::coded(
             StatusCode::CONFLICT,
             "change_intake_materialization_failed",
-            error.to_string(),
+            "变更受理物化完整性校验失败，请检查当前上下文后重试",
         ),
         ChangeIntakeMaterializerError::Database(_)
         | ChangeIntakeMaterializerError::Serialization(_) => AppError::coded(

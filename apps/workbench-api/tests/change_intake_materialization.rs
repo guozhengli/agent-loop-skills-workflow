@@ -500,6 +500,40 @@ async fn materialization_database_errors_return_a_fixed_chinese_message() {
 }
 
 #[tokio::test]
+async fn stale_materialization_context_returns_a_fixed_chinese_integrity_message() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    fixture
+        .connection()
+        .execute(
+            "UPDATE demands SET raw_text = 'tampered after route confirmation' WHERE id = ?1",
+            [&fixture.demand_id],
+        )
+        .unwrap();
+
+    let response = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/materialize"),
+            json!({}),
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.body);
+    assert_eq!(
+        response.body["code"],
+        "change_intake_materialization_failed"
+    );
+    let error = response.body["error"].as_str().unwrap();
+    assert_eq!(error, "变更受理物化完整性校验失败，请检查当前上下文后重试");
+    assert!(!error
+        .chars()
+        .any(|character| character.is_ascii_alphabetic()));
+    for diagnostic in ["stale", "workflow", "context", "database", "serialization"] {
+        assert!(!error.to_ascii_lowercase().contains(diagnostic), "{error}");
+    }
+}
+
+#[tokio::test]
 async fn aggregate_database_errors_return_a_fixed_chinese_message() {
     let fixture = fixture();
     let intake_id = confirmed_intake(&fixture).await;
