@@ -19,7 +19,20 @@ pub(crate) fn fixture() -> AcceptanceFixture {
     AcceptanceFixture::new_with_change_intake_advisor(true, Arc::new(StaticAdvisor))
 }
 
+pub(crate) fn fixture_with_output(output: Value) -> AcceptanceFixture {
+    AcceptanceFixture::new_with_change_intake_advisor(true, Arc::new(ConfiguredAdvisor { output }))
+}
+
 pub(crate) async fn confirmed_intake(fixture: &AcceptanceFixture) -> String {
+    confirmed_intake_for_route(fixture, "implementation_correction", None, None).await
+}
+
+pub(crate) async fn confirmed_intake_for_route(
+    fixture: &AcceptanceFixture,
+    selected_route: &str,
+    override_reason: Option<&str>,
+    current_delivery_disposition: Option<&str>,
+) -> String {
     let acceptance_id = fixture
         .post(json!({
             "decision": "change_requested",
@@ -68,9 +81,9 @@ pub(crate) async fn confirmed_intake(fixture: &AcceptanceFixture) -> String {
             json!({
                 "proposal_id": analyzed.body["current_proposal"]["id"],
                 "proposal_hash": analyzed.body["current_proposal"]["proposal_hash"],
-                "selected_route": "implementation_correction",
-                "override_reason": null,
-                "current_delivery_disposition": null,
+                "selected_route": selected_route,
+                "override_reason": override_reason,
+                "current_delivery_disposition": current_delivery_disposition,
                 "expected_revision": analyzed.body["session"]["state_revision"]
             }),
         )
@@ -109,6 +122,22 @@ impl ChangeIntakeAdvisor for StaticAdvisor {
         input: ChangeIntakeAdvisorInput,
     ) -> Result<ChangeIntakeAdvisorOutput, ChangeIntakeAdvisorError> {
         let mut output: ChangeIntakeAdvisorOutput = serde_json::from_value(valid_output())
+            .map_err(|error| ChangeIntakeAdvisorError::InvalidOutput(error.to_string()))?;
+        output.context_hash = input.context_hash;
+        Ok(output)
+    }
+}
+
+struct ConfiguredAdvisor {
+    output: Value,
+}
+
+impl ChangeIntakeAdvisor for ConfiguredAdvisor {
+    fn analyze(
+        &self,
+        input: ChangeIntakeAdvisorInput,
+    ) -> Result<ChangeIntakeAdvisorOutput, ChangeIntakeAdvisorError> {
+        let mut output: ChangeIntakeAdvisorOutput = serde_json::from_value(self.output.clone())
             .map_err(|error| ChangeIntakeAdvisorError::InvalidOutput(error.to_string()))?;
         output.context_hash = input.context_hash;
         Ok(output)

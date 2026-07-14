@@ -54,6 +54,21 @@ impl AiDevLayout {
         self.demand_dir(demand_id).join("source-of-truth-draft")
     }
 
+    pub fn change_discovery_dir(&self, demand_id: &str, session_id: &str) -> PathBuf {
+        self.demand_dir(demand_id)
+            .join("discovery-sessions")
+            .join(session_id)
+    }
+
+    pub fn change_discovery_source_of_truth_draft_dir(
+        &self,
+        demand_id: &str,
+        session_id: &str,
+    ) -> PathBuf {
+        self.change_discovery_dir(demand_id, session_id)
+            .join("source-of-truth-draft")
+    }
+
     pub fn demand_discovery_files(&self, demand_id: &str) -> Vec<PathBuf> {
         DEMAND_DISCOVERY_FILES
             .iter()

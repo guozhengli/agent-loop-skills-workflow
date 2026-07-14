@@ -888,7 +888,7 @@ git commit -m "feat: materialize replacement task authority"
 - Test: `apps/workbench-api/tests/change_intake_demand_change.rs`
 - Test: `apps/workbench-api/tests/change_intake_deferred_routes.rs`
 
-- [ ] **Step 1: Write failing route materialization tests**
+- [x] **Step 1: Write failing route materialization tests**
 
 Current demand change:
 
@@ -905,26 +905,26 @@ Backlog/new demand:
 - never auto-start Discovery;
 - `requires_correction` additionally creates the replacement chain from the embedded full blueprint.
 
-- [ ] **Step 2: Run tests and verify RED**
+- [x] **Step 2: Run tests and verify RED**
 
 ```bash
 cd apps/workbench-api
 cargo test --test change_intake_demand_change --test change_intake_deferred_routes -- --nocapture
 ```
 
-- [ ] **Step 3: Add `DiscoveryService::prepare_from_change_intake`**
+- [x] **Step 3: Add `DiscoveryService::prepare_from_change_intake`**
 
 This internal method only accepts immutable confirmation + matching prepared intent. Public Discovery continuation requires the completed Change Intake record.
 
-- [ ] **Step 4: Implement backlog/new-demand draft creation**
+- [x] **Step 4: Implement backlog/new-demand draft creation**
 
 Use existing demand layout and repository rules. Do not occupy the execution slot or set the draft as current/executing.
 
-- [ ] **Step 5: Implement snapshot/contract supersession transaction**
+- [x] **Step 5: Implement snapshot/contract supersession transaction**
 
 When replacement snapshot becomes current, supersede every `draft` or `confirmed` contract for that demand bound to the old snapshot. Preserve historical run bindings.
 
-- [ ] **Step 6: Run tests and commit**
+- [x] **Step 6: Run tests and commit**
 
 ```bash
 cd apps/workbench-api

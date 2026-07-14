@@ -92,6 +92,14 @@ impl SourceOfTruthRepository {
                 params![snapshot.demand_id.as_str()],
                 |row| row.get::<_, i64>(0),
             )?;
+            let previous_snapshot_id = transaction
+                .query_row(
+                    "SELECT id FROM source_of_truth_snapshots
+                     WHERE demand_id = ?1 AND status = 'current'",
+                    params![snapshot.demand_id.as_str()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
             transaction.execute(
                 "UPDATE source_of_truth_snapshots
                  SET status = 'superseded'
@@ -127,6 +135,15 @@ impl SourceOfTruthRepository {
                     confirmation_id.as_str(),
                 ],
             )?;
+            if let Some(previous_snapshot_id) = previous_snapshot_id {
+                transaction.execute(
+                    "UPDATE loop_contracts
+                     SET status = 'superseded'
+                     WHERE demand_id = ?1 AND source_snapshot_id = ?2
+                       AND status IN ('draft', 'confirmed')",
+                    params![snapshot.demand_id.as_str(), previous_snapshot_id],
+                )?;
+            }
             transaction.commit()?;
             Ok(version)
         })?;

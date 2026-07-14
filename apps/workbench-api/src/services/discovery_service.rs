@@ -1,18 +1,27 @@
 use crate::ai_dev_fs::discovery::{
-    content_set_hash, initialize_discovery_artifacts, validate_discovery_artifacts,
+    content_set_hash, initialize_discovery_artifacts, validate_change_discovery_artifacts,
+    validate_discovery_artifacts, write_change_decisions_projection,
+    write_change_discovery_projection, write_change_readiness_projection,
     write_decisions_projection, write_discovery_projection, write_readiness_projection,
     ArtifactValidation,
 };
 use crate::ai_dev_fs::execution_context::{execution_artifacts_match, write_execution_artifacts};
 use crate::ai_dev_fs::layout::{AiDevLayout, SOURCE_OF_TRUTH_FILES};
 use crate::ai_dev_fs::snapshot::{
-    current_projection_matches, draft_content_hash, freeze_snapshot, project_current_snapshot,
-    verify_snapshot, FreezeSnapshotRequest, SnapshotError,
+    change_discovery_draft_content_hash, current_projection_matches, draft_content_hash,
+    freeze_change_discovery_snapshot, freeze_snapshot, project_current_snapshot, verify_snapshot,
+    FreezeSnapshotRequest, SnapshotError,
 };
 use crate::db::repositories::{
-    DeliveryPlanRepository, DemandRepository, DiscoverySessionRepository, SourceOfTruthRepository,
+    ChangeIntakeRepository, DeliveryPlanRepository, DemandRepository, DiscoverySessionRepository,
+    PolicyAcknowledgementRepository, PolicyPresentationAcknowledgementRepository,
+    SourceOfTruthRepository,
 };
 use crate::db::{Database, DbError};
+use crate::domain::change_intake::{
+    ChangeDiscoveryAuthority, ChangeIntakeConfirmation, ChangeRoute, MaterializationIntent,
+    MaterializationIntentStatus,
+};
 use crate::domain::discovery::{
     ConfirmationRecord, ConfirmationSubject, DeliveryPlan, DiscoveryCheckpoint, DiscoveryDomain,
     DiscoveryDomainResolution, DiscoveryDomainState, DiscoveryDomainStatus,
@@ -22,14 +31,16 @@ use crate::domain::discovery::{
 use crate::domain::ids::SourceOfTruthSnapshotId;
 use crate::domain::ids::{DemandId, DiscoverySessionId, ProjectId};
 use crate::domain::policy::PolicyReference;
-use crate::domain::source_of_truth::SourceOfTruthSnapshot;
+use crate::domain::source_of_truth::{SourceOfTruthSnapshot, SourceOfTruthStatus};
 use crate::domain::{demand::Demand, demand::DemandStatus};
 use crate::policies::demand_discovery::{bundled_policy, bundled_rules, PolicyLoadError};
 use crate::policies::presentation::{bundled_presentation, PresentationLoadError};
+use crate::services::change_intake_materializer::ChangeIntakeMaterializer;
 use crate::verification::runner::infer_verification_commands;
 
 #[derive(Clone)]
 pub struct DiscoveryService {
+    db: Database,
     sessions: DiscoverySessionRepository,
     demands: DemandRepository,
     snapshots: SourceOfTruthRepository,
@@ -39,6 +50,7 @@ pub struct DiscoveryService {
 impl DiscoveryService {
     pub fn new(db: Database) -> Self {
         Self {
+            db: db.clone(),
             sessions: DiscoverySessionRepository::new(db.clone()),
             demands: DemandRepository::new(db.clone()),
             snapshots: SourceOfTruthRepository::new(db.clone()),
@@ -78,13 +90,108 @@ impl DiscoveryService {
         Ok(session)
     }
 
+    pub(crate) fn prepare_from_change_intake(
+        &self,
+        confirmation: &ChangeIntakeConfirmation,
+        intent: &MaterializationIntent,
+        authority: &ChangeDiscoveryAuthority,
+    ) -> Result<(), DiscoveryServiceError> {
+        let stored_confirmation = ChangeIntakeRepository::new(self.db.clone())
+            .find_confirmation_for_session(&confirmation.session_id)?
+            .ok_or(DbError::ChangeIntakeConflict)?;
+        let intent_authority = intent.expected_state.get("change_discovery");
+        if stored_confirmation != *confirmation
+            || confirmation.selected_route != ChangeRoute::CurrentDemandChange
+            || intent.status != MaterializationIntentStatus::Prepared
+            || intent.confirmation_id != confirmation.id
+            || intent.subject_hash != confirmation.subject_hash
+            || intent.route != confirmation.selected_route
+            || intent.output_ids["discovery_session_id"].as_str() != Some(authority.id.as_str())
+            || intent_authority != Some(&serde_json::to_value(authority).map_err(DbError::from)?)
+            || authority.origin_change_intake_id != confirmation.session_id.as_str()
+        {
+            return Err(DbError::ChangeIntakeConflict.into());
+        }
+
+        let policy = bundled_policy()?.reference();
+        let presentation = bundled_presentation(&policy.policy_id, &policy.version, "zh-CN")?
+            .ok_or(DbError::StaleDiscoveryPolicy)?
+            .reference;
+        if authority.policy != policy || authority.presentation != presentation {
+            return Err(DbError::StaleDiscoveryPolicy.into());
+        }
+        let project_id = ProjectId::new(&authority.project_id);
+        let policy_acknowledgement = PolicyAcknowledgementRepository::new(self.db.clone())
+            .find(&project_id, &policy)?
+            .ok_or(DbError::PolicyNotAcknowledged)?;
+        let presentation_acknowledgement =
+            PolicyPresentationAcknowledgementRepository::new(self.db.clone())
+                .find(&project_id, &presentation)?
+                .ok_or(DbError::PolicyPresentationNotAcknowledged)?;
+        if policy_acknowledgement.id.as_str() != authority.acknowledgement_id
+            || presentation_acknowledgement.id.as_str() != authority.presentation_acknowledgement_id
+        {
+            return Err(DbError::ContextMismatch.into());
+        }
+
+        let demand_id = DemandId::new(&authority.demand_id);
+        let project = self
+            .demands
+            .project_for_demand(&demand_id)?
+            .ok_or(DbError::NotFound)?;
+        if project.id != project_id {
+            return Err(DbError::ContextMismatch.into());
+        }
+        let parent = self
+            .snapshots
+            .find(&SourceOfTruthSnapshotId::new(&authority.parent_snapshot_id))?
+            .ok_or(DbError::NotFound)?;
+        if parent.demand_id != demand_id
+            || parent.status != SourceOfTruthStatus::Current
+            || !verify_snapshot(&project.root_path, &parent)?
+            || !current_projection_matches(&project.root_path, &parent)?
+        {
+            return Err(DbError::ContextMismatch.into());
+        }
+
+        let available = self.db.with_connection(|connection| {
+            let active_discovery = connection.query_row(
+                "SELECT EXISTS(
+                   SELECT 1 FROM discovery_sessions
+                   WHERE demand_id = ?1
+                     AND status NOT IN ('completed', 'cancelled', 'policy_violation')
+                 )",
+                [authority.demand_id.as_str()],
+                |row| row.get::<_, bool>(0),
+            )?;
+            let active_run = connection.query_row(
+                "SELECT EXISTS(
+                   SELECT 1 FROM runs r
+                   JOIN internal_tasks task ON task.id = r.task_id
+                   WHERE task.demand_id = ?1
+                     AND r.status IN ('queued', 'preparing', 'running', 'verifying', 'reviewing')
+                 )",
+                [authority.demand_id.as_str()],
+                |row| row.get::<_, bool>(0),
+            )?;
+            Ok(!active_discovery && !active_run)
+        })?;
+        if !available {
+            return Err(DbError::ActiveDiscoveryExists.into());
+        }
+        Ok(())
+    }
+
     pub fn find_session(
         &self,
         session_id: &DiscoverySessionId,
     ) -> Result<DiscoverySession, DiscoveryServiceError> {
-        self.sessions
+        let session = self
+            .sessions
             .find(session_id)?
-            .ok_or(DiscoveryServiceError::Database(DbError::NotFound))
+            .ok_or(DiscoveryServiceError::Database(DbError::NotFound))?;
+        self.ensure_change_intake_origin_current(session_id)?;
+        Ok(session)
     }
 
     pub fn find_latest_session_for_demand(
@@ -269,13 +376,14 @@ impl DiscoveryService {
                 Err(DbError::DiscoveryGateNotSatisfied.into())
             }
             DiscoveryCheckpoint::ScopeConfirmation => {
+                let demand_dir = if self.sessions.is_change_intake_origin(session_id)? {
+                    layout.change_discovery_dir(session.demand_id.as_str(), session.id.as_str())
+                } else {
+                    layout.demand_dir(session.demand_id.as_str())
+                };
                 let paths = [
-                    layout
-                        .demand_dir(session.demand_id.as_str())
-                        .join("demand.md"),
-                    layout
-                        .demand_source_of_truth_draft_dir(session.demand_id.as_str())
-                        .join("PRD.md"),
+                    demand_dir.join("demand.md"),
+                    demand_dir.join("source-of-truth-draft/PRD.md"),
                 ];
                 Ok(ConfirmationSubject::new(
                     "scope_review",
@@ -284,7 +392,14 @@ impl DiscoveryService {
                 ))
             }
             DiscoveryCheckpoint::DesignConfirmation => {
-                let draft_dir = layout.demand_source_of_truth_draft_dir(session.demand_id.as_str());
+                let draft_dir = if self.sessions.is_change_intake_origin(session_id)? {
+                    layout.change_discovery_source_of_truth_draft_dir(
+                        session.demand_id.as_str(),
+                        session.id.as_str(),
+                    )
+                } else {
+                    layout.demand_source_of_truth_draft_dir(session.demand_id.as_str())
+                };
                 let paths = SOURCE_OF_TRUTH_FILES
                     .iter()
                     .map(|file_name| draft_dir.join(file_name))
@@ -502,10 +617,15 @@ impl DiscoveryService {
             .demands
             .project_for_demand(&session.demand_id)?
             .ok_or(DiscoveryServiceError::Database(DbError::NotFound))?;
-        Ok(validate_discovery_artifacts(
-            &project.root_path,
-            session.demand_id.as_str(),
-        )?)
+        Ok(if self.sessions.is_change_intake_origin(session_id)? {
+            validate_change_discovery_artifacts(
+                &project.root_path,
+                session.demand_id.as_str(),
+                session.id.as_str(),
+            )?
+        } else {
+            validate_discovery_artifacts(&project.root_path, session.demand_id.as_str())?
+        })
     }
 
     pub fn draft_content_hash(
@@ -517,7 +637,15 @@ impl DiscoveryService {
             .demands
             .project_for_demand(&session.demand_id)?
             .ok_or(DiscoveryServiceError::Database(DbError::NotFound))?;
-        Ok(draft_content_hash(&project.root_path, &session.demand_id)?)
+        Ok(if self.sessions.is_change_intake_origin(session_id)? {
+            change_discovery_draft_content_hash(
+                &project.root_path,
+                &session.demand_id,
+                &session.id,
+            )?
+        } else {
+            draft_content_hash(&project.root_path, &session.demand_id)?
+        })
     }
 
     pub fn freeze_source_of_truth(
@@ -553,23 +681,22 @@ impl DiscoveryService {
             content_hash: session.policy_hash.clone(),
         };
         let snapshot_id = SourceOfTruthSnapshotId::generate();
-        let frozen = freeze_snapshot(
-            &project.root_path,
-            FreezeSnapshotRequest {
-                project_id: &session.project_id,
-                demand_id: &session.demand_id,
-                snapshot_id: &snapshot_id,
-                parent_snapshot_id: self
-                    .snapshots
-                    .find_current_for_demand(&session.demand_id)?
-                    .as_ref()
-                    .map(|snapshot| &snapshot.id),
-                discovery_session_id: &session.id,
-                policy: &policy,
-                confirmation_id: confirmation.id.as_str(),
-                expected_content_hash: Some(&confirmation.subject_hash),
-            },
-        )
+        let parent_snapshot = self.snapshots.find_current_for_demand(&session.demand_id)?;
+        let request = FreezeSnapshotRequest {
+            project_id: &session.project_id,
+            demand_id: &session.demand_id,
+            snapshot_id: &snapshot_id,
+            parent_snapshot_id: parent_snapshot.as_ref().map(|snapshot| &snapshot.id),
+            discovery_session_id: &session.id,
+            policy: &policy,
+            confirmation_id: confirmation.id.as_str(),
+            expected_content_hash: Some(&confirmation.subject_hash),
+        };
+        let frozen = if self.sessions.is_change_intake_origin(session_id)? {
+            freeze_change_discovery_snapshot(&project.root_path, request)
+        } else {
+            freeze_snapshot(&project.root_path, request)
+        }
         .map_err(|error| match error {
             SnapshotError::ContentHashMismatch => {
                 DiscoveryServiceError::Database(DbError::DiscoveryGateNotSatisfied)
@@ -824,12 +951,38 @@ impl DiscoveryService {
             .project_for_demand(&session.demand_id)?
             .ok_or(DiscoveryServiceError::Database(DbError::NotFound))?;
         let interactions = self.sessions.interactions(&session.id)?;
-        write_discovery_projection(
-            &project.root_path,
-            session.demand_id.as_str(),
-            &interactions,
-        )?;
+        if self.sessions.is_change_intake_origin(&session.id)? {
+            write_change_discovery_projection(
+                &project.root_path,
+                session.demand_id.as_str(),
+                session.id.as_str(),
+                &interactions,
+            )?;
+        } else {
+            write_discovery_projection(
+                &project.root_path,
+                session.demand_id.as_str(),
+                &interactions,
+            )?;
+        }
         Ok(())
+    }
+
+    fn ensure_change_intake_origin_current(
+        &self,
+        session_id: &DiscoverySessionId,
+    ) -> Result<(), DiscoveryServiceError> {
+        let Some(intake_id) = self.sessions.origin_change_intake_id(session_id)? else {
+            return Ok(());
+        };
+        if ChangeIntakeMaterializer::new(self.db.clone())
+            .committed_record_is_current(&intake_id)
+            .map_err(|_| DbError::DiscoveryGateNotSatisfied)?
+        {
+            Ok(())
+        } else {
+            Err(DbError::DiscoveryGateNotSatisfied.into())
+        }
     }
 
     fn sync_readiness_projection(
@@ -842,12 +995,22 @@ impl DiscoveryService {
             .ok_or(DiscoveryServiceError::Database(DbError::NotFound))?;
         let domains = self.sessions.domain_states(&session.id)?;
         let gates = self.sessions.readiness_gates(&session.id)?;
-        write_readiness_projection(
-            &project.root_path,
-            session.demand_id.as_str(),
-            &domains,
-            &gates,
-        )?;
+        if self.sessions.is_change_intake_origin(&session.id)? {
+            write_change_readiness_projection(
+                &project.root_path,
+                session.demand_id.as_str(),
+                session.id.as_str(),
+                &domains,
+                &gates,
+            )?;
+        } else {
+            write_readiness_projection(
+                &project.root_path,
+                session.demand_id.as_str(),
+                &domains,
+                &gates,
+            )?;
+        }
         Ok(())
     }
 
@@ -860,7 +1023,16 @@ impl DiscoveryService {
             .project_for_demand(&session.demand_id)?
             .ok_or(DiscoveryServiceError::Database(DbError::NotFound))?;
         let decisions = self.sessions.decisions(&session.id)?;
-        write_decisions_projection(&project.root_path, session.demand_id.as_str(), &decisions)?;
+        if self.sessions.is_change_intake_origin(&session.id)? {
+            write_change_decisions_projection(
+                &project.root_path,
+                session.demand_id.as_str(),
+                session.id.as_str(),
+                &decisions,
+            )?;
+        } else {
+            write_decisions_projection(&project.root_path, session.demand_id.as_str(), &decisions)?;
+        }
         Ok(())
     }
 }

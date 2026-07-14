@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -14,6 +14,7 @@ use crate::ai_dev_fs::execution_context::{
     rendered_confirmed_contract_file, rendered_draft_execution_files,
 };
 use crate::ai_dev_fs::file_transaction::{read, remove};
+use crate::ai_dev_fs::layout::SOURCE_OF_TRUTH_FILES;
 use crate::change_intake_authority::{authority_digest, committed_authority_digest};
 use crate::db::repositories::{
     ChangeIntakeRepository, CompletedMaterializationExpected,
@@ -22,11 +23,14 @@ use crate::db::repositories::{
 };
 use crate::db::{Database, DbError};
 use crate::domain::change_intake::{
-    ChangeIntakeConfirmation, ChangeIntakeProposal, ChangeIntakeRecord, ChangeIntakeSession,
-    ChangeIntakeStatus, ImplementationCorrectionBlueprint, MaterializationIntent,
-    MaterializationIntentStatus, NewChangeIntakeRecord, NewMaterializationIntent,
-    ReplacementAuthority, ReplacementContractAuthority, ReplacementPlanAuthority,
-    ReplacementStoryAuthority, ReplacementTaskAuthority,
+    ChangeDiscoveryAuthority, ChangeDiscoveryDomainAuthority, ChangeIntakeConfirmation,
+    ChangeIntakeProposal, ChangeIntakeRecord, ChangeIntakeSession, ChangeIntakeStatus,
+    CurrentDeliveryDisposition, DeferredRouteBlueprint, DiscoveryDomainPlanEntry,
+    DiscoveryDomainPlanMode, DiscoveryDomainPlanSet, DraftDemandAuthority,
+    InheritedDiscoveryDomainStatus, MaterializationIntent, MaterializationIntentStatus,
+    NewChangeIntakeRecord, NewMaterializationIntent, ReplacementAuthority,
+    ReplacementContractAuthority, ReplacementPlanAuthority, ReplacementStoryAuthority,
+    ReplacementTaskAuthority,
 };
 use crate::domain::discovery::ExecutionArtifactBundle;
 use crate::domain::ids::{
@@ -35,10 +39,13 @@ use crate::domain::ids::{
 };
 use crate::domain::loop_contract::TaskLoopContractTerms;
 use crate::domain::policy::PolicyPresentationReference;
+use crate::policies::demand_discovery;
+use crate::policies::presentation::bundled_presentation;
 use crate::services::change_intake_service::{
     canonical_confirmation_subject_hash, canonical_proposal_hash, ChangeIntakeService,
     ChangeIntakeServiceError,
 };
+use crate::services::discovery_service::DiscoveryService;
 use crate::verification::runner::VerificationCommand;
 
 const LEASE_SECONDS: i64 = 30;
@@ -79,6 +86,8 @@ struct PersistedExpectedState {
     record: PersistedRecord,
     output_refs: Value,
     replacement: Option<ReplacementAuthority>,
+    change_discovery: Option<ChangeDiscoveryAuthority>,
+    draft_demand: Option<DraftDemandAuthority>,
     authority_hash: String,
 }
 
@@ -128,6 +137,8 @@ struct AuthoritativeIntent {
     owned_paths: Vec<String>,
     record: NewChangeIntakeRecord,
     replacement: Option<ReplacementAuthority>,
+    change_discovery: Option<ChangeDiscoveryAuthority>,
+    draft_demand: Option<DraftDemandAuthority>,
 }
 
 #[derive(Clone)]
@@ -212,6 +223,19 @@ impl ChangeIntakeMaterializer {
         }
         if let Err(error) = self.validate_current_context(session_id) {
             return self.fail_initial_validation(&repository, &intent, error);
+        }
+        if let Some(change_discovery) = candidate.change_discovery.as_ref() {
+            if let Err(error) = DiscoveryService::new(self.db.clone()).prepare_from_change_intake(
+                &confirmation,
+                &intent,
+                change_discovery,
+            ) {
+                return self.fail_initial_validation(
+                    &repository,
+                    &intent,
+                    ChangeIntakeMaterializerError::Integrity(error.to_string()),
+                );
+            }
         }
         let intent = repository.set_prepared_materialization_authority_hash(
             &intent.id,
@@ -544,6 +568,8 @@ impl ChangeIntakeMaterializer {
             &project_root,
             &projection,
             authoritative.replacement.as_ref(),
+            authoritative.change_discovery.as_ref(),
+            authoritative.draft_demand.as_ref(),
         )
         .map_err(ChangeIntakeMaterializerError::Integrity)?;
         let expected = authoritative.record;
@@ -561,6 +587,15 @@ impl ChangeIntakeMaterializer {
         if !repository.replacement_authority_matches(persisted.replacement.as_ref(), true)? {
             return Err(ChangeIntakeMaterializerError::Integrity(
                 "committed intent 与替代执行权威不一致".to_string(),
+            ));
+        }
+        if !repository.route_authority_matches(
+            persisted.change_discovery.as_ref(),
+            persisted.draft_demand.as_ref(),
+            true,
+        )? {
+            return Err(ChangeIntakeMaterializerError::Integrity(
+                "committed intent 与路线输出权威不一致".to_string(),
             ));
         }
         Ok(stored)
@@ -877,17 +912,44 @@ fn candidate_intent(
         "change_intake_materialization_intent",
         &[confirmation.id.as_str()],
     ));
+    let change_discovery = change_discovery_authority(db, session, confirmation)?;
+    let draft_demand = draft_demand_authority(session, confirmation)?;
     let replacement = replacement_authority(db, session, confirmation)?;
-    let output_ids = match replacement.as_ref() {
-        Some(replacement) => json!({
-            "record_id": record_id.as_str(),
-            "replacement_delivery_plan_id": replacement.plan.id,
-            "replacement_story_id": replacement.story.id,
-            "replacement_task_id": replacement.task.id,
-            "replacement_contract_id": replacement.contract.id,
-        }),
-        None => json!({"record_id": record_id.as_str()}),
-    };
+    let mut output_ids = serde_json::Map::from_iter([(
+        "record_id".to_string(),
+        Value::String(record_id.to_string()),
+    )]);
+    if let Some(change_discovery) = change_discovery.as_ref() {
+        output_ids.insert(
+            "discovery_session_id".to_string(),
+            Value::String(change_discovery.id.clone()),
+        );
+    }
+    if let Some(draft_demand) = draft_demand.as_ref() {
+        output_ids.insert(
+            "draft_demand_id".to_string(),
+            Value::String(draft_demand.id.clone()),
+        );
+    }
+    if let Some(replacement) = replacement.as_ref() {
+        output_ids.insert(
+            "replacement_delivery_plan_id".to_string(),
+            Value::String(replacement.plan.id.clone()),
+        );
+        output_ids.insert(
+            "replacement_story_id".to_string(),
+            Value::String(replacement.story.id.clone()),
+        );
+        output_ids.insert(
+            "replacement_task_id".to_string(),
+            Value::String(replacement.task.id.clone()),
+        );
+        output_ids.insert(
+            "replacement_contract_id".to_string(),
+            Value::String(replacement.contract.id.clone()),
+        );
+    }
+    let output_ids = Value::Object(output_ids);
     let record_path = format!(
         ".ai-dev/change-intake/{}/{}/record.md",
         session.demand_id, session.id
@@ -936,6 +998,8 @@ fn candidate_intent(
         },
         output_refs: output_ids.clone(),
         replacement: replacement.clone(),
+        change_discovery: change_discovery.clone(),
+        draft_demand: draft_demand.clone(),
         authority_hash,
     };
     let record = NewChangeIntakeRecord {
@@ -971,6 +1035,12 @@ fn candidate_intent(
             });
         }
     }
+    if let Some(change_discovery) = change_discovery.as_ref() {
+        files.extend(change_discovery_projection(db, session, change_discovery)?);
+    }
+    if let Some(draft_demand) = draft_demand.as_ref() {
+        files.extend(draft_demand_projection(draft_demand));
+    }
     let owned_paths = files
         .iter()
         .flat_map(|file| {
@@ -992,6 +1062,8 @@ fn candidate_intent(
         owned_paths,
         record,
         replacement,
+        change_discovery,
+        draft_demand,
     })
 }
 
@@ -1000,13 +1072,24 @@ fn replacement_authority(
     session: &ChangeIntakeSession,
     confirmation: &ChangeIntakeConfirmation,
 ) -> Result<Option<ReplacementAuthority>, ChangeIntakeMaterializerError> {
-    if confirmation.selected_route
-        != crate::domain::change_intake::ChangeRoute::ImplementationCorrection
-    {
+    let blueprint = match confirmation.selected_route {
+        crate::domain::change_intake::ChangeRoute::ImplementationCorrection => Some(
+            serde_json::from_value(confirmation.selected_blueprint.clone())?,
+        ),
+        crate::domain::change_intake::ChangeRoute::Backlog
+        | crate::domain::change_intake::ChangeRoute::NewDemand
+            if confirmation.current_delivery_disposition
+                == Some(CurrentDeliveryDisposition::RequiresCorrection) =>
+        {
+            let deferred: DeferredRouteBlueprint =
+                serde_json::from_value(confirmation.selected_blueprint.clone())?;
+            deferred.requires_correction_blueprint
+        }
+        _ => None,
+    };
+    let Some(blueprint) = blueprint else {
         return Ok(None);
-    }
-    let blueprint: ImplementationCorrectionBlueprint =
-        serde_json::from_value(confirmation.selected_blueprint.clone())?;
+    };
     if blueprint.replacement_task.verification_commands.is_empty()
         || blueprint
             .replacement_task
@@ -1114,6 +1197,282 @@ fn replacement_authority(
             replaces_contract_id: session.loop_contract_id.to_string(),
         },
     }))
+}
+
+fn change_discovery_authority(
+    db: &Database,
+    session: &ChangeIntakeSession,
+    confirmation: &ChangeIntakeConfirmation,
+) -> Result<Option<ChangeDiscoveryAuthority>, ChangeIntakeMaterializerError> {
+    if confirmation.selected_route != crate::domain::change_intake::ChangeRoute::CurrentDemandChange
+    {
+        return Ok(None);
+    }
+    let domain_plan: DiscoveryDomainPlanSet =
+        serde_json::from_value(confirmation.selected_blueprint.clone())?;
+    let policy = demand_discovery::bundled_policy()
+        .map_err(|error| ChangeIntakeMaterializerError::Integrity(error.to_string()))?
+        .reference();
+    let presentation = bundled_presentation(&policy.policy_id, &policy.version, "zh-CN")
+        .map_err(|error| ChangeIntakeMaterializerError::Integrity(error.to_string()))?
+        .ok_or_else(|| {
+            ChangeIntakeMaterializerError::Integrity("未找到当前需求发现中文策略展示".to_string())
+        })?
+        .reference;
+    let (acknowledgement_id, presentation_acknowledgement_id): (String, String) = db
+        .with_connection(|connection| {
+            let acknowledgement_id = connection.query_row(
+                "SELECT id FROM project_policy_acknowledgements
+                 WHERE project_id = ?1 AND policy_id = ?2 AND policy_version = ?3
+                   AND policy_hash = ?4",
+                rusqlite::params![
+                    session.project_id.as_str(),
+                    policy.policy_id,
+                    policy.version,
+                    policy.content_hash,
+                ],
+                |row| row.get::<_, String>(0),
+            )?;
+            let presentation_acknowledgement_id = connection.query_row(
+                "SELECT id FROM project_policy_presentation_acknowledgements
+                 WHERE project_id = ?1 AND policy_id = ?2 AND policy_version = ?3
+                   AND policy_hash = ?4 AND locale = ?5 AND presentation_version = ?6
+                   AND presentation_hash = ?7",
+                rusqlite::params![
+                    session.project_id.as_str(),
+                    presentation.policy_id,
+                    presentation.policy_version,
+                    presentation.policy_hash,
+                    presentation.locale,
+                    presentation.presentation_version,
+                    presentation.presentation_hash,
+                ],
+                |row| row.get::<_, String>(0),
+            )?;
+            Ok((acknowledgement_id, presentation_acknowledgement_id))
+        })?;
+    let domains = domain_plan_entries(&domain_plan)
+        .into_iter()
+        .map(|(domain, entry)| change_discovery_domain(domain, entry))
+        .collect();
+    Ok(Some(ChangeDiscoveryAuthority {
+        id: stable_id("discovery", &[confirmation.id.as_str()]),
+        project_id: session.project_id.to_string(),
+        demand_id: session.demand_id.to_string(),
+        origin_change_intake_id: session.id.to_string(),
+        parent_snapshot_id: session.source_snapshot_id.to_string(),
+        policy,
+        acknowledgement_id,
+        presentation,
+        presentation_acknowledgement_id,
+        domains,
+    }))
+}
+
+fn draft_demand_authority(
+    session: &ChangeIntakeSession,
+    confirmation: &ChangeIntakeConfirmation,
+) -> Result<Option<DraftDemandAuthority>, ChangeIntakeMaterializerError> {
+    let status = match confirmation.selected_route {
+        crate::domain::change_intake::ChangeRoute::Backlog => "backlog",
+        crate::domain::change_intake::ChangeRoute::NewDemand => "draft",
+        _ => return Ok(None),
+    };
+    let deferred: DeferredRouteBlueprint =
+        serde_json::from_value(confirmation.selected_blueprint.clone())?;
+    let draft = deferred
+        .draft_demand
+        .ok_or(ChangeIntakeMaterializerError::Conflict)?;
+    Ok(Some(DraftDemandAuthority {
+        id: stable_id("demand", &[confirmation.id.as_str()]),
+        project_id: session.project_id.to_string(),
+        title: draft.title,
+        raw_text: draft.raw_text,
+        status: status.to_string(),
+        origin_change_intake_id: session.id.to_string(),
+        parent_demand_id: session.demand_id.to_string(),
+    }))
+}
+
+fn domain_plan_entries(
+    plan: &DiscoveryDomainPlanSet,
+) -> [(&'static str, &DiscoveryDomainPlanEntry); 11] {
+    [
+        ("product_intent", &plan.product_intent),
+        ("scope", &plan.scope),
+        ("user_flows", &plan.user_flows),
+        ("functional_requirements", &plan.functional_requirements),
+        ("architecture", &plan.architecture),
+        ("ui_ux", &plan.ui_ux),
+        ("testing", &plan.testing),
+        ("security_permissions", &plan.security_permissions),
+        ("execution_boundary", &plan.execution_boundary),
+        ("delivery_plan", &plan.delivery_plan),
+        ("risks_assumptions", &plan.risks_assumptions),
+    ]
+}
+
+fn change_discovery_domain(
+    domain: &str,
+    entry: &DiscoveryDomainPlanEntry,
+) -> ChangeDiscoveryDomainAuthority {
+    match entry.mode {
+        DiscoveryDomainPlanMode::Inherit => ChangeDiscoveryDomainAuthority {
+            domain: domain.to_string(),
+            status: match entry.source_status {
+                InheritedDiscoveryDomainStatus::Confirmed => "confirmed",
+                InheritedDiscoveryDomainStatus::NotApplicableWithReason => {
+                    "not_applicable_with_reason"
+                }
+            }
+            .to_string(),
+            reason: entry.inherit_reason.clone(),
+        },
+        DiscoveryDomainPlanMode::Reopen => ChangeDiscoveryDomainAuthority {
+            domain: domain.to_string(),
+            status: "unresolved".to_string(),
+            reason: entry.draft_delta.clone(),
+        },
+    }
+}
+
+fn change_discovery_projection(
+    db: &Database,
+    session: &ChangeIntakeSession,
+    discovery: &ChangeDiscoveryAuthority,
+) -> Result<Vec<PersistedFile>, ChangeIntakeMaterializerError> {
+    let base = format!(
+        ".ai-dev/demands/{}/discovery-sessions/{}/",
+        discovery.demand_id, discovery.id
+    );
+    let domain_lines = discovery
+        .domains
+        .iter()
+        .map(|domain| {
+            format!(
+                "- [{}] `{}`: {}{}",
+                if domain.status == "unresolved" {
+                    " "
+                } else {
+                    "x"
+                },
+                domain.domain,
+                domain.status,
+                domain
+                    .reason
+                    .as_deref()
+                    .map(|reason| format!(" - {reason}"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut files = vec![
+        persisted_file(
+            format!("{base}policy-reference.md"),
+            format!(
+                "# 策略引用\n\n## 策略\n\n- ID：`{}`\n- 版本：`{}`\n- 内容 hash：`{}`\n\n## 用户确认\n\n- ID：`{}`\n\n## Discovery Session\n\n- ID：`{}`\n- 来源 Change Intake：`{}`\n",
+                discovery.policy.policy_id,
+                discovery.policy.version,
+                discovery.policy.content_hash,
+                discovery.acknowledgement_id,
+                discovery.id,
+                discovery.origin_change_intake_id,
+            ),
+        ),
+        persisted_file(
+            format!("{base}demand.md"),
+            format!(
+                "# 需求\n\n## 原始需求\n\n{}\n\n## 规范化意图\n\n基于已确认变更重新发现。\n\n## 范围\n\n由 Change Discovery 确认。\n\n## 非目标\n\n不自动冻结、规划或执行。\n\n## 状态\n\n发现中\n",
+                session.clarification
+            ),
+        ),
+        persisted_file(
+            format!("{base}discovery.md"),
+            "# 需求发现\n\n## 交互记录\n\n尚未记录交互。\n".to_string(),
+        ),
+        persisted_file(
+            format!("{base}assumptions.md"),
+            "# 假设\n\n## 假设清单\n\n尚未记录假设。\n".to_string(),
+        ),
+        persisted_file(
+            format!("{base}decisions.md"),
+            "# 决策\n\n## 决策记录\n\n尚未记录决策。\n".to_string(),
+        ),
+        persisted_file(
+            format!("{base}readiness.md"),
+            format!(
+                "# 就绪度\n\n## 领域矩阵\n\n{domain_lines}\n\n## 阻塞项\n\n尚未记录阻塞项。\n"
+            ),
+        ),
+    ];
+    let (project_root, snapshot_paths) = db.with_connection(|connection| {
+        let project_root = connection.query_row(
+            "SELECT root_path FROM projects WHERE id = ?1",
+            [discovery.project_id.as_str()],
+            |row| row.get::<_, String>(0),
+        )?;
+        let snapshot_paths = connection.query_row(
+            "SELECT project_sot_path, prd_path, architecture_path, ui_spec_path,
+                    test_plan_path, acceptance_path, decision_boundary_path
+             FROM source_of_truth_snapshots
+             WHERE id = ?1 AND demand_id = ?2",
+            rusqlite::params![discovery.parent_snapshot_id, discovery.demand_id],
+            |row| {
+                Ok([
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ])
+            },
+        )?;
+        Ok((PathBuf::from(project_root), snapshot_paths))
+    })?;
+    for (file_name, snapshot_path) in SOURCE_OF_TRUTH_FILES.into_iter().zip(snapshot_paths) {
+        let snapshot_path = PathBuf::from(snapshot_path);
+        let snapshot_path = if snapshot_path.is_absolute() {
+            snapshot_path
+        } else {
+            project_root.join(snapshot_path)
+        };
+        let bytes = read(&project_root, &snapshot_path)?;
+        let contents = String::from_utf8(bytes).map_err(|_| {
+            ChangeIntakeMaterializerError::Integrity(format!(
+                "父 Source of Truth 文件不是 UTF-8：{file_name}"
+            ))
+        })?;
+        files.push(persisted_file(
+            format!("{base}source-of-truth-draft/{file_name}"),
+            contents,
+        ));
+    }
+    Ok(files)
+}
+
+fn draft_demand_projection(demand: &DraftDemandAuthority) -> Vec<PersistedFile> {
+    vec![persisted_file(
+        format!(".ai-dev/demands/{}/demand.md", demand.id),
+        format!(
+            "# 需求\n\n## 原始需求\n\n{}\n\n## 规范化意图\n\n{}\n\n## 范围\n\n待后续 Discovery 确认。\n\n## 非目标\n\n不自动开始 Discovery 或执行。\n\n## 状态\n\n{}\n\n## 来源\n\n- Change Intake：`{}`\n- Parent demand：`{}`\n",
+            demand.raw_text,
+            demand.title,
+            demand.status,
+            demand.origin_change_intake_id,
+            demand.parent_demand_id,
+        ),
+    )]
+}
+
+fn persisted_file(path: String, bytes: String) -> PersistedFile {
+    PersistedFile {
+        path,
+        sha256: sha256(bytes.as_bytes()),
+        bytes,
+    }
 }
 
 fn replacement_execution_bundle(replacement: &ReplacementAuthority) -> ExecutionArtifactBundle {
@@ -1309,18 +1668,39 @@ fn validate_owned_paths(
         .iter()
         .map(|file| file.path.clone())
         .collect::<Vec<_>>();
-    let expected_projected = match expected.replacement.as_ref() {
-        Some(replacement) => vec![
-            format!("{expected_prefix}record.md"),
+    let mut expected_projected = vec![format!("{expected_prefix}record.md")];
+    if let Some(replacement) = expected.replacement.as_ref() {
+        expected_projected.extend([
             format!(".ai-dev/tasks/{}/task.md", replacement.task.id),
             format!(".ai-dev/tasks/{}/task-context.md", replacement.task.id),
             format!(".ai-dev/tasks/{}/progress.md", replacement.task.id),
             format!(".ai-dev/tasks/{}/findings.md", replacement.task.id),
             format!(".ai-dev/tasks/{}/decisions.md", replacement.task.id),
             format!(".ai-dev/loop-contracts/{}.md", replacement.contract.id),
-        ],
-        None => vec![format!("{expected_prefix}record.md")],
-    };
+        ]);
+    }
+    if let Some(discovery) = expected.change_discovery.as_ref() {
+        let base = format!(
+            ".ai-dev/demands/{}/discovery-sessions/{}/",
+            discovery.demand_id, discovery.id
+        );
+        expected_projected.extend([
+            format!("{base}policy-reference.md"),
+            format!("{base}demand.md"),
+            format!("{base}discovery.md"),
+            format!("{base}assumptions.md"),
+            format!("{base}decisions.md"),
+            format!("{base}readiness.md"),
+        ]);
+        expected_projected.extend(
+            SOURCE_OF_TRUTH_FILES
+                .into_iter()
+                .map(|file_name| format!("{base}source-of-truth-draft/{file_name}")),
+        );
+    }
+    if let Some(draft_demand) = expected.draft_demand.as_ref() {
+        expected_projected.push(format!(".ai-dev/demands/{}/demand.md", draft_demand.id));
+    }
     if projected != expected_projected {
         return Err(ChangeIntakeMaterializerError::Integrity(
             "owned_paths 包含非本 intent 的路径".to_string(),
@@ -1374,6 +1754,8 @@ fn audit_committed_projection(
     project_root: &Path,
     projection: &PersistedProjection,
     replacement: Option<&ReplacementAuthority>,
+    change_discovery: Option<&ChangeDiscoveryAuthority>,
+    draft_demand: Option<&DraftDemandAuthority>,
 ) -> Result<(), String> {
     let confirmed_contract = replacement.map(|replacement| {
         let bundle = replacement_execution_bundle(replacement);
@@ -1383,6 +1765,18 @@ fn audit_committed_projection(
     for file in &projection.files {
         let destination = project_root.join(&file.path);
         let actual = read(project_root, &destination).map_err(|error| error.to_string())?;
+        let mutable_change_discovery = change_discovery.is_some_and(|discovery| {
+            let base = format!(
+                ".ai-dev/demands/{}/discovery-sessions/{}/",
+                discovery.demand_id, discovery.id
+            );
+            file.path.starts_with(&base) && file.path != format!("{base}policy-reference.md")
+        });
+        let mutable_draft_demand = draft_demand
+            .is_some_and(|demand| file.path == format!(".ai-dev/demands/{}/demand.md", demand.id));
+        if mutable_change_discovery || mutable_draft_demand {
+            continue;
+        }
         let draft_matches = actual == file.bytes.as_bytes() && sha256(&actual) == file.sha256;
         let confirmed_matches = confirmed_contract
             .as_ref()

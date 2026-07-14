@@ -6,11 +6,11 @@ use crate::change_intake_authority::{
 };
 use crate::db::{Database, DbError};
 use crate::domain::change_intake::{
-    ChangeIntakeConfirmation, ChangeIntakeInteraction, ChangeIntakeProposal, ChangeIntakeRecord,
-    ChangeIntakeSession, ChangeIntakeStage, ChangeIntakeStatus, ChangeRoute,
-    CurrentDeliveryDisposition, MaterializationIntent, MaterializationIntentStatus,
-    NewChangeIntakeConfirmation, NewChangeIntakeRecord, NewChangeIntakeSession,
-    NewMaterializationIntent, ReplacementAuthority,
+    ChangeDiscoveryAuthority, ChangeIntakeConfirmation, ChangeIntakeInteraction,
+    ChangeIntakeProposal, ChangeIntakeRecord, ChangeIntakeSession, ChangeIntakeStage,
+    ChangeIntakeStatus, ChangeRoute, CurrentDeliveryDisposition, DraftDemandAuthority,
+    MaterializationIntent, MaterializationIntentStatus, NewChangeIntakeConfirmation,
+    NewChangeIntakeRecord, NewChangeIntakeSession, NewMaterializationIntent, ReplacementAuthority,
 };
 use crate::domain::ids::{
     AcceptanceId, ChangeIntakeConfirmationId, ChangeIntakeInteractionId,
@@ -1044,6 +1044,8 @@ impl ChangeIntakeRepository {
                 return Err(DbError::ChangeIntakeConflict);
             }
             let replacement = replacement_from_intent(&intent)?;
+            let change_discovery = change_discovery_from_intent(&intent)?;
+            let draft_demand = draft_demand_from_intent(&intent)?;
             let expected_authority_hash = intent
                 .expected_state
                 .get("authority_hash")
@@ -1056,6 +1058,8 @@ impl ChangeIntakeRepository {
             }
             validate_files(&intent)?;
             insert_or_validate_replacement(&transaction, replacement.as_ref())?;
+            insert_or_validate_change_discovery(&transaction, change_discovery.as_ref())?;
+            insert_or_validate_draft_demand(&transaction, draft_demand.as_ref())?;
 
             if let Some(existing) =
                 find_record_by_session(&transaction, &expected.record.session_id)?
@@ -1120,6 +1124,8 @@ impl ChangeIntakeRepository {
                 return Err(DbError::ChangeIntakeConflict);
             }
             let expected_replacement = replacement_from_intent(&intent)?;
+            let expected_change_discovery = change_discovery_from_intent(&intent)?;
+            let expected_draft_demand = draft_demand_from_intent(&intent)?;
             let session =
                 find_session(&transaction, &intent.session_id)?.ok_or(DbError::NotFound)?;
             let confirmation = find_confirmation(&transaction, &intent.session_id)?;
@@ -1175,12 +1181,24 @@ impl ChangeIntakeRepository {
                 expected_replacement.as_ref(),
                 true,
             )?;
+            let change_discovery_matches = change_discovery_matches_in_connection(
+                &transaction,
+                expected_change_discovery.as_ref(),
+                true,
+            )?;
+            let draft_demand_matches = draft_demand_matches_in_connection(
+                &transaction,
+                expected_draft_demand.as_ref(),
+                true,
+            )?;
             let consistent = authority_matches
                 && confirmation_matches
                 && record_matches
                 && files_match
                 && expected_state_matches
-                && replacement_matches;
+                && replacement_matches
+                && change_discovery_matches
+                && draft_demand_matches;
             let installed_hashes = if consistent {
                 Some(projection_hashes_from_intent(&intent)?)
             } else {
@@ -1359,18 +1377,389 @@ impl ChangeIntakeRepository {
             )
         })
     }
+
+    pub fn route_authority_matches(
+        &self,
+        change_discovery: Option<&ChangeDiscoveryAuthority>,
+        draft_demand: Option<&DraftDemandAuthority>,
+        allow_historical_progression: bool,
+    ) -> Result<bool, DbError> {
+        self.db.with_connection(|connection| {
+            Ok(change_discovery_matches_in_connection(
+                connection,
+                change_discovery,
+                allow_historical_progression,
+            )? && draft_demand_matches_in_connection(
+                connection,
+                draft_demand,
+                allow_historical_progression,
+            )?)
+        })
+    }
 }
 
 fn replacement_from_intent(
     intent: &MaterializationIntent,
 ) -> Result<Option<ReplacementAuthority>, DbError> {
-    intent
-        .expected_state
-        .get("replacement")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
+    match intent.expected_state.get("replacement") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(DbError::from),
+    }
+}
+
+fn change_discovery_from_intent(
+    intent: &MaterializationIntent,
+) -> Result<Option<ChangeDiscoveryAuthority>, DbError> {
+    optional_expected_authority(&intent.expected_state, "change_discovery")
+}
+
+fn draft_demand_from_intent(
+    intent: &MaterializationIntent,
+) -> Result<Option<DraftDemandAuthority>, DbError> {
+    optional_expected_authority(&intent.expected_state, "draft_demand")
+}
+
+fn optional_expected_authority<T: serde::de::DeserializeOwned>(
+    expected_state: &Value,
+    field: &str,
+) -> Result<Option<T>, DbError> {
+    match expected_state.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(DbError::from),
+    }
+}
+
+fn insert_or_validate_change_discovery(
+    connection: &rusqlite::Connection,
+    discovery: Option<&ChangeDiscoveryAuthority>,
+) -> Result<(), DbError> {
+    let Some(discovery) = discovery else {
+        return Ok(());
+    };
+    if change_discovery_matches_in_connection(connection, Some(discovery), false)? {
+        return Ok(());
+    }
+    let existing: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM discovery_sessions
+         WHERE id = ?1 OR origin_change_intake_id = ?2",
+        params![discovery.id, discovery.origin_change_intake_id],
+        |row| row.get(0),
+    )?;
+    if existing != 0 {
+        return Err(DbError::ChangeIntakeConflict);
+    }
+    let source_valid = connection.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM change_intake_sessions intake
+           JOIN demands demand ON demand.id = intake.demand_id
+           JOIN source_of_truth_snapshots snapshot ON snapshot.id = intake.source_snapshot_id
+           WHERE intake.id = ?1 AND intake.status = 'materializing'
+             AND intake.project_id = ?2 AND intake.demand_id = ?3
+             AND demand.status = 'change_requested'
+             AND snapshot.id = ?4 AND snapshot.status = 'current'
+         )",
+        params![
+            discovery.origin_change_intake_id,
+            discovery.project_id,
+            discovery.demand_id,
+            discovery.parent_snapshot_id,
+        ],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !source_valid {
+        return Err(DbError::ChangeIntakeConflict);
+    }
+    connection.execute(
+        "INSERT INTO discovery_sessions
+         (id, project_id, demand_id, policy_id, policy_version, policy_hash,
+          acknowledgement_id, presentation_locale, presentation_version,
+          presentation_hash, presentation_acknowledgement_id, status, no_progress_count,
+          origin_change_intake_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'created', 0, ?12)",
+        params![
+            discovery.id,
+            discovery.project_id,
+            discovery.demand_id,
+            discovery.policy.policy_id,
+            discovery.policy.version,
+            discovery.policy.content_hash,
+            discovery.acknowledgement_id,
+            discovery.presentation.locale,
+            discovery.presentation.presentation_version,
+            discovery.presentation.presentation_hash,
+            discovery.presentation_acknowledgement_id,
+            discovery.origin_change_intake_id,
+        ],
+    )?;
+    for domain in &discovery.domains {
+        connection.execute(
+            "INSERT INTO discovery_domain_statuses
+             (session_id, domain, status, reason, focused_attempts)
+             VALUES (?1, ?2, ?3, ?4, 0)",
+            params![discovery.id, domain.domain, domain.status, domain.reason],
+        )?;
+    }
+    for gate in crate::domain::discovery::REQUIRED_READINESS_GATES {
+        connection.execute(
+            "INSERT INTO discovery_readiness_gates (session_id, gate, passed)
+             VALUES (?1, ?2, 0)",
+            params![discovery.id, gate.as_str()],
+        )?;
+    }
+    connection.execute(
+        "INSERT INTO confirmation_records
+         (id, project_id, demand_id, session_id, checkpoint, subject_type,
+          subject_id, subject_hash, confirmed_by)
+         VALUES (?1, ?2, ?3, ?4, 'policy_acknowledgement',
+                 'system_loop_policy', ?5, ?6, 'user')",
+        params![
+            stable_repository_id("confirmation", &[&discovery.id]),
+            discovery.project_id,
+            discovery.demand_id,
+            discovery.id,
+            format!(
+                "{}@{}",
+                discovery.policy.policy_id, discovery.policy.version
+            ),
+            discovery.policy.content_hash,
+        ],
+    )?;
+    let demand_changed = connection.execute(
+        "UPDATE demands SET status = 'discovering', updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?1 AND status = 'change_requested'",
+        [discovery.demand_id.as_str()],
+    )?;
+    if demand_changed != 1
+        || !change_discovery_matches_in_connection(connection, Some(discovery), false)?
+    {
+        return Err(DbError::ChangeIntakeConflict);
+    }
+    Ok(())
+}
+
+fn change_discovery_matches_in_connection(
+    connection: &rusqlite::Connection,
+    discovery: Option<&ChangeDiscoveryAuthority>,
+    allow_historical_progression: bool,
+) -> Result<bool, DbError> {
+    let Some(discovery) = discovery else {
+        return Ok(true);
+    };
+    let session_matches = connection
+        .query_row(
+            "SELECT project_id = ?2 AND demand_id = ?3 AND policy_id = ?4
+                    AND policy_version = ?5 AND policy_hash = ?6
+                    AND acknowledgement_id = ?7 AND presentation_locale = ?8
+                    AND presentation_version = ?9 AND presentation_hash = ?10
+                    AND presentation_acknowledgement_id = ?11
+                    AND ((?13 = 0 AND status = 'created') OR (?13 = 1 AND status IN (
+                      'created', 'clarifying', 'drafting', 'review_ready',
+                      'awaiting_freeze_confirmation', 'frozen', 'planning_tasks',
+                      'awaiting_plan_confirmation', 'completed', 'blocked', 'paused',
+                      'cancelled', 'policy_violation'
+                    )))
+                    AND ((?13 = 0 AND no_progress_count = 0)
+                         OR (?13 = 1 AND no_progress_count >= 0))
+                    AND origin_change_intake_id = ?12
+             FROM discovery_sessions WHERE id = ?1",
+            params![
+                discovery.id,
+                discovery.project_id,
+                discovery.demand_id,
+                discovery.policy.policy_id,
+                discovery.policy.version,
+                discovery.policy.content_hash,
+                discovery.acknowledgement_id,
+                discovery.presentation.locale,
+                discovery.presentation.presentation_version,
+                discovery.presentation.presentation_hash,
+                discovery.presentation_acknowledgement_id,
+                discovery.origin_change_intake_id,
+                i64::from(allow_historical_progression),
+            ],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !session_matches {
+        return Ok(false);
+    }
+    let domains = load_change_discovery_domains(connection, &discovery.id)?;
+    let gates: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM discovery_readiness_gates WHERE session_id = ?1",
+        [discovery.id.as_str()],
+        |row| row.get(0),
+    )?;
+    let policy_confirmation: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM confirmation_records
+         WHERE session_id = ?1 AND checkpoint = 'policy_acknowledgement'
+           AND subject_type = 'system_loop_policy' AND subject_id = ?2
+           AND subject_hash = ?3",
+        params![
+            discovery.id,
+            format!(
+                "{}@{}",
+                discovery.policy.policy_id, discovery.policy.version
+            ),
+            discovery.policy.content_hash,
+        ],
+        |row| row.get(0),
+    )?;
+    let parent_valid: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM source_of_truth_snapshots snapshot
+         WHERE snapshot.id = ?1 AND snapshot.demand_id = ?2 AND (
+           snapshot.status = 'current' OR (?3 = 1 AND snapshot.status = 'superseded'
+             AND EXISTS(SELECT 1 FROM source_of_truth_snapshots successor
+               WHERE successor.demand_id = snapshot.demand_id
+                 AND successor.status = 'current' AND successor.id <> snapshot.id))
+         ))",
+        params![
+            discovery.parent_snapshot_id,
+            discovery.demand_id,
+            i64::from(allow_historical_progression)
+        ],
+        |row| row.get(0),
+    )?;
+    let domains_valid = if allow_historical_progression {
+        domains.len() == discovery.domains.len()
+            && domains.iter().all(|domain| {
+                discovery
+                    .domains
+                    .iter()
+                    .any(|expected| expected.domain == domain.domain)
+                    && matches!(
+                        domain.status.as_str(),
+                        "unresolved"
+                            | "confirmed"
+                            | "not_applicable_with_reason"
+                            | "blocked_for_user_decision"
+                    )
+            })
+    } else {
+        domains == discovery.domains
+            && connection.query_row(
+                "SELECT COUNT(*) FROM discovery_readiness_gates
+                 WHERE session_id = ?1 AND passed = 0",
+                [discovery.id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )? == crate::domain::discovery::REQUIRED_READINESS_GATES.len() as i64
+    };
+    Ok(domains_valid
+        && gates == crate::domain::discovery::REQUIRED_READINESS_GATES.len() as i64
+        && policy_confirmation == 1
+        && parent_valid)
+}
+
+fn load_change_discovery_domains(
+    connection: &rusqlite::Connection,
+    session_id: &str,
+) -> Result<Vec<crate::domain::change_intake::ChangeDiscoveryDomainAuthority>, DbError> {
+    let mut statement = connection.prepare(
+        "SELECT domain, status, reason FROM discovery_domain_statuses
+         WHERE session_id = ?1 ORDER BY rowid",
+    )?;
+    let rows = statement.query_map([session_id], |row| {
+        Ok(
+            crate::domain::change_intake::ChangeDiscoveryDomainAuthority {
+                domain: row.get(0)?,
+                status: row.get(1)?,
+                reason: row.get(2)?,
+            },
+        )
+    })?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+}
+
+fn insert_or_validate_draft_demand(
+    connection: &rusqlite::Connection,
+    demand: Option<&DraftDemandAuthority>,
+) -> Result<(), DbError> {
+    let Some(demand) = demand else {
+        return Ok(());
+    };
+    if draft_demand_matches_in_connection(connection, Some(demand), false)? {
+        return Ok(());
+    }
+    let existing: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM demands WHERE id = ?1 OR origin_change_intake_id = ?2",
+        params![demand.id, demand.origin_change_intake_id],
+        |row| row.get(0),
+    )?;
+    if existing != 0 {
+        return Err(DbError::ChangeIntakeConflict);
+    }
+    connection.execute(
+        "INSERT INTO demands
+         (id, project_id, title, raw_text, status, is_current,
+          origin_change_intake_id, parent_demand_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
+        params![
+            demand.id,
+            demand.project_id,
+            demand.title,
+            demand.raw_text,
+            demand.status,
+            demand.origin_change_intake_id,
+            demand.parent_demand_id,
+        ],
+    )?;
+    if draft_demand_matches_in_connection(connection, Some(demand), false)? {
+        Ok(())
+    } else {
+        Err(DbError::ChangeIntakeConflict)
+    }
+}
+
+fn draft_demand_matches_in_connection(
+    connection: &rusqlite::Connection,
+    demand: Option<&DraftDemandAuthority>,
+    allow_historical_progression: bool,
+) -> Result<bool, DbError> {
+    let Some(demand) = demand else {
+        return Ok(true);
+    };
+    connection
+        .query_row(
+            "SELECT project_id = ?2 AND title = ?3 AND raw_text = ?4
+                    AND ((?8 = 0 AND status = ?5 AND is_current = 0) OR
+                         (?8 = 1 AND status IN (
+                           'draft', 'backlog', 'discovering', 'review_ready', 'frozen',
+                           'planned', 'executing', 'awaiting_acceptance', 'accepted',
+                           'change_requested', 'blocked', 'paused', 'cancelled'
+                         )))
+                    AND origin_change_intake_id = ?6
+                    AND parent_demand_id = ?7
+             FROM demands WHERE id = ?1",
+            params![
+                demand.id,
+                demand.project_id,
+                demand.title,
+                demand.raw_text,
+                demand.status,
+                demand.origin_change_intake_id,
+                demand.parent_demand_id,
+                i64::from(allow_historical_progression),
+            ],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .map(|value| value.unwrap_or(false))
         .map_err(DbError::from)
+}
+
+fn stable_repository_id(prefix: &str, parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    format!("{prefix}_{:x}", hasher.finalize())
 }
 
 fn insert_or_validate_replacement(
@@ -1626,7 +2015,7 @@ pub(super) fn replacement_authority_matches_in_connection(
                      ))
                     OR
                     (contract.status = 'superseded' AND old_contract.status = 'superseded'
-                     AND task.status = 'change_requested'
+                     AND task.status IN ('not_started', 'change_requested')
                      AND demand.status IN ('change_requested', 'planned', 'blocked', 'paused'))
                   ))
                )

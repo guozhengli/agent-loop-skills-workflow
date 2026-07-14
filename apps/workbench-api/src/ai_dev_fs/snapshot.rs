@@ -47,12 +47,44 @@ pub fn draft_content_hash(
     Ok(combined_hash(&read_file_hashes(project_root, &draft_dir)?))
 }
 
+pub fn change_discovery_draft_content_hash(
+    project_root: &Path,
+    demand_id: &DemandId,
+    session_id: &DiscoverySessionId,
+) -> Result<String, SnapshotError> {
+    let layout = AiDevLayout::new(project_root);
+    let draft_dir =
+        layout.change_discovery_source_of_truth_draft_dir(demand_id.as_str(), session_id.as_str());
+    Ok(combined_hash(&read_file_hashes(project_root, &draft_dir)?))
+}
+
 pub fn freeze_snapshot(
     project_root: &Path,
     request: FreezeSnapshotRequest<'_>,
 ) -> Result<SourceOfTruthSnapshot, SnapshotError> {
     let layout = AiDevLayout::new(project_root);
     let draft_dir = layout.demand_source_of_truth_draft_dir(request.demand_id.as_str());
+    freeze_snapshot_from_dir(project_root, request, draft_dir)
+}
+
+pub fn freeze_change_discovery_snapshot(
+    project_root: &Path,
+    request: FreezeSnapshotRequest<'_>,
+) -> Result<SourceOfTruthSnapshot, SnapshotError> {
+    let layout = AiDevLayout::new(project_root);
+    let draft_dir = layout.change_discovery_source_of_truth_draft_dir(
+        request.demand_id.as_str(),
+        request.discovery_session_id.as_str(),
+    );
+    freeze_snapshot_from_dir(project_root, request, draft_dir)
+}
+
+fn freeze_snapshot_from_dir(
+    project_root: &Path,
+    request: FreezeSnapshotRequest<'_>,
+    draft_dir: PathBuf,
+) -> Result<SourceOfTruthSnapshot, SnapshotError> {
+    let layout = AiDevLayout::new(project_root);
     let snapshot_dir =
         layout.demand_snapshot_dir(request.demand_id.as_str(), request.snapshot_id.as_str());
 

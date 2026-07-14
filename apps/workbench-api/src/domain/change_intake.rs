@@ -290,6 +290,41 @@ pub struct ReplacementContractAuthority {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ChangeDiscoveryAuthority {
+    pub id: String,
+    pub project_id: String,
+    pub demand_id: String,
+    pub origin_change_intake_id: String,
+    pub parent_snapshot_id: String,
+    pub policy: PolicyReference,
+    pub acknowledgement_id: String,
+    pub presentation: PolicyPresentationReference,
+    pub presentation_acknowledgement_id: String,
+    pub domains: Vec<ChangeDiscoveryDomainAuthority>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeDiscoveryDomainAuthority {
+    pub domain: String,
+    pub status: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftDemandAuthority {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    pub raw_text: String,
+    pub status: String,
+    pub origin_change_intake_id: String,
+    pub parent_demand_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DiscoveryDomainPlanEntry {
     pub mode: DiscoveryDomainPlanMode,
     pub source_status: InheritedDiscoveryDomainStatus,

@@ -90,21 +90,46 @@ pub fn validate_discovery_artifacts(
     project_root: &Path,
     demand_id: &str,
 ) -> std::io::Result<ArtifactValidation> {
-    let layout = AiDevLayout::new(project_root);
+    validate_discovery_artifacts_at(
+        project_root,
+        &AiDevLayout::new(project_root).demand_dir(demand_id),
+        false,
+    )
+}
+
+pub fn validate_change_discovery_artifacts(
+    project_root: &Path,
+    demand_id: &str,
+    session_id: &str,
+) -> std::io::Result<ArtifactValidation> {
+    validate_discovery_artifacts_at(
+        project_root,
+        &AiDevLayout::new(project_root).change_discovery_dir(demand_id, session_id),
+        true,
+    )
+}
+
+fn validate_discovery_artifacts_at(
+    _project_root: &Path,
+    demand_dir: &Path,
+    change_discovery: bool,
+) -> std::io::Result<ArtifactValidation> {
     let mut issues = Vec::new();
 
     for file_name in DEMAND_DISCOVERY_FILES {
         validate_file(
-            &layout.demand_dir(demand_id).join(file_name),
-            required_demand_sections(file_name),
+            &demand_dir.join(file_name),
+            if change_discovery {
+                required_change_demand_sections(file_name)
+            } else {
+                required_demand_sections(file_name)
+            },
             &mut issues,
         )?;
     }
     for file_name in SOURCE_OF_TRUTH_FILES {
         validate_file(
-            &layout
-                .demand_source_of_truth_draft_dir(demand_id)
-                .join(file_name),
+            &demand_dir.join("source-of-truth-draft").join(file_name),
             required_source_sections(file_name),
             &mut issues,
         )?;
@@ -172,6 +197,40 @@ pub fn write_discovery_projection(
     fs::write(layout.demand_dir(demand_id).join("discovery.md"), contents)
 }
 
+pub fn write_change_discovery_projection(
+    project_root: &Path,
+    demand_id: &str,
+    session_id: &str,
+    interactions: &[DiscoveryInteraction],
+) -> std::io::Result<()> {
+    let layout = AiDevLayout::new(project_root);
+    let mut contents = String::from("# 需求发现\n\n## 交互记录\n");
+    if interactions.is_empty() {
+        contents.push_str("\n尚未记录交互。\n");
+    } else {
+        for interaction in interactions {
+            contents.push_str(&format!(
+                "\n### {}. {}\n\n- 领域：{}\n- 有进展：{}\n\n```json\n{}\n```\n",
+                interaction.sequence,
+                interaction.interaction_type,
+                interaction
+                    .domain
+                    .map(|domain| domain.as_str().to_string())
+                    .unwrap_or_else(|| "通用".to_string()),
+                interaction.made_progress,
+                serde_json::to_string_pretty(&interaction.body)
+                    .unwrap_or_else(|_| "{}".to_string())
+            ));
+        }
+    }
+    fs::write(
+        layout
+            .change_discovery_dir(demand_id, session_id)
+            .join("discovery.md"),
+        contents,
+    )
+}
+
 pub fn write_readiness_projection(
     project_root: &Path,
     demand_id: &str,
@@ -229,6 +288,48 @@ pub fn write_readiness_projection(
     fs::write(layout.demand_dir(demand_id).join("readiness.md"), contents)
 }
 
+pub fn write_change_readiness_projection(
+    project_root: &Path,
+    demand_id: &str,
+    session_id: &str,
+    domains: &[DiscoveryDomainState],
+    gates: &[DiscoveryReadinessGateState],
+) -> std::io::Result<()> {
+    let layout = AiDevLayout::new(project_root);
+    let mut contents = String::from("# 就绪度\n\n## 领域矩阵\n\n");
+    for state in domains {
+        contents.push_str(&format!(
+            "- `{}`: {}{}\n",
+            state.domain.as_str(),
+            state.status.as_str(),
+            state
+                .reason
+                .as_ref()
+                .map(|reason| format!(" - {reason}"))
+                .unwrap_or_default()
+        ));
+    }
+    contents.push_str("\n## 就绪门禁\n\n");
+    for gate in gates {
+        contents.push_str(&format!(
+            "- [{}] `{}`{}\n",
+            if gate.passed { "x" } else { " " },
+            gate.gate.as_str(),
+            gate.evidence_summary
+                .as_ref()
+                .map(|summary| format!(" - {summary}"))
+                .unwrap_or_default()
+        ));
+    }
+    contents.push_str("\n## 阻塞项\n\n尚未记录阻塞项。\n");
+    fs::write(
+        layout
+            .change_discovery_dir(demand_id, session_id)
+            .join("readiness.md"),
+        contents,
+    )
+}
+
 pub fn write_decisions_projection(
     project_root: &Path,
     demand_id: &str,
@@ -251,6 +352,36 @@ pub fn write_decisions_projection(
         }
     }
     fs::write(layout.demand_dir(demand_id).join("decisions.md"), contents)
+}
+
+pub fn write_change_decisions_projection(
+    project_root: &Path,
+    demand_id: &str,
+    session_id: &str,
+    decisions: &[DiscoveryDecisionRecord],
+) -> std::io::Result<()> {
+    let layout = AiDevLayout::new(project_root);
+    let mut contents = String::from("# 决策\n\n## 决策记录\n");
+    if decisions.is_empty() {
+        contents.push_str("\n尚未记录决策。\n");
+    } else {
+        for (index, decision) in decisions.iter().enumerate() {
+            contents.push_str(&format!(
+                "\n### {}. {}\n\n- 状态：{}\n- 原因：{}\n- 处理：{}\n",
+                index + 1,
+                decision.question,
+                decision.status,
+                decision.reason,
+                decision.resolution.as_deref().unwrap_or("待处理")
+            ));
+        }
+    }
+    fs::write(
+        layout
+            .change_discovery_dir(demand_id, session_id)
+            .join("decisions.md"),
+        contents,
+    )
 }
 
 fn validate_file(
@@ -298,6 +429,18 @@ fn required_demand_sections(file_name: &str) -> &'static [&'static str] {
         "assumptions.md" => &["Assumption Register"],
         "decisions.md" => &["Decision Log"],
         "readiness.md" => &["Domain Matrix", "Blockers"],
+        _ => &[],
+    }
+}
+
+fn required_change_demand_sections(file_name: &str) -> &'static [&'static str] {
+    match file_name {
+        "policy-reference.md" => &["策略", "用户确认", "Discovery Session"],
+        "demand.md" => &["原始需求", "规范化意图", "范围", "非目标", "状态"],
+        "discovery.md" => &["交互记录"],
+        "assumptions.md" => &["假设清单"],
+        "decisions.md" => &["决策记录"],
+        "readiness.md" => &["领域矩阵", "阻塞项"],
         _ => &[],
     }
 }

@@ -196,6 +196,45 @@ impl DiscoverySessionRepository {
         )
     }
 
+    pub fn is_change_intake_origin(
+        &self,
+        session_id: &DiscoverySessionId,
+    ) -> Result<bool, DbError> {
+        self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT origin_change_intake_id IS NOT NULL
+                     FROM discovery_sessions WHERE id = ?1",
+                    [session_id.as_str()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()
+                .map(|value| value.unwrap_or(false))
+                .map_err(DbError::from)
+        })
+    }
+
+    pub fn origin_change_intake_id(
+        &self,
+        session_id: &DiscoverySessionId,
+    ) -> Result<Option<crate::domain::ids::ChangeIntakeSessionId>, DbError> {
+        self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT origin_change_intake_id FROM discovery_sessions WHERE id = ?1",
+                    [session_id.as_str()],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map(|value| {
+                    value
+                        .flatten()
+                        .map(crate::domain::ids::ChangeIntakeSessionId::new)
+                })
+                .map_err(DbError::from)
+        })
+    }
+
     fn find_by(&self, predicate: &str, value: &str) -> Result<Option<DiscoverySession>, DbError> {
         self.db.with_connection(|connection| {
             let sql = format!(
