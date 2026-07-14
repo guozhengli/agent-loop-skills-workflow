@@ -8,6 +8,9 @@ use crate::agent::change_intake_advisor::ChangeIntakeAdvisorError;
 use crate::app::AppState;
 use crate::domain::ids::{AcceptanceId, ChangeIntakeSessionId};
 use crate::error::AppError;
+use crate::services::change_intake_materializer::{
+    ChangeIntakeMaterializer, ChangeIntakeMaterializerError, MaterializationOutcome,
+};
 use crate::services::change_intake_service::{
     ChangeIntakeService, ChangeIntakeServiceError, ChangeIntakeWorkbenchView, ClarificationField,
     ConfirmRouteCommand,
@@ -33,9 +36,60 @@ pub fn router() -> Router<AppState> {
             "/api/change-intakes/:intake_id/confirm-route",
             post(confirm_route),
         )
+        .route(
+            "/api/change-intakes/:intake_id/materialize",
+            post(materialize),
+        )
+        .route(
+            "/api/change-intakes/:intake_id/retry-materialization",
+            post(retry_materialization),
+        )
         .route("/api/change-intakes/:intake_id/pause", post(pause))
         .route("/api/change-intakes/:intake_id/resume", post(resume))
         .route("/api/change-intakes/:intake_id/cancel", post(cancel))
+}
+
+async fn materialize(
+    State(state): State<AppState>,
+    Path(intake_id): Path<String>,
+) -> Result<(StatusCode, Json<ChangeIntakeWorkbenchView>), AppError> {
+    run_materialization(state, intake_id, false).await
+}
+
+async fn retry_materialization(
+    State(state): State<AppState>,
+    Path(intake_id): Path<String>,
+) -> Result<(StatusCode, Json<ChangeIntakeWorkbenchView>), AppError> {
+    run_materialization(state, intake_id, true).await
+}
+
+async fn run_materialization(
+    state: AppState,
+    intake_id: String,
+    retry: bool,
+) -> Result<(StatusCode, Json<ChangeIntakeWorkbenchView>), AppError> {
+    let intake_id = ChangeIntakeSessionId::new(intake_id);
+    let worker_id = intake_id.clone();
+    let db = state.db.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let materializer = ChangeIntakeMaterializer::new(db);
+        if retry {
+            materializer.retry(&worker_id)
+        } else {
+            materializer.materialize(&worker_id)
+        }
+    })
+    .await
+    .map_err(|_| AppError::Internal)?
+    .map_err(map_materializer_error)?;
+    let status = match outcome {
+        MaterializationOutcome::Completed => StatusCode::OK,
+        MaterializationOutcome::InProgress => StatusCode::ACCEPTED,
+    };
+    let view = ChangeIntakeService::new(state.db)
+        .workbench(&intake_id)
+        .map_err(map_change_intake_error)?;
+    Ok((status, Json(view)))
 }
 
 async fn analyze(
@@ -368,4 +422,31 @@ pub(crate) fn map_change_intake_error(error: ChangeIntakeServiceError) -> AppErr
         ),
     };
     AppError::coded(status, code, error.to_string())
+}
+
+fn map_materializer_error(error: ChangeIntakeMaterializerError) -> AppError {
+    match error {
+        ChangeIntakeMaterializerError::NotFound => AppError::coded(
+            StatusCode::NOT_FOUND,
+            "change_intake_not_found",
+            error.to_string(),
+        ),
+        ChangeIntakeMaterializerError::Conflict
+        | ChangeIntakeMaterializerError::RetryNotAllowed => AppError::coded(
+            StatusCode::CONFLICT,
+            "change_intake_materialization_conflict",
+            error.to_string(),
+        ),
+        ChangeIntakeMaterializerError::Integrity(_) => AppError::coded(
+            StatusCode::CONFLICT,
+            "change_intake_materialization_failed",
+            error.to_string(),
+        ),
+        ChangeIntakeMaterializerError::Database(_)
+        | ChangeIntakeMaterializerError::Serialization(_) => AppError::coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "change_intake_internal_error",
+            error.to_string(),
+        ),
+    }
 }

@@ -2,6 +2,7 @@ use crate::agent::events::redact_text;
 use crate::db::repositories::RunRepository;
 use crate::orchestration::runtime::{RecoveryAction, RuntimeError, TaskExecutionRuntime};
 use crate::services::acceptance_service::AcceptanceService;
+use crate::services::change_intake_materializer::ChangeIntakeMaterializer;
 use crate::services::evidence_service::EvidenceService;
 use crate::services::knowledge_service::KnowledgeService;
 
@@ -16,6 +17,10 @@ pub struct RuntimeRecoveryReport {
     pub acceptance_intents_completed: usize,
     pub acceptance_intents_failed: usize,
     pub acceptance_integrity_issues: usize,
+    pub change_intake_in_progress: usize,
+    pub change_intake_materializations_completed: usize,
+    pub change_intake_materializations_failed: usize,
+    pub change_intake_integrity_issues: usize,
     pub orphan_processes_terminated: usize,
     pub orphan_processes_already_exited: usize,
     pub recovery_errors: usize,
@@ -70,6 +75,13 @@ pub fn reconcile_startup(
     report.pending_acceptance_intents = pending_intents;
     report.acceptance_intent_integrity_issues =
         acceptance_recovery.intent_integrity_issues + intent_integrity_issues;
+    let change_intake_recovery = ChangeIntakeMaterializer::new(runtime.database().clone())
+        .reconcile_startup()
+        .map_err(|error| RuntimeError::Acceptance(error.to_string()))?;
+    report.change_intake_in_progress = change_intake_recovery.in_progress;
+    report.change_intake_materializations_completed = change_intake_recovery.committed;
+    report.change_intake_materializations_failed = change_intake_recovery.failed;
+    report.change_intake_integrity_issues = change_intake_recovery.integrity_issues;
     Ok(report)
 }
 

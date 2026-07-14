@@ -600,6 +600,33 @@ impl ChangeIntakeRepository {
             .with_connection(|connection| find_intent(connection, intent_id))
     }
 
+    pub fn list_recoverable_materialization_intents(
+        &self,
+    ) -> Result<Vec<MaterializationIntent>, DbError> {
+        self.db.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT * FROM change_intake_materialization_intents
+                 WHERE status IN ('prepared', 'files_installed')
+                 ORDER BY created_at, id",
+            )?;
+            let rows = statement.query_map([], map_intent)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+        })
+    }
+
+    pub fn list_committed_materialization_intents(
+        &self,
+    ) -> Result<Vec<MaterializationIntent>, DbError> {
+        self.db.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT * FROM change_intake_materialization_intents
+                 WHERE status = 'committed' ORDER BY created_at, id",
+            )?;
+            let rows = statement.query_map([], map_intent)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+        })
+    }
+
     pub fn claim_intent_lease(
         &self,
         intent_id: &ChangeIntakeMaterializationIntentId,
@@ -716,6 +743,193 @@ impl ChangeIntakeRepository {
         })
     }
 
+    pub fn mark_files_installed(
+        &self,
+        intent_id: &ChangeIntakeMaterializationIntentId,
+        owner_token: &str,
+        expected_revision: i64,
+        installed_hashes: &Value,
+    ) -> Result<MaterializationIntent, DbError> {
+        self.db.with_connection(|connection| {
+            let changed = connection.execute(
+                "UPDATE change_intake_materialization_intents
+                 SET status = 'files_installed', installed_hashes_json = ?1,
+                     state_revision = state_revision + 1, updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?2 AND owner_token = ?3 AND state_revision = ?4
+                   AND status = 'prepared' AND lease_expires_at IS NOT NULL
+                   AND julianday(lease_expires_at) > julianday('now')",
+                params![
+                    serde_json::to_string(installed_hashes)?,
+                    intent_id.as_str(),
+                    owner_token,
+                    expected_revision,
+                ],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            find_intent(connection, intent_id)?.ok_or(DbError::NotFound)
+        })
+    }
+
+    pub fn fail_materialization(
+        &self,
+        intent_id: &ChangeIntakeMaterializationIntentId,
+        owner_token: &str,
+        expected_revision: i64,
+        reason: &str,
+    ) -> Result<MaterializationIntent, DbError> {
+        self.db.with_connection(|connection| {
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            let changed = transaction.execute(
+                "UPDATE change_intake_materialization_intents
+                 SET status = 'failed', failure_reason = ?1, owner_token = NULL,
+                     lease_expires_at = NULL, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?2 AND owner_token = ?3 AND state_revision = ?4
+                   AND status IN ('prepared', 'files_installed')
+                   AND lease_expires_at IS NOT NULL
+                   AND julianday(lease_expires_at) > julianday('now')",
+                params![reason, intent_id.as_str(), owner_token, expected_revision],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            transaction.execute(
+                "UPDATE change_intake_sessions
+                 SET status = 'materialization_failed', stage = 'materialize',
+                     blocked_reason = ?1, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = (
+                   SELECT session_id FROM change_intake_materialization_intents WHERE id = ?2
+                 ) AND status IN ('materializing', 'materialization_failed')",
+                params![reason, intent_id.as_str()],
+            )?;
+            let stored = find_intent(&transaction, intent_id)?.ok_or(DbError::NotFound)?;
+            transaction.commit()?;
+            Ok(stored)
+        })
+    }
+
+    pub fn retry_failed_materialization(
+        &self,
+        intent_id: &ChangeIntakeMaterializationIntentId,
+        owner_token: &str,
+        expected_revision: i64,
+    ) -> Result<MaterializationIntent, DbError> {
+        self.db.with_connection(|connection| {
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            let changed = transaction.execute(
+                "UPDATE change_intake_materialization_intents
+                 SET status = 'prepared', failure_reason = NULL, installed_hashes_json = NULL,
+                     attempt_count = attempt_count + 1, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?1 AND owner_token = ?2 AND state_revision = ?3
+                   AND status = 'failed' AND lease_expires_at IS NOT NULL
+                   AND julianday(lease_expires_at) > julianday('now')",
+                params![intent_id.as_str(), owner_token, expected_revision],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            transaction.execute(
+                "UPDATE change_intake_sessions
+                 SET status = 'materializing', stage = 'materialize', blocked_reason = NULL,
+                     state_revision = state_revision + 1, updated_at = CURRENT_TIMESTAMP
+                 WHERE id = (
+                   SELECT session_id FROM change_intake_materialization_intents WHERE id = ?1
+                 ) AND status = 'materialization_failed'",
+                [intent_id.as_str()],
+            )?;
+            let stored = find_intent(&transaction, intent_id)?.ok_or(DbError::NotFound)?;
+            transaction.commit()?;
+            Ok(stored)
+        })
+    }
+
+    pub fn commit_materialization(
+        &self,
+        intent_id: &ChangeIntakeMaterializationIntentId,
+        owner_token: &str,
+        expected_revision: i64,
+        record: &NewChangeIntakeRecord,
+    ) -> Result<ChangeIntakeRecord, DbError> {
+        self.db.with_connection(|connection| {
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            let intent = find_intent(&transaction, intent_id)?.ok_or(DbError::NotFound)?;
+            let lease_active = intent
+                .lease_expires_at
+                .as_deref()
+                .map(|expiry| lease_is_active(&transaction, expiry))
+                .transpose()?
+                .unwrap_or(false);
+            if intent.owner_token.as_deref() != Some(owner_token)
+                || intent.state_revision != expected_revision
+                || intent.status != MaterializationIntentStatus::FilesInstalled
+                || !lease_active
+            {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let confirmation = find_confirmation(&transaction, &intent.session_id)?
+                .ok_or(DbError::ChangeIntakeConflict)?;
+            if confirmation.id != intent.confirmation_id
+                || confirmation.subject_hash != intent.subject_hash
+                || confirmation.selected_route != intent.route
+                || record.confirmation_id != intent.confirmation_id
+                || record.selected_route != intent.route
+                || record.session_id != intent.session_id
+            {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            if !record_matches_intent_expected_state(&intent, record)? {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+
+            if let Some(existing) = find_record_by_session(&transaction, &record.session_id)? {
+                if !final_record_matches(&existing, record) {
+                    return Err(DbError::ChangeIntakeConflict);
+                }
+            } else {
+                insert_record(&transaction, record)?;
+            }
+            let session_changed = transaction.execute(
+                "UPDATE change_intake_sessions
+                 SET status = 'completed', stage = 'finalize_record', blocked_reason = NULL,
+                     completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP),
+                     state_revision = CASE WHEN status = 'completed' THEN state_revision
+                                           ELSE state_revision + 1 END,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?1 AND status IN (
+                   'materializing', 'materialization_failed', 'completed'
+                 )",
+                [record.session_id.as_str()],
+            )?;
+            if session_changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let intent_changed = transaction.execute(
+                "UPDATE change_intake_materialization_intents
+                 SET status = 'committed', owner_token = NULL, lease_expires_at = NULL,
+                     failure_reason = NULL, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?1 AND owner_token = ?2 AND state_revision = ?3
+                   AND status = 'files_installed' AND lease_expires_at IS NOT NULL
+                   AND julianday(lease_expires_at) > julianday('now')",
+                params![intent_id.as_str(), owner_token, expected_revision],
+            )?;
+            if intent_changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let stored = find_record_by_session(&transaction, &record.session_id)?
+                .ok_or(DbError::NotFound)?;
+            transaction.commit()?;
+            Ok(stored)
+        })
+    }
+
     pub fn insert_final_record(
         &self,
         record: &NewChangeIntakeRecord,
@@ -730,42 +944,87 @@ impl ChangeIntakeRepository {
                 }
                 return Err(DbError::ChangeIntakeConflict);
             }
-            transaction.execute(
-                "INSERT INTO change_intake_records
-                 (id, session_id, project_id, demand_id, acceptance_id, confirmation_id,
-                  selected_route, current_delivery_disposition, proposal_hash, context_hash,
-                  output_refs_json, presentation_locale, presentation_version,
-                  presentation_hash, presentation_acknowledgement_id, record_path, record_hash)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                         ?15, ?16, ?17)",
-                params![
-                    record.id.as_str(),
-                    record.session_id.as_str(),
-                    record.project_id.as_str(),
-                    record.demand_id.as_str(),
-                    record.acceptance_id.as_str(),
-                    record.confirmation_id.as_str(),
-                    record.selected_route.as_str(),
-                    record
-                        .current_delivery_disposition
-                        .map(|value| value.as_str()),
-                    record.proposal_hash,
-                    record.context_hash,
-                    serde_json::to_string(&record.output_refs)?,
-                    record.presentation.locale,
-                    record.presentation.presentation_version,
-                    record.presentation.presentation_hash,
-                    record.presentation_acknowledgement_id.as_str(),
-                    record.record_path,
-                    record.record_hash,
-                ],
-            )?;
+            insert_record(&transaction, record)?;
             let stored = find_record_by_session(&transaction, &record.session_id)?
                 .ok_or(DbError::NotFound)?;
             transaction.commit()?;
             Ok(stored)
         })
     }
+}
+
+fn insert_record(
+    connection: &rusqlite::Connection,
+    record: &NewChangeIntakeRecord,
+) -> Result<(), DbError> {
+    connection.execute(
+        "INSERT INTO change_intake_records
+         (id, session_id, project_id, demand_id, acceptance_id, confirmation_id,
+          selected_route, current_delivery_disposition, proposal_hash, context_hash,
+          output_refs_json, presentation_locale, presentation_version,
+          presentation_hash, presentation_acknowledgement_id, record_path, record_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                 ?15, ?16, ?17)",
+        params![
+            record.id.as_str(),
+            record.session_id.as_str(),
+            record.project_id.as_str(),
+            record.demand_id.as_str(),
+            record.acceptance_id.as_str(),
+            record.confirmation_id.as_str(),
+            record.selected_route.as_str(),
+            record
+                .current_delivery_disposition
+                .map(|value| value.as_str()),
+            record.proposal_hash,
+            record.context_hash,
+            serde_json::to_string(&record.output_refs)?,
+            record.presentation.locale,
+            record.presentation.presentation_version,
+            record.presentation.presentation_hash,
+            record.presentation_acknowledgement_id.as_str(),
+            record.record_path,
+            record.record_hash,
+        ],
+    )?;
+    Ok(())
+}
+
+fn record_matches_intent_expected_state(
+    intent: &MaterializationIntent,
+    record: &NewChangeIntakeRecord,
+) -> Result<bool, DbError> {
+    let expected = intent
+        .expected_state
+        .get("record")
+        .and_then(Value::as_object)
+        .ok_or(DbError::ChangeIntakeConflict)?;
+    let expected_output_refs = intent
+        .expected_state
+        .get("output_refs")
+        .ok_or(DbError::ChangeIntakeConflict)?;
+    let field = |name: &str| expected.get(name).and_then(Value::as_str);
+    let actual_disposition = record
+        .current_delivery_disposition
+        .map(|value| Value::String(value.as_str().to_string()))
+        .unwrap_or(Value::Null);
+    Ok(field("id") == Some(record.id.as_str())
+        && field("session_id") == Some(record.session_id.as_str())
+        && field("project_id") == Some(record.project_id.as_str())
+        && field("demand_id") == Some(record.demand_id.as_str())
+        && field("acceptance_id") == Some(record.acceptance_id.as_str())
+        && field("confirmation_id") == Some(record.confirmation_id.as_str())
+        && field("selected_route") == Some(record.selected_route.as_str())
+        && expected.get("current_delivery_disposition") == Some(&actual_disposition)
+        && field("proposal_hash") == Some(record.proposal_hash.as_str())
+        && field("context_hash") == Some(record.context_hash.as_str())
+        && expected.get("presentation") == Some(&serde_json::to_value(&record.presentation)?)
+        && field("presentation_acknowledgement_id")
+            == Some(record.presentation_acknowledgement_id.as_str())
+        && field("record_path") == Some(record.record_path.as_str())
+        && field("record_hash") == Some(record.record_hash.as_str())
+        && expected_output_refs == &record.output_refs
+        && intent.output_ids == record.output_refs)
 }
 
 fn find_session(

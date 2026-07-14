@@ -1,9 +1,14 @@
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::ai_dev_fs::file_transaction::install_temp;
 use crate::ai_dev_fs::layout::AiDevLayout;
 use crate::db::DbError;
 use crate::domain::change_intake::{ChangeIntakeStage, ChangeIntakeStatus};
+use serde::Serialize;
+use serde_json::Value;
+use tempfile::NamedTempFile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeIntakeClarificationProjection<'a> {
@@ -29,6 +34,26 @@ pub struct ChangeIntakeDraftProjection<'a> {
     pub context_hash: &'a str,
     pub change_request: &'a str,
     pub clarification: ChangeIntakeClarificationProjection<'a>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChangeIntakeRecordProjection<'a> {
+    pub record_id: &'a str,
+    pub intake_id: &'a str,
+    pub project_id: &'a str,
+    pub demand_id: &'a str,
+    pub acceptance_id: &'a str,
+    pub confirmation_id: &'a str,
+    pub selected_route: &'a str,
+    pub current_delivery_disposition: Option<&'a str>,
+    pub proposal_hash: &'a str,
+    pub context_hash: &'a str,
+    pub subject_hash: &'a str,
+    pub output_refs: &'a Value,
+    pub presentation_locale: &'a str,
+    pub presentation_version: &'a str,
+    pub presentation_hash: &'a str,
+    pub presentation_acknowledgement_id: &'a str,
 }
 
 pub fn render_draft(projection: &ChangeIntakeDraftProjection<'_>) -> Vec<u8> {
@@ -82,6 +107,46 @@ pub fn render_draft(projection: &ChangeIntakeDraftProjection<'_>) -> Vec<u8> {
     .into_bytes()
 }
 
+pub fn render_record(projection: &ChangeIntakeRecordProjection<'_>) -> Result<Vec<u8>, DbError> {
+    let output_refs = serde_json::to_string(&projection.output_refs)?;
+    Ok(format!(
+        "# 变更受理记录\n\n\
+         ## 不可变绑定\n\n\
+         - 记录：`{}`\n\
+         - 变更受理：`{}`\n\
+         - 项目：`{}`\n\
+         - 需求：`{}`\n\
+         - 验收记录：`{}`\n\
+         - 路线确认：`{}`\n\
+         - 选择路线：`{}`\n\
+         - 当前交付处置：`{}`\n\
+         - proposal hash：`{}`\n\
+         - context hash：`{}`\n\
+         - subject hash：`{}`\n\
+         - 输出引用：`{}`\n\
+         - 中文展示：`{}@{}`\n\
+         - 展示 hash：`{}`\n\
+         - 展示确认：`{}`\n",
+        projection.record_id,
+        projection.intake_id,
+        projection.project_id,
+        projection.demand_id,
+        projection.acceptance_id,
+        projection.confirmation_id,
+        projection.selected_route,
+        projection.current_delivery_disposition.unwrap_or("none"),
+        projection.proposal_hash,
+        projection.context_hash,
+        projection.subject_hash,
+        output_refs,
+        projection.presentation_locale,
+        projection.presentation_version,
+        projection.presentation_hash,
+        projection.presentation_acknowledgement_id,
+    )
+    .into_bytes())
+}
+
 fn status_label(status: ChangeIntakeStatus) -> &'static str {
     match status {
         ChangeIntakeStatus::Created => "已创建",
@@ -120,6 +185,34 @@ pub fn write_draft(
         .change_intake_draft_path(projection.demand_id, projection.intake_id);
     install_temp(project_root, &path, &render_draft(projection))?;
     Ok(path)
+}
+
+pub fn install_record_noclobber(
+    project_root: &Path,
+    path: &Path,
+    content: &[u8],
+) -> Result<(), DbError> {
+    let snapshot = crate::ai_dev_fs::file_transaction::capture(project_root, path)?;
+    if snapshot.contents().is_some() {
+        return Err(DbError::ContextMismatch);
+    }
+    let parent = path.parent().ok_or(DbError::ContextMismatch)?;
+    fs::create_dir_all(parent)?;
+    if crate::ai_dev_fs::file_transaction::capture(project_root, path)?
+        .contents()
+        .is_some()
+    {
+        return Err(DbError::ContextMismatch);
+    }
+    let mut temporary = NamedTempFile::new_in(parent)?;
+    temporary.write_all(content)?;
+    temporary.flush()?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist_noclobber(path)
+        .map_err(|error| DbError::FileSystem(error.error))?;
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 fn validate_identifier(value: &str) -> Result<(), DbError> {

@@ -1,4 +1,5 @@
 pub mod acceptance_service;
+pub mod change_intake_materializer;
 pub mod change_intake_service;
 pub mod contract_service;
 pub mod discovery_service;
