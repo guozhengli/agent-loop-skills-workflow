@@ -4,9 +4,9 @@ use crate::db::{Database, DbError};
 use crate::domain::acceptance::{AcceptanceDecision, AcceptanceRecord};
 use crate::domain::ids::{
     AcceptanceId, DemandId, KnowledgeCandidateId, LoopContractId, PolicyAcknowledgementId,
-    ProjectId, RunId, SourceOfTruthSnapshotId, TaskId,
+    PolicyPresentationAcknowledgementId, ProjectId, RunId, SourceOfTruthSnapshotId, TaskId,
 };
-use crate::domain::policy::PolicyReference;
+use crate::domain::policy::{PolicyPresentationReference, PolicyReference};
 
 #[derive(Clone)]
 pub struct AcceptanceReadRepository {
@@ -28,7 +28,9 @@ impl AcceptanceReadRepository {
                             source_snapshot_id, source_snapshot_hash, task_context_hash,
                             loop_contract_id, loop_contract_hash, evidence_manifest_hash,
                             change_summary_hash, reviewer_result_hash,
-                            knowledge_candidate_id, record_path, record_hash, created_at
+                            knowledge_candidate_id, record_path, record_hash, created_at,
+                            presentation_locale, presentation_version, presentation_hash,
+                            presentation_acknowledgement_id
                      FROM acceptance_records WHERE run_id = ?1",
                     params![run_id.as_str()],
                     acceptance_record_from_row,
@@ -47,7 +49,9 @@ impl AcceptanceReadRepository {
                         source_snapshot_id, source_snapshot_hash, task_context_hash,
                         loop_contract_id, loop_contract_hash, evidence_manifest_hash,
                         change_summary_hash, reviewer_result_hash,
-                        knowledge_candidate_id, record_path, record_hash, created_at
+                        knowledge_candidate_id, record_path, record_hash, created_at,
+                        presentation_locale, presentation_version, presentation_hash,
+                        presentation_acknowledgement_id
                  FROM acceptance_records ORDER BY created_at, rowid",
             )?;
             let records = statement
@@ -77,6 +81,26 @@ fn acceptance_record_from_row(row: &Row<'_>) -> Result<AcceptanceRecord, rusqlit
             content_hash: row.get(7)?,
         },
         policy_acknowledgement_id: PolicyAcknowledgementId::new(row.get::<_, String>(8)?),
+        presentation: match (
+            row.get::<_, Option<String>>(23)?,
+            row.get::<_, Option<String>>(24)?,
+            row.get::<_, Option<String>>(25)?,
+        ) {
+            (Some(locale), Some(presentation_version), Some(presentation_hash)) => {
+                Some(PolicyPresentationReference {
+                    policy_id: row.get(5)?,
+                    policy_version: row.get(6)?,
+                    policy_hash: row.get(7)?,
+                    locale,
+                    presentation_version,
+                    presentation_hash,
+                })
+            }
+            _ => None,
+        },
+        presentation_acknowledgement_id: row
+            .get::<_, Option<String>>(26)?
+            .map(PolicyPresentationAcknowledgementId::new),
         decision,
         reason: row.get(10)?,
         source_snapshot_id: SourceOfTruthSnapshotId::new(row.get::<_, String>(11)?),

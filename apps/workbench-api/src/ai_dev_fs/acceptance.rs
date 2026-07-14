@@ -1,6 +1,8 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::domain::policy::PolicyPresentationReference;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AcceptanceProjection<'a> {
     pub acceptance_id: &'a str,
@@ -14,6 +16,8 @@ pub struct AcceptanceProjection<'a> {
     pub policy_version: &'a str,
     pub policy_hash: &'a str,
     pub acknowledgement_id: &'a str,
+    pub presentation: Option<&'a PolicyPresentationReference>,
+    pub presentation_acknowledgement_id: Option<&'a str>,
     pub source_snapshot_id: &'a str,
     pub source_snapshot_hash: &'a str,
     pub task_context_hash: &'a str,
@@ -50,6 +54,19 @@ pub fn render(projection: &AcceptanceProjection<'_>) -> Vec<u8> {
         ("Created at", projection.created_at),
     ] {
         output.push_str(&format!("- {label}: `{value}`\n"));
+    }
+    if let Some(presentation) = projection.presentation {
+        output.push_str(&format!(
+            "- Presentation locale: `{}`\n- Presentation version: `{}`\n- Presentation hash: `{}`\n",
+            presentation.locale,
+            presentation.presentation_version,
+            presentation.presentation_hash
+        ));
+    }
+    if let Some(acknowledgement_id) = projection.presentation_acknowledgement_id {
+        output.push_str(&format!(
+            "- Presentation acknowledgement id: `{acknowledgement_id}`\n"
+        ));
     }
     if let Some(candidate_id) = projection.knowledge_candidate_id {
         output.push_str(&format!("- Knowledge candidate id: `{candidate_id}`\n"));

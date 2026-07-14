@@ -500,6 +500,8 @@ impl AcceptanceService {
             policy_version: &expected.policy_version,
             policy_hash: &expected.policy_hash,
             acknowledgement_id: &expected.acknowledgement_id,
+            presentation: None,
+            presentation_acknowledgement_id: None,
             source_snapshot_id: &expected.source_snapshot_id,
             source_snapshot_hash: &expected.source_snapshot_hash,
             task_context_hash: &expected.task_context_hash,
@@ -929,6 +931,11 @@ impl AcceptanceService {
             policy_version: &record.policy.version,
             policy_hash: &record.policy.content_hash,
             acknowledgement_id: record.policy_acknowledgement_id.as_str(),
+            presentation: record.presentation.as_ref(),
+            presentation_acknowledgement_id: record
+                .presentation_acknowledgement_id
+                .as_ref()
+                .map(|id| id.as_str()),
             source_snapshot_id: record.source_snapshot_id.as_str(),
             source_snapshot_hash: &record.source_snapshot_hash,
             task_context_hash: &record.task_context_hash,
@@ -1084,6 +1091,8 @@ fn render_prepared_bytes(
         policy_version: &expected.policy_version,
         policy_hash: &expected.policy_hash,
         acknowledgement_id: &expected.acknowledgement_id,
+        presentation: None,
+        presentation_acknowledgement_id: None,
         source_snapshot_id: &expected.source_snapshot_id,
         source_snapshot_hash: &expected.source_snapshot_hash,
         task_context_hash: &expected.task_context_hash,

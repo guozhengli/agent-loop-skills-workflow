@@ -1,8 +1,9 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::registry;
+use crate::domain::policy::PolicyPresentationReference;
 
 const DEMAND_DISCOVERY_PRESENTATION: &str = include_str!(
     "../../../../docs/contracts/presentations/DEMAND_DISCOVERY_LOOP_CONTRACT_V1.zh-CN.json"
@@ -35,16 +36,6 @@ const EXPECTED_PRESENTATIONS: [(&str, &str, &str, &str, &str); 3] = [
         "543e63d1b19ad4a80a8a7b0f52b84ff3c2e1d65c31aa2f42e58b0e2a28cfd564",
     ),
 ];
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PolicyPresentationReference {
-    pub policy_id: String,
-    pub policy_version: String,
-    pub policy_hash: String,
-    pub locale: String,
-    pub presentation_version: String,
-    pub presentation_hash: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyPresentation {

@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 
+use super::ids::{ChangeIntakeProposalId, ChangeIntakeSessionId};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeIntakeParseError {
     enum_name: &'static str,
@@ -125,3 +127,166 @@ strict_enum!(MaterializationIntentStatus {
     Committed => "committed",
     Failed => "failed",
 });
+
+strict_enum!(DiscoveryDomainPlanMode {
+    Inherit => "inherit",
+    Reopen => "reopen",
+});
+
+strict_enum!(InheritedDiscoveryDomainStatus {
+    Confirmed => "confirmed",
+    NotApplicableWithReason => "not_applicable_with_reason",
+});
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeImpactAssessment {
+    pub classification: ImpactClassification,
+    pub reason: String,
+}
+
+impl ChangeImpactAssessment {
+    pub fn preserved(reason: impl Into<String>) -> Self {
+        Self {
+            classification: ImpactClassification::Preserved,
+            reason: reason.into(),
+        }
+    }
+
+    pub fn implementation_gap(reason: impl Into<String>) -> Self {
+        Self {
+            classification: ImpactClassification::ImplementationGap,
+            reason: reason.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeImpact {
+    pub requirements: ChangeImpactAssessment,
+    pub architecture: ChangeImpactAssessment,
+    pub ui: ChangeImpactAssessment,
+    pub testing: ChangeImpactAssessment,
+    pub permissions: ChangeImpactAssessment,
+    pub decision_boundary: ChangeImpactAssessment,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacementStoryBlueprint {
+    pub title: String,
+    pub body: String,
+    pub acceptance_criteria: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacementTaskBlueprint {
+    pub title: String,
+    pub body: String,
+    pub goal: String,
+    pub verification_commands: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractScopeBlueprint {
+    pub allowed_actions: Vec<String>,
+    pub forbidden_actions: Vec<String>,
+    pub human_decision_points: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImplementationCorrectionBlueprint {
+    pub replacement_story: ReplacementStoryBlueprint,
+    pub replacement_task: ReplacementTaskBlueprint,
+    pub contract_scope: ContractScopeBlueprint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImplementationCorrectionRouteBlueprint {
+    pub available: bool,
+    pub unavailable_reason: Option<String>,
+    pub blueprint: Option<ImplementationCorrectionBlueprint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryDomainPlanEntry {
+    pub mode: DiscoveryDomainPlanMode,
+    pub source_status: InheritedDiscoveryDomainStatus,
+    pub inherit_reason: Option<String>,
+    pub draft_delta: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryDomainPlanSet {
+    pub product_intent: DiscoveryDomainPlanEntry,
+    pub scope: DiscoveryDomainPlanEntry,
+    pub user_flows: DiscoveryDomainPlanEntry,
+    pub functional_requirements: DiscoveryDomainPlanEntry,
+    pub architecture: DiscoveryDomainPlanEntry,
+    pub ui_ux: DiscoveryDomainPlanEntry,
+    pub testing: DiscoveryDomainPlanEntry,
+    pub security_permissions: DiscoveryDomainPlanEntry,
+    pub execution_boundary: DiscoveryDomainPlanEntry,
+    pub delivery_plan: DiscoveryDomainPlanEntry,
+    pub risks_assumptions: DiscoveryDomainPlanEntry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurrentDemandChangeRouteBlueprint {
+    pub available: bool,
+    pub unavailable_reason: Option<String>,
+    pub domain_plan: Option<DiscoveryDomainPlanSet>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftDemandBlueprint {
+    pub title: String,
+    pub raw_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeferredRouteBlueprint {
+    pub available: bool,
+    pub unavailable_reason: Option<String>,
+    pub draft_demand: Option<DraftDemandBlueprint>,
+    pub requires_correction_blueprint: Option<ImplementationCorrectionBlueprint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteBlueprints {
+    pub implementation_correction: ImplementationCorrectionRouteBlueprint,
+    pub current_demand_change: CurrentDemandChangeRouteBlueprint,
+    pub backlog: DeferredRouteBlueprint,
+    pub new_demand: DeferredRouteBlueprint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeIntakeProposal {
+    pub id: ChangeIntakeProposalId,
+    pub session_id: ChangeIntakeSessionId,
+    pub sequence: i64,
+    pub advisor_kind: String,
+    pub context_hash: String,
+    pub recommended_route: ChangeRoute,
+    pub summary: String,
+    pub rationale: String,
+    pub impact: ChangeImpact,
+    pub preserved_items: Vec<String>,
+    pub changed_items: Vec<String>,
+    pub route_blueprints: RouteBlueprints,
+    pub missing_questions: Vec<String>,
+    pub proposal_hash: String,
+    pub created_at: String,
+}

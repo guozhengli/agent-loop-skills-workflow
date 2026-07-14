@@ -10,9 +10,9 @@ use crate::domain::discovery::{
 };
 use crate::domain::ids::{
     ConfirmationRecordId, DecisionId, DemandId, DiscoveryEvidenceId, DiscoveryInteractionId,
-    DiscoverySessionId, PolicyAcknowledgementId, ProjectId,
+    DiscoverySessionId, PolicyAcknowledgementId, PolicyPresentationAcknowledgementId, ProjectId,
 };
-use crate::domain::policy::PolicyReference;
+use crate::domain::policy::{PolicyPresentationReference, PolicyReference};
 
 #[derive(Clone)]
 pub struct DiscoverySessionRepository {
@@ -38,6 +38,8 @@ impl DiscoverySessionRepository {
             policy_version: policy.version.clone(),
             policy_hash: policy.content_hash.clone(),
             acknowledgement_id: PolicyAcknowledgementId::new(""),
+            presentation: None,
+            presentation_acknowledgement_id: None,
             status: DiscoverySessionStatus::Created,
             resume_status: None,
             no_progress_count: 0,
@@ -171,7 +173,8 @@ impl DiscoverySessionRepository {
             let sql = format!(
                 "SELECT id, project_id, demand_id, policy_id, policy_version,
                         policy_hash, acknowledgement_id, status, resume_status,
-                        no_progress_count
+                        no_progress_count, presentation_locale, presentation_version,
+                        presentation_hash, presentation_acknowledgement_id
                  FROM discovery_sessions WHERE {predicate}"
             );
             connection
@@ -187,6 +190,26 @@ impl DiscoverySessionRepository {
                         acknowledgement_id: PolicyAcknowledgementId::new(
                             row.get::<_, String>("acknowledgement_id")?,
                         ),
+                        presentation: match (
+                            row.get::<_, Option<String>>("presentation_locale")?,
+                            row.get::<_, Option<String>>("presentation_version")?,
+                            row.get::<_, Option<String>>("presentation_hash")?,
+                        ) {
+                            (Some(locale), Some(presentation_version), Some(presentation_hash)) => {
+                                Some(PolicyPresentationReference {
+                                    policy_id: row.get("policy_id")?,
+                                    policy_version: row.get("policy_version")?,
+                                    policy_hash: row.get("policy_hash")?,
+                                    locale,
+                                    presentation_version,
+                                    presentation_hash,
+                                })
+                            }
+                            _ => None,
+                        },
+                        presentation_acknowledgement_id: row
+                            .get::<_, Option<String>>("presentation_acknowledgement_id")?
+                            .map(PolicyPresentationAcknowledgementId::new),
                         status: DiscoverySessionStatus::parse(&row.get::<_, String>("status")?),
                         resume_status: resume_status
                             .map(|status| DiscoverySessionStatus::parse(&status)),

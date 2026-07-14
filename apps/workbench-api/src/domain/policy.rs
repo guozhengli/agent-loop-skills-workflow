@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::ids::{PolicyAcknowledgementId, ProjectId};
+use super::ids::{PolicyAcknowledgementId, PolicyPresentationAcknowledgementId, ProjectId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyReference {
@@ -33,4 +33,23 @@ pub struct PolicyAcknowledgement {
     pub id: PolicyAcknowledgementId,
     pub project_id: ProjectId,
     pub policy: PolicyReference,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyPresentationReference {
+    pub policy_id: String,
+    pub policy_version: String,
+    pub policy_hash: String,
+    pub locale: String,
+    pub presentation_version: String,
+    pub presentation_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyPresentationAcknowledgement {
+    pub id: PolicyPresentationAcknowledgementId,
+    pub project_id: ProjectId,
+    pub presentation: PolicyPresentationReference,
 }

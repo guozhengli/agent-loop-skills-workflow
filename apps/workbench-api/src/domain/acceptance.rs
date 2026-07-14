@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use super::ids::{
     AcceptanceId, DemandId, KnowledgeCandidateId, LoopContractId, PolicyAcknowledgementId,
-    ProjectId, RunId, SourceOfTruthSnapshotId, TaskId,
+    PolicyPresentationAcknowledgementId, ProjectId, RunId, SourceOfTruthSnapshotId, TaskId,
 };
-use super::policy::PolicyReference;
+use super::policy::{PolicyPresentationReference, PolicyReference};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +29,10 @@ pub struct AcceptanceRecord {
     pub run_id: RunId,
     pub policy: PolicyReference,
     pub policy_acknowledgement_id: PolicyAcknowledgementId,
+    #[serde(default)]
+    pub presentation: Option<PolicyPresentationReference>,
+    #[serde(default)]
+    pub presentation_acknowledgement_id: Option<PolicyPresentationAcknowledgementId>,
     pub decision: AcceptanceDecision,
     pub reason: Option<String>,
     pub source_snapshot_id: SourceOfTruthSnapshotId,

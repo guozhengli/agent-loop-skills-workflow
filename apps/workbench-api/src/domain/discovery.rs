@@ -3,9 +3,11 @@ use serde_json::Value;
 
 use super::ids::{
     ConfirmationRecordId, DeliveryPlanId, DemandId, DiscoveryInteractionId, DiscoverySessionId,
-    LoopContractId, PolicyAcknowledgementId, ProjectId, SourceOfTruthSnapshotId, TaskId,
+    LoopContractId, PolicyAcknowledgementId, PolicyPresentationAcknowledgementId, ProjectId,
+    SourceOfTruthSnapshotId, TaskId,
 };
 use super::loop_contract::TaskLoopContractTerms;
+use super::policy::PolicyPresentationReference;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -372,6 +374,10 @@ pub struct DiscoverySession {
     pub policy_version: String,
     pub policy_hash: String,
     pub acknowledgement_id: PolicyAcknowledgementId,
+    #[serde(default)]
+    pub presentation: Option<PolicyPresentationReference>,
+    #[serde(default)]
+    pub presentation_acknowledgement_id: Option<PolicyPresentationAcknowledgementId>,
     pub status: DiscoverySessionStatus,
     pub resume_status: Option<DiscoverySessionStatus>,
     pub no_progress_count: i64,
