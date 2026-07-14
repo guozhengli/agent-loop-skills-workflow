@@ -1,0 +1,112 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use super::registry;
+
+const DEMAND_DISCOVERY_PRESENTATION: &str = include_str!(
+    "../../../../docs/contracts/presentations/DEMAND_DISCOVERY_LOOP_CONTRACT_V1.zh-CN.json"
+);
+const ACCEPTANCE_PRESENTATION: &str =
+    include_str!("../../../../docs/contracts/presentations/ACCEPTANCE_LOOP_CONTRACT_V1.zh-CN.json");
+const CHANGE_INTAKE_PRESENTATION: &str = include_str!(
+    "../../../../docs/contracts/presentations/CHANGE_INTAKE_LOOP_CONTRACT_V1.zh-CN.json"
+);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyPresentationReference {
+    pub policy_id: String,
+    pub policy_version: String,
+    pub policy_hash: String,
+    pub locale: String,
+    pub presentation_version: String,
+    pub presentation_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyPresentation {
+    pub reference: PolicyPresentationReference,
+    pub sections: Value,
+    pub definition_json: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Definition {
+    policy_id: String,
+    policy_version: String,
+    policy_hash: String,
+    locale: String,
+    presentation_version: String,
+    sections: Value,
+}
+
+pub fn bundled_presentations() -> Result<Vec<PolicyPresentation>, PresentationLoadError> {
+    [
+        DEMAND_DISCOVERY_PRESENTATION,
+        ACCEPTANCE_PRESENTATION,
+        CHANGE_INTAKE_PRESENTATION,
+    ]
+    .into_iter()
+    .map(parse_and_validate)
+    .collect()
+}
+
+pub fn bundled_presentation(
+    policy_id: &str,
+    policy_version: &str,
+    locale: &str,
+) -> Result<Option<PolicyPresentation>, PresentationLoadError> {
+    Ok(bundled_presentations()?.into_iter().find(|presentation| {
+        presentation.reference.policy_id == policy_id
+            && presentation.reference.policy_version == policy_version
+            && presentation.reference.locale == locale
+    }))
+}
+
+pub fn canonical_presentation_hash(json: &str) -> Result<String, PresentationLoadError> {
+    let value: Value = serde_json::from_str(json)?;
+    let canonical = serde_json::to_string(&value)?;
+    Ok(format!("{:x}", Sha256::digest(canonical.as_bytes())))
+}
+
+fn parse_and_validate(json: &str) -> Result<PolicyPresentation, PresentationLoadError> {
+    let value: Value = serde_json::from_str(json)?;
+    let definition: Definition = serde_json::from_value(value.clone())?;
+    if definition.locale != "zh-CN" || definition.sections.as_object().is_none_or(|v| v.is_empty())
+    {
+        return Err(PresentationLoadError::RuntimeMismatch);
+    }
+    let machine = registry::bundled_policy(&definition.policy_id, &definition.policy_version)?
+        .ok_or(PresentationLoadError::UnknownPolicy)?;
+    if definition.policy_hash != machine.policy.content_hash {
+        return Err(PresentationLoadError::PolicyHashMismatch);
+    }
+    let canonical = serde_json::to_string(&value)?;
+    let presentation_hash = format!("{:x}", Sha256::digest(canonical.as_bytes()));
+    Ok(PolicyPresentation {
+        reference: PolicyPresentationReference {
+            policy_id: definition.policy_id,
+            policy_version: definition.policy_version,
+            policy_hash: definition.policy_hash,
+            locale: definition.locale,
+            presentation_version: definition.presentation_version,
+            presentation_hash,
+        },
+        sections: definition.sections,
+        definition_json: canonical,
+    })
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PresentationLoadError {
+    #[error("invalid presentation JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Registry(#[from] registry::PolicyRegistryError),
+    #[error("presentation references an unknown policy")]
+    UnknownPolicy,
+    #[error("presentation policy hash does not match the packaged machine policy")]
+    PolicyHashMismatch,
+    #[error("packaged presentation does not match runtime requirements")]
+    RuntimeMismatch,
+}

@@ -1,0 +1,14 @@
+{
+  "policy_id": "system.acceptance",
+  "policy_version": "1.0.0",
+  "policy_hash": "75a3813d0ba2157ed6290ae762ca2f0a2e0d925dac73886ab0c6c03802fcfe79",
+  "locale": "zh-CN",
+  "presentation_version": "1.0.0",
+  "sections": {
+    "title": "验收循环合同",
+    "goal": "展示完整且经过独立检查的证据，并记录用户明确的接受或请求变更决定。",
+    "authority": ["仅允许规划读取和规划写入", "禁止项目执行"],
+    "confirmations": ["查看完整证据", "由用户明确选择接受或请求变更"],
+    "forbidden_operations": ["不得修改产品文件", "不得执行项目命令", "不得启动任务", "不得推断用户批准"]
+  }
+}

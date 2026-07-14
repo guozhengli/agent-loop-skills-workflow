@@ -1,0 +1,14 @@
+{
+  "policy_id": "system.demand-discovery",
+  "policy_version": "1.0.0",
+  "policy_hash": "c4bd1b5da50597945b55550dfa0fc19d56f980694e13a734804a1968efb263f7",
+  "locale": "zh-CN",
+  "presentation_version": "1.0.0",
+  "sections": {
+    "title": "需求发现循环合同",
+    "goal": "把模糊需求整理为经过用户确认、可验证且不可变的执行依据。",
+    "authority": ["仅允许规划读取和规划写入", "禁止项目执行"],
+    "confirmations": ["确认策略", "确认范围", "确认设计", "确认冻结内容", "确认交付计划"],
+    "forbidden_operations": ["不得修改产品文件", "不得执行项目命令", "不得读取秘密", "不得代替用户确认"]
+  }
+}

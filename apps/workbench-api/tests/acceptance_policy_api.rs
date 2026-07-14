@@ -100,7 +100,7 @@ fn bundled_acceptance_policy_matches_the_fixed_security_contract() {
 }
 
 #[test]
-fn acceptance_policy_hash_is_stable_and_registry_contains_both_policies() {
+fn acceptance_policy_hash_is_stable_and_registry_contains_all_policies() {
     let acceptance = bundled_policy("system.acceptance", "1.0.0")
         .unwrap()
         .unwrap();
@@ -113,15 +113,18 @@ fn acceptance_policy_hash_is_stable_and_registry_contains_both_policies() {
     assert!(!acceptance.allow_project_execution);
 
     let policies = bundled_policies().unwrap();
-    assert_eq!(policies.len(), 2);
+    assert_eq!(policies.len(), 3);
     assert!(policies.iter().any(|policy| {
         policy.policy_id == "system.demand-discovery" && policy.version == "1.0.0"
     }));
     assert!(policies.iter().any(|policy| policy == &acceptance.policy));
+    assert!(policies
+        .iter()
+        .any(|policy| { policy.policy_id == "system.change-intake" && policy.version == "1.0.0" }));
 }
 
 #[test]
-fn app_state_registers_both_packaged_policies() {
+fn app_state_registers_all_packaged_policies() {
     let temp = tempfile::tempdir().unwrap();
     let database_path = temp.path().join("workbench.sqlite3");
     let db = Database::open(&database_path).unwrap();
@@ -139,6 +142,7 @@ fn app_state_registers_both_packaged_policies() {
         registered,
         [
             ("system.acceptance".to_string(), "1.0.0".to_string()),
+            ("system.change-intake".to_string(), "1.0.0".to_string()),
             ("system.demand-discovery".to_string(), "1.0.0".to_string()),
         ]
     );

@@ -1,6 +1,6 @@
 use crate::domain::policy::SystemLoopPolicy;
 
-use super::{acceptance, demand_discovery};
+use super::{acceptance, change_intake, demand_discovery};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundledPolicy {
@@ -12,6 +12,7 @@ pub fn bundled_policies() -> Result<Vec<SystemLoopPolicy>, PolicyRegistryError> 
     Ok(vec![
         demand_discovery::bundled_policy()?,
         acceptance::bundled_policy()?,
+        change_intake::bundled_policy()?,
     ])
 }
 
@@ -31,6 +32,12 @@ pub fn bundled_policy(
             allow_project_execution: acceptance::bundled_rules()?.allow_project_execution,
         }));
     }
+    if policy_id == "system.change-intake" && version == "1.0.0" {
+        return Ok(Some(BundledPolicy {
+            policy: change_intake::bundled_policy()?,
+            allow_project_execution: change_intake::bundled_rules()?.allow_project_execution,
+        }));
+    }
     Ok(None)
 }
 
@@ -40,4 +47,6 @@ pub enum PolicyRegistryError {
     DemandDiscovery(#[from] demand_discovery::PolicyLoadError),
     #[error(transparent)]
     Acceptance(#[from] acceptance::PolicyLoadError),
+    #[error(transparent)]
+    ChangeIntake(#[from] change_intake::PolicyLoadError),
 }
