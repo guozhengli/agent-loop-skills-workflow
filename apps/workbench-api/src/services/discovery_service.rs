@@ -25,6 +25,7 @@ use crate::domain::policy::PolicyReference;
 use crate::domain::source_of_truth::SourceOfTruthSnapshot;
 use crate::domain::{demand::Demand, demand::DemandStatus};
 use crate::policies::demand_discovery::{bundled_policy, bundled_rules, PolicyLoadError};
+use crate::policies::presentation::{bundled_presentation, PresentationLoadError};
 use crate::verification::runner::infer_verification_commands;
 
 #[derive(Clone)]
@@ -54,11 +55,15 @@ impl DiscoveryService {
         if bundled_policy()?.reference() != *policy {
             return Err(DbError::StaleDiscoveryPolicy.into());
         }
+        let presentation = bundled_presentation(&policy.policy_id, &policy.version, "zh-CN")?
+            .ok_or(DbError::StaleDiscoveryPolicy)?;
         let demand = self
             .demands
             .find(demand_id)?
             .ok_or(DiscoveryServiceError::Database(DbError::NotFound))?;
-        let session = self.sessions.create(project_id, demand_id, policy)?;
+        let session =
+            self.sessions
+                .create(project_id, demand_id, policy, &presentation.reference)?;
         let project = self
             .demands
             .project_for_demand(demand_id)?
@@ -904,6 +909,8 @@ pub enum DiscoveryServiceError {
     Database(#[from] DbError),
     #[error(transparent)]
     Policy(#[from] PolicyLoadError),
+    #[error(transparent)]
+    Presentation(#[from] PresentationLoadError),
     #[error(transparent)]
     FileSystem(#[from] std::io::Error),
     #[error(transparent)]

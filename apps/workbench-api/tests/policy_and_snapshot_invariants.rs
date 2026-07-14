@@ -6,13 +6,15 @@ use workbench_api::ai_dev_fs::snapshot::{freeze_snapshot, verify_snapshot, Freez
 use workbench_api::ai_dev_fs::sync::initialize_demand_source_of_truth_draft;
 use workbench_api::db::repositories::{
     DemandRepository, DiscoverySessionRepository, PolicyAcknowledgementRepository,
-    ProjectRepository, SystemLoopPolicyRepository,
+    PolicyPresentationAcknowledgementRepository, ProjectRepository, SystemLoopPolicyRepository,
+    SystemPolicyPresentationRepository,
 };
 use workbench_api::db::Database;
 use workbench_api::domain::ids::{
     DemandId, DiscoverySessionId, ProjectId, SourceOfTruthSnapshotId,
 };
 use workbench_api::policies::demand_discovery::bundled_policy;
+use workbench_api::policies::presentation::bundled_presentation;
 
 #[test]
 fn discovery_session_requires_matching_policy_acknowledgement() {
@@ -21,7 +23,9 @@ fn discovery_session_requires_matching_policy_acknowledgement() {
     let demands = DemandRepository::new(db.clone());
     let policies = SystemLoopPolicyRepository::new(db.clone());
     let acknowledgements = PolicyAcknowledgementRepository::new(db.clone());
-    let sessions = DiscoverySessionRepository::new(db);
+    let presentation_acknowledgements =
+        PolicyPresentationAcknowledgementRepository::new(db.clone());
+    let sessions = DiscoverySessionRepository::new(db.clone());
     let project = projects
         .create("Demo", Path::new("/workspace/demo"))
         .unwrap();
@@ -29,21 +33,50 @@ fn discovery_session_requires_matching_policy_acknowledgement() {
         .create(&project.id, "Demand", "Clarify the project")
         .unwrap();
     let policy = bundled_policy().unwrap();
+    let presentation = bundled_presentation("system.demand-discovery", "1.0.0", "zh-CN")
+        .unwrap()
+        .unwrap();
     policies.upsert(&policy).unwrap();
+    SystemPolicyPresentationRepository::new(db.clone())
+        .upsert(&presentation)
+        .unwrap();
 
     let missing = sessions
-        .create(&project.id, &demand.id, &policy.reference())
+        .create(
+            &project.id,
+            &demand.id,
+            &policy.reference(),
+            &presentation.reference,
+        )
         .unwrap_err();
     assert!(missing.is_policy_not_acknowledged());
 
     acknowledgements
         .acknowledge(&project.id, &policy.reference())
         .unwrap();
+    let missing_presentation = sessions
+        .create(
+            &project.id,
+            &demand.id,
+            &policy.reference(),
+            &presentation.reference,
+        )
+        .unwrap_err();
+    assert!(missing_presentation.is_policy_presentation_not_acknowledged());
+    presentation_acknowledgements
+        .acknowledge(&project.id, &presentation.reference)
+        .unwrap();
     let session = sessions
-        .create(&project.id, &demand.id, &policy.reference())
+        .create(
+            &project.id,
+            &demand.id,
+            &policy.reference(),
+            &presentation.reference,
+        )
         .unwrap();
 
     assert_eq!(session.policy_hash, policy.content_hash);
+    assert_eq!(session.presentation, Some(presentation.reference));
 }
 
 #[test]
@@ -53,7 +86,9 @@ fn discovery_session_rejects_a_demand_from_another_project() {
     let demands = DemandRepository::new(db.clone());
     let policies = SystemLoopPolicyRepository::new(db.clone());
     let acknowledgements = PolicyAcknowledgementRepository::new(db.clone());
-    let sessions = DiscoverySessionRepository::new(db);
+    let presentation_acknowledgements =
+        PolicyPresentationAcknowledgementRepository::new(db.clone());
+    let sessions = DiscoverySessionRepository::new(db.clone());
     let first_project = projects
         .create("First", Path::new("/workspace/first"))
         .unwrap();
@@ -64,13 +99,27 @@ fn discovery_session_rejects_a_demand_from_another_project() {
         .create(&first_project.id, "Demand", "Clarify the project")
         .unwrap();
     let policy = bundled_policy().unwrap();
+    let presentation = bundled_presentation("system.demand-discovery", "1.0.0", "zh-CN")
+        .unwrap()
+        .unwrap();
     policies.upsert(&policy).unwrap();
+    SystemPolicyPresentationRepository::new(db.clone())
+        .upsert(&presentation)
+        .unwrap();
     acknowledgements
         .acknowledge(&second_project.id, &policy.reference())
         .unwrap();
+    presentation_acknowledgements
+        .acknowledge(&second_project.id, &presentation.reference)
+        .unwrap();
 
     let error = sessions
-        .create(&second_project.id, &demand.id, &policy.reference())
+        .create(
+            &second_project.id,
+            &demand.id,
+            &policy.reference(),
+            &presentation.reference,
+        )
         .unwrap_err();
 
     assert!(error.is_context_mismatch());

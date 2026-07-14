@@ -8,7 +8,9 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 use workbench_api::app::{build_router_with_state, AppState};
 use workbench_api::db::repositories::{
-    DemandRepository, LoopContractRepository, PolicyAcknowledgementRepository, ProjectRepository,
+    DemandRepository, LoopContractRepository, PolicyAcknowledgementRepository,
+    PolicyPresentationAcknowledgementRepository, ProjectRepository,
+    SystemPolicyPresentationRepository,
 };
 use workbench_api::db::Database;
 use workbench_api::domain::discovery::{
@@ -16,6 +18,7 @@ use workbench_api::domain::discovery::{
     NewDiscoveryStory, NewDiscoveryTask, REQUIRED_DISCOVERY_DOMAINS, REQUIRED_READINESS_GATES,
 };
 use workbench_api::policies::demand_discovery::bundled_policy;
+use workbench_api::policies::presentation::bundled_presentation;
 use workbench_api::services::discovery_service::DiscoveryService;
 
 const TOKEN: &str = "test-workbench-token";
@@ -588,6 +591,15 @@ impl ApiFixture {
         let project = projects.create("Demo", &project_root).unwrap();
         acknowledgements
             .acknowledge(&project.id, &policy.reference())
+            .unwrap();
+        let presentation = bundled_presentation("system.demand-discovery", "1.0.0", "zh-CN")
+            .unwrap()
+            .unwrap();
+        SystemPolicyPresentationRepository::new(db.clone())
+            .upsert(&presentation)
+            .unwrap();
+        PolicyPresentationAcknowledgementRepository::new(db.clone())
+            .acknowledge(&project.id, &presentation.reference)
             .unwrap();
         let demand = demands
             .create(&project.id, "Demand", "Build a local workbench")

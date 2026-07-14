@@ -19,7 +19,8 @@ use workbench_api::agent::codex_reviewer::{CodexCliReviewer, CodexCliReviewerCon
 use workbench_api::app::{build_router_with_state, AppState};
 use workbench_api::db::repositories::{
     DeliveryPlanRepository, DemandRepository, LoopContractRepository,
-    PolicyAcknowledgementRepository, ProjectRepository, SystemLoopPolicyRepository,
+    PolicyAcknowledgementRepository, PolicyPresentationAcknowledgementRepository,
+    ProjectRepository, SystemLoopPolicyRepository, SystemPolicyPresentationRepository,
 };
 use workbench_api::db::Database;
 use workbench_api::domain::discovery::{
@@ -31,6 +32,7 @@ use workbench_api::orchestration::runtime::{
     RunCancellation, RuntimeCapabilities, RuntimeError, TaskRuntimeBundle, TaskRuntimeFactory,
 };
 use workbench_api::policies::demand_discovery;
+use workbench_api::policies::presentation::bundled_presentation;
 use workbench_api::services::contract_service::ContractService;
 use workbench_api::services::discovery_service::DiscoveryService;
 use workbench_api::verification::runner::LocalVerificationRunner;
@@ -155,6 +157,23 @@ async fn fake_codex_closes_the_evidence_acceptance_and_feedback_loop() {
         StatusCode::CREATED,
         "{}",
         acknowledgement.body
+    );
+    let presentation_acknowledgement = request_json(
+        &fixture.router,
+        Method::POST,
+        &format!(
+            "/api/projects/{}/policy-presentation-acknowledgements",
+            fixture.project_id
+        ),
+        Some(acceptance_policy.body["presentation"]["reference"].clone()),
+        true,
+    )
+    .await;
+    assert_eq!(
+        presentation_acknowledgement.status,
+        StatusCode::CREATED,
+        "{}",
+        presentation_acknowledgement.body
     );
 
     let accepted = request_json(
@@ -286,6 +305,16 @@ impl VerticalSliceFixture {
             .unwrap();
         PolicyAcknowledgementRepository::new(db.clone())
             .acknowledge(&project.id, &discovery_policy.reference())
+            .unwrap();
+        let discovery_presentation =
+            bundled_presentation("system.demand-discovery", "1.0.0", "zh-CN")
+                .unwrap()
+                .unwrap();
+        SystemPolicyPresentationRepository::new(db.clone())
+            .upsert(&discovery_presentation)
+            .unwrap();
+        PolicyPresentationAcknowledgementRepository::new(db.clone())
+            .acknowledge(&project.id, &discovery_presentation.reference)
             .unwrap();
         let demand = DemandRepository::new(db.clone())
             .create(

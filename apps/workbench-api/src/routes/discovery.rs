@@ -157,6 +157,7 @@ pub(crate) fn map_discovery_error(error: DiscoveryServiceError) -> AppError {
         DiscoveryServiceError::Database(DbError::NotFound) => AppError::NotFound,
         DiscoveryServiceError::Database(
             DbError::PolicyNotAcknowledged
+            | DbError::PolicyPresentationNotAcknowledged
             | DbError::StaleDiscoveryPolicy
             | DbError::ActiveDiscoveryExists
             | DbError::DiscoveryGateNotSatisfied,
@@ -170,6 +171,8 @@ pub(crate) fn map_discovery_error(error: DiscoveryServiceError) -> AppError {
         DiscoveryServiceError::FileSystem(_)
         | DiscoveryServiceError::Snapshot(_)
         | DiscoveryServiceError::PathAccess(_) => AppError::InvalidRequest(error.to_string()),
-        DiscoveryServiceError::Policy(_) | DiscoveryServiceError::Database(_) => AppError::Internal,
+        DiscoveryServiceError::Policy(_)
+        | DiscoveryServiceError::Presentation(_)
+        | DiscoveryServiceError::Database(_) => AppError::Internal,
     }
 }

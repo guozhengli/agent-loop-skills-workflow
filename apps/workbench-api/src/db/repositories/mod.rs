@@ -10,7 +10,10 @@ pub(crate) use knowledge::{
 };
 pub use knowledge::{KnowledgeCandidateRecord, KnowledgeFeedbackRecord, KnowledgeReadRepository};
 pub use loop_contracts::LoopContractRepository;
-pub use policies::{PolicyAcknowledgementRepository, SystemLoopPolicyRepository};
+pub use policies::{
+    PolicyAcknowledgementRepository, PolicyPresentationAcknowledgementRepository,
+    RegisteredPolicyPresentation, SystemLoopPolicyRepository, SystemPolicyPresentationRepository,
+};
 pub use projects::ProjectRepository;
 pub use run_events::{RunEventRecord, RunEventRepository};
 pub use runs::RunRepository;

@@ -4,7 +4,8 @@ use serde_json::json;
 use tempfile::TempDir;
 use workbench_api::db::repositories::{
     DemandRepository, InternalTaskRepository, LoopContractRepository,
-    PolicyAcknowledgementRepository, ProjectRepository, SystemLoopPolicyRepository,
+    PolicyAcknowledgementRepository, PolicyPresentationAcknowledgementRepository,
+    ProjectRepository, SystemLoopPolicyRepository, SystemPolicyPresentationRepository,
 };
 use workbench_api::db::Database;
 use workbench_api::domain::discovery::{
@@ -14,6 +15,7 @@ use workbench_api::domain::discovery::{
     REQUIRED_DISCOVERY_DOMAINS, REQUIRED_READINESS_GATES,
 };
 use workbench_api::policies::demand_discovery::{bundled_policy, bundled_rules};
+use workbench_api::policies::presentation::bundled_presentation;
 use workbench_api::services::discovery_service::{DiscoveryService, DiscoveryServiceError};
 
 #[test]
@@ -71,6 +73,15 @@ fn session_creation_file_failure_rolls_back_database_state_for_retry() {
     policies.upsert(&policy).unwrap();
     acknowledgements
         .acknowledge(&project.id, &policy.reference())
+        .unwrap();
+    let presentation = bundled_presentation("system.demand-discovery", "1.0.0", "zh-CN")
+        .unwrap()
+        .unwrap();
+    SystemPolicyPresentationRepository::new(db.clone())
+        .upsert(&presentation)
+        .unwrap();
+    PolicyPresentationAcknowledgementRepository::new(db.clone())
+        .acknowledge(&project.id, &presentation.reference)
         .unwrap();
     let service = DiscoveryService::new(db);
 
@@ -1276,6 +1287,8 @@ impl Fixture {
         let demands = DemandRepository::new(db.clone());
         let policies = SystemLoopPolicyRepository::new(db.clone());
         let acknowledgements = PolicyAcknowledgementRepository::new(db.clone());
+        let presentation_acknowledgements =
+            PolicyPresentationAcknowledgementRepository::new(db.clone());
         let root = tempfile::tempdir().unwrap();
         fs::write(
             root.path().join("Cargo.toml"),
@@ -1290,6 +1303,15 @@ impl Fixture {
         policies.upsert(&policy).unwrap();
         acknowledgements
             .acknowledge(&project.id, &policy.reference())
+            .unwrap();
+        let presentation = bundled_presentation("system.demand-discovery", "1.0.0", "zh-CN")
+            .unwrap()
+            .unwrap();
+        SystemPolicyPresentationRepository::new(db.clone())
+            .upsert(&presentation)
+            .unwrap();
+        presentation_acknowledgements
+            .acknowledge(&project.id, &presentation.reference)
             .unwrap();
 
         Self {

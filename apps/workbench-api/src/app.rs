@@ -8,13 +8,14 @@ use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
-use crate::db::repositories::SystemLoopPolicyRepository;
+use crate::db::repositories::{SystemLoopPolicyRepository, SystemPolicyPresentationRepository};
 use crate::db::Database;
 use crate::error::AppError;
 use crate::orchestration::runtime::{
     ProductionTaskRuntimeFactory, RuntimeError, TaskExecutionRuntime, TaskRuntimeFactory,
 };
 use crate::orchestration::runtime_recovery::{reconcile_startup, RuntimeRecoveryReport};
+use crate::policies::presentation::{bundled_presentations, PresentationLoadError};
 use crate::policies::registry::{bundled_policies, PolicyRegistryError};
 use crate::routes;
 
@@ -55,6 +56,10 @@ impl AppState {
         let policies = SystemLoopPolicyRepository::new(db.clone());
         for policy in bundled_policies()? {
             policies.upsert(&policy)?;
+        }
+        let presentations = SystemPolicyPresentationRepository::new(db.clone());
+        for presentation in bundled_presentations()? {
+            presentations.upsert(&presentation)?;
         }
         let runtime = TaskExecutionRuntime::new(db.clone(), factory);
         Ok(Self {
@@ -156,6 +161,8 @@ pub enum AppStateError {
     Database(#[from] crate::db::DbError),
     #[error(transparent)]
     Policy(#[from] PolicyRegistryError),
+    #[error(transparent)]
+    Presentation(#[from] PresentationLoadError),
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
 }

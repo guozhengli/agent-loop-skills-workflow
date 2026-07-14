@@ -23,7 +23,9 @@ use crate::db::{Database, DbError};
 use crate::domain::acceptance::AcceptanceRecord;
 use crate::domain::acceptance::ReviewerFindingSeverity;
 use crate::domain::ids::{EvidenceId, RunId, SourceOfTruthSnapshotId, TaskId};
+use crate::domain::policy::PolicyPresentationReference;
 use crate::policies::acceptance;
+use crate::policies::presentation::bundled_presentation;
 use crate::services::knowledge_service::projection_integrity;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +177,9 @@ pub struct AcceptancePolicyEvidence {
     pub content_hash: String,
     pub acknowledged: bool,
     pub acknowledgement_id: Option<String>,
+    pub presentation: PolicyPresentationReference,
+    pub presentation_acknowledged: bool,
+    pub presentation_acknowledgement_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -548,6 +553,17 @@ impl EvidenceService {
         let policy = acceptance::bundled_policy().map_err(|error| {
             EvidenceServiceError::Integrity(format!("acceptance policy is invalid: {error}"))
         })?;
+        let presentation = bundled_presentation(&policy.policy_id, &policy.version, "zh-CN")
+            .map_err(|error| {
+                EvidenceServiceError::Integrity(format!(
+                    "acceptance policy presentation is invalid: {error}"
+                ))
+            })?
+            .ok_or_else(|| {
+                EvidenceServiceError::Integrity(
+                    "acceptance policy presentation is missing".to_string(),
+                )
+            })?;
         let acknowledgement_id = self.db.with_connection(|connection| {
             connection
                 .query_row(
@@ -565,12 +581,36 @@ impl EvidenceService {
                 .optional()
                 .map_err(DbError::from)
         })?;
+        let presentation_acknowledgement_id = self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT id FROM project_policy_presentation_acknowledgements
+                     WHERE project_id = ?1 AND policy_id = ?2 AND policy_version = ?3
+                       AND policy_hash = ?4 AND locale = ?5
+                       AND presentation_version = ?6 AND presentation_hash = ?7",
+                    params![
+                        project_id,
+                        presentation.reference.policy_id,
+                        presentation.reference.policy_version,
+                        presentation.reference.policy_hash,
+                        presentation.reference.locale,
+                        presentation.reference.presentation_version,
+                        presentation.reference.presentation_hash,
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(DbError::from)
+        })?;
         Ok(AcceptancePolicyEvidence {
             policy_id: policy.policy_id,
             version: policy.version,
             content_hash: policy.content_hash,
             acknowledged: acknowledgement_id.is_some(),
             acknowledgement_id,
+            presentation: presentation.reference,
+            presentation_acknowledged: presentation_acknowledgement_id.is_some(),
+            presentation_acknowledgement_id,
         })
     }
 
@@ -1320,6 +1360,18 @@ fn acceptance_integrity(
             && record.policy.content_hash == policy.content_hash
             && policy.acknowledgement_id.as_deref()
                 == Some(record.policy_acknowledgement_id.as_str())
+            && match (
+                record.presentation.as_ref(),
+                record.presentation_acknowledgement_id.as_ref(),
+            ) {
+                (Some(record_presentation), Some(record_acknowledgement_id)) => {
+                    record_presentation == &policy.presentation
+                        && policy.presentation_acknowledgement_id.as_deref()
+                            == Some(record_acknowledgement_id.as_str())
+                }
+                (None, None) => true,
+                _ => false,
+            }
             && record.source_snapshot_id.as_str() == run.source_snapshot_id
             && record.source_snapshot_hash == run.source_snapshot_hash
             && record.task_context_hash == run.task_context_hash

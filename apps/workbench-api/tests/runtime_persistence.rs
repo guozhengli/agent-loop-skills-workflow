@@ -10,8 +10,9 @@ use workbench_api::agent::fake::{
 };
 use workbench_api::db::repositories::{
     DeliveryPlanRepository, DemandRepository, InternalTaskRepository, LoopContractRepository,
-    PolicyAcknowledgementRepository, ProjectRepository, RunEventRepository, RunRepository,
-    SystemLoopPolicyRepository,
+    PolicyAcknowledgementRepository, PolicyPresentationAcknowledgementRepository,
+    ProjectRepository, RunEventRepository, RunRepository, SystemLoopPolicyRepository,
+    SystemPolicyPresentationRepository,
 };
 use workbench_api::db::{Database, DbError};
 use workbench_api::domain::demand::DemandStatus;
@@ -25,6 +26,7 @@ use workbench_api::domain::task::TaskStatus;
 use workbench_api::orchestration::coordinator::LoopCoordinator;
 use workbench_api::orchestration::reviewer::{ReviewerResult, VerificationResult};
 use workbench_api::policies::demand_discovery::bundled_policy;
+use workbench_api::policies::presentation::bundled_presentation;
 use workbench_api::services::contract_service::ContractService;
 use workbench_api::services::discovery_service::DiscoveryService;
 
@@ -610,17 +612,40 @@ impl RunEventFixture {
         let run_id = RunId::generate();
         let connection = rusqlite::Connection::open(&database_path).unwrap();
         connection
-            .execute_batch("PRAGMA foreign_keys = OFF;")
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO runs
-                 (id, task_id, loop_contract_id, source_snapshot_id,
-                  source_snapshot_hash, task_context_hash, adapter_kind, status, attempt)
-                 VALUES (?1, 'task_fixture', 'contract_fixture', 'snapshot_fixture',
-                         'snapshot-hash', 'task-hash', 'fake', 'running', 1)",
-                [run_id.as_str()],
-            )
+            .execute_batch(&format!(
+                "INSERT INTO projects (id, name, root_path, ai_dev_path, status)
+                 VALUES ('project_fixture', 'Fixture', '/tmp/fixture', '/tmp/fixture/.ai-dev', 'active');
+                 INSERT INTO demands (id, project_id, title, raw_text, status)
+                 VALUES ('demand_fixture', 'project_fixture', 'Demand', 'Demand', 'planned');
+                 INSERT INTO source_of_truth_snapshots
+                   (id, demand_id, version, status, content_hash, project_sot_path, prd_path,
+                    architecture_path, ui_spec_path, test_plan_path, acceptance_path)
+                 VALUES ('snapshot_fixture', 'demand_fixture', 1, 'current', 'snapshot-hash',
+                         'sot.md', 'prd.md', 'architecture.md', 'ui.md', 'test.md', 'acceptance.md');
+                 INSERT INTO user_stories
+                   (id, demand_id, source_snapshot_id, title, body, status)
+                 VALUES ('story_fixture', 'demand_fixture', 'snapshot_fixture', 'Story', 'Story',
+                         'planned');
+                 INSERT INTO internal_tasks
+                   (id, story_id, demand_id, project_id, source_snapshot_id, title, body, status,
+                    task_context_hash)
+                 VALUES ('task_fixture', 'story_fixture', 'demand_fixture', 'project_fixture',
+                         'snapshot_fixture', 'Task', 'Task', 'running', 'task-hash');
+                 INSERT INTO loop_contracts
+                   (id, project_id, demand_id, task_id, source_snapshot_id, source_snapshot_hash,
+                    task_context_hash, version, status, loop_type, goal)
+                 VALUES ('contract_fixture', 'project_fixture', 'demand_fixture', 'task_fixture',
+                         'snapshot_fixture', 'snapshot-hash', 'task-hash', 1, 'confirmed', 'task',
+                         'Goal');
+                 UPDATE internal_tasks SET loop_contract_id = 'contract_fixture'
+                 WHERE id = 'task_fixture';
+                 INSERT INTO runs
+                   (id, task_id, loop_contract_id, source_snapshot_id, source_snapshot_hash,
+                    task_context_hash, adapter_kind, status, attempt)
+                 VALUES ('{}', 'task_fixture', 'contract_fixture', 'snapshot_fixture',
+                         'snapshot-hash', 'task-hash', 'fake', 'running', 1);",
+                run_id.as_str()
+            ))
             .unwrap();
 
         Self {
@@ -667,6 +692,15 @@ impl CoordinatorFixture {
         let project = projects.create("Demo", &project_root).unwrap();
         acknowledgements
             .acknowledge(&project.id, &policy.reference())
+            .unwrap();
+        let presentation = bundled_presentation("system.demand-discovery", "1.0.0", "zh-CN")
+            .unwrap()
+            .unwrap();
+        SystemPolicyPresentationRepository::new(db.clone())
+            .upsert(&presentation)
+            .unwrap();
+        PolicyPresentationAcknowledgementRepository::new(db.clone())
+            .acknowledge(&project.id, &presentation.reference)
             .unwrap();
         let demand = demands
             .create(&project.id, "Demand", "Build a bounded task loop")

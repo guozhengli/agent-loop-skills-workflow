@@ -12,7 +12,9 @@ use workbench_api::agent::fake::{
 use workbench_api::app::AppState;
 use workbench_api::db::repositories::{
     DeliveryPlanRepository, DemandRepository, LoopContractRepository,
-    PolicyAcknowledgementRepository, ProjectRepository, RunRepository, SystemLoopPolicyRepository,
+    PolicyAcknowledgementRepository, PolicyPresentationAcknowledgementRepository,
+    ProjectRepository, RunRepository, SystemLoopPolicyRepository,
+    SystemPolicyPresentationRepository,
 };
 use workbench_api::db::Database;
 use workbench_api::domain::discovery::{
@@ -28,6 +30,7 @@ use workbench_api::orchestration::runtime::{
     TaskRuntimeFactory,
 };
 use workbench_api::policies::demand_discovery::bundled_policy;
+use workbench_api::policies::presentation::bundled_presentation;
 use workbench_api::services::contract_service::ContractService;
 use workbench_api::services::discovery_service::DiscoveryService;
 
@@ -447,6 +450,7 @@ impl RecoveryFixture {
         PolicyAcknowledgementRepository::new(db.clone())
             .acknowledge(&project.id, &policy.reference())
             .unwrap();
+        acknowledge_presentation(&db, &project.id);
         let demand = DemandRepository::new(db.clone())
             .create(&project.id, "Demand", "Build a bounded task loop")
             .unwrap();
@@ -495,6 +499,7 @@ impl RecoveryFixture {
         PolicyAcknowledgementRepository::new(self.db.clone())
             .acknowledge(&project.id, &policy.reference())
             .unwrap();
+        acknowledge_presentation(&self.db, &project.id);
         let demand = DemandRepository::new(self.db.clone())
             .create(&project.id, "Demand", "Build a bounded task loop")
             .unwrap();
@@ -517,6 +522,18 @@ impl RecoveryFixture {
             .unwrap()
             .task_id
     }
+}
+
+fn acknowledge_presentation(db: &Database, project_id: &workbench_api::domain::ids::ProjectId) {
+    let presentation = bundled_presentation("system.demand-discovery", "1.0.0", "zh-CN")
+        .unwrap()
+        .unwrap();
+    SystemPolicyPresentationRepository::new(db.clone())
+        .upsert(&presentation)
+        .unwrap();
+    PolicyPresentationAcknowledgementRepository::new(db.clone())
+        .acknowledge(project_id, &presentation.reference)
+        .unwrap();
 }
 
 fn complete_discovery(service: &DiscoveryService, session_id: &DiscoverySessionId) {

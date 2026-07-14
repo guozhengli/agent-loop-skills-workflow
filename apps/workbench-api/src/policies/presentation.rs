@@ -42,6 +42,7 @@ pub struct PolicyPresentation {
     pub reference: PolicyPresentationReference,
     pub sections: Value,
     pub definition_json: String,
+    pub artifact_path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,6 +115,7 @@ pub fn parse_and_validate_presentation(
     if presentation_hash != expected_hash {
         return Err(PresentationLoadError::PresentationHashMismatch);
     }
+    let artifact_path = presentation_artifact_path(&definition.policy_id)?.to_string();
     Ok(PolicyPresentation {
         reference: PolicyPresentationReference {
             policy_id: definition.policy_id,
@@ -125,7 +127,23 @@ pub fn parse_and_validate_presentation(
         },
         sections: definition.sections,
         definition_json: canonical,
+        artifact_path,
     })
+}
+
+fn presentation_artifact_path(policy_id: &str) -> Result<&'static str, PresentationLoadError> {
+    match policy_id {
+        "system.demand-discovery" => {
+            Ok("docs/contracts/presentations/DEMAND_DISCOVERY_LOOP_CONTRACT_V1.zh-CN.json")
+        }
+        "system.acceptance" => {
+            Ok("docs/contracts/presentations/ACCEPTANCE_LOOP_CONTRACT_V1.zh-CN.json")
+        }
+        "system.change-intake" => {
+            Ok("docs/contracts/presentations/CHANGE_INTAKE_LOOP_CONTRACT_V1.zh-CN.json")
+        }
+        _ => Err(PresentationLoadError::UnknownPresentation),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

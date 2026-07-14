@@ -16,6 +16,7 @@ use crate::domain::acceptance::{AcceptanceDecision, AcceptanceRecord};
 use crate::domain::ids::{
     AcceptanceId, AcceptanceWriteIntentId, KnowledgeCandidateId, RunId, TaskId,
 };
+use crate::domain::policy::PolicyPresentationReference;
 use crate::services::evidence_service::{EvidenceService, EvidenceServiceError, TaskEvidence};
 use crate::services::knowledge_service::projection_integrity;
 
@@ -73,6 +74,8 @@ struct AcceptanceExpectedState {
     policy_version: String,
     policy_hash: String,
     acknowledgement_id: String,
+    presentation: PolicyPresentationReference,
+    presentation_acknowledgement_id: String,
     evidence_manifest_hash: String,
     change_summary_hash: String,
     reviewer_result_hash: String,
@@ -402,6 +405,16 @@ impl AcceptanceService {
                     "the exact Acceptance policy has not been acknowledged".to_string(),
                 )
             })?;
+        let presentation_acknowledgement_id = evidence
+            .acceptance_policy
+            .presentation_acknowledgement_id
+            .clone()
+            .ok_or_else(|| {
+                AcceptanceServiceError::Conflict(
+                    "the exact Chinese Acceptance policy presentation has not been acknowledged"
+                        .to_string(),
+                )
+            })?;
         let manifest_hash = artifact_hash(&evidence, "evidence_manifest")?;
         let change_summary_hash = artifact_hash(&evidence, "change_summary")?;
         let reviewer_result_hash = artifact_hash(&evidence, "reviewer")?;
@@ -453,6 +466,8 @@ impl AcceptanceService {
             policy_version: evidence.acceptance_policy.version.clone(),
             policy_hash: evidence.acceptance_policy.content_hash.clone(),
             acknowledgement_id,
+            presentation: evidence.acceptance_policy.presentation.clone(),
+            presentation_acknowledgement_id,
             evidence_manifest_hash: manifest_hash,
             change_summary_hash,
             reviewer_result_hash,
@@ -500,8 +515,8 @@ impl AcceptanceService {
             policy_version: &expected.policy_version,
             policy_hash: &expected.policy_hash,
             acknowledgement_id: &expected.acknowledgement_id,
-            presentation: None,
-            presentation_acknowledgement_id: None,
+            presentation: Some(&expected.presentation),
+            presentation_acknowledgement_id: Some(&expected.presentation_acknowledgement_id),
             source_snapshot_id: &expected.source_snapshot_id,
             source_snapshot_hash: &expected.source_snapshot_hash,
             task_context_hash: &expected.task_context_hash,
@@ -632,13 +647,16 @@ impl AcceptanceService {
             transaction.execute(
                 "INSERT INTO acceptance_records
                  (id, project_id, demand_id, task_id, run_id, policy_id, policy_version,
-                  policy_hash, policy_acknowledgement_id, decision, reason,
+                  policy_hash, policy_acknowledgement_id, presentation_locale,
+                  presentation_version, presentation_hash, presentation_acknowledgement_id,
+                  decision, reason,
                   source_snapshot_id, source_snapshot_hash, task_context_hash,
                   loop_contract_id, loop_contract_hash, evidence_manifest_hash,
                   change_summary_hash, reviewer_result_hash, knowledge_candidate_id,
                   record_path, record_hash, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                         ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                         ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25,
+                         ?26, ?27)",
                 params![
                     prepared.acceptance_id.as_str(),
                     prepared.expected.project_id,
@@ -649,6 +667,10 @@ impl AcceptanceService {
                     prepared.expected.policy_version,
                     prepared.expected.policy_hash,
                     prepared.expected.acknowledgement_id,
+                    prepared.expected.presentation.locale,
+                    prepared.expected.presentation.presentation_version,
+                    prepared.expected.presentation.presentation_hash,
+                    prepared.expected.presentation_acknowledgement_id,
                     prepared.decision.decision,
                     prepared.decision.reason,
                     prepared.expected.source_snapshot_id,
@@ -721,6 +743,12 @@ impl AcceptanceService {
             && evidence.acceptance_policy.content_hash == prepared.expected.policy_hash
             && evidence.acceptance_policy.acknowledgement_id.as_deref()
                 == Some(prepared.expected.acknowledgement_id.as_str())
+            && evidence.acceptance_policy.presentation == prepared.expected.presentation
+            && evidence
+                .acceptance_policy
+                .presentation_acknowledgement_id
+                .as_deref()
+                == Some(prepared.expected.presentation_acknowledgement_id.as_str())
             && artifact_hash(&evidence, "evidence_manifest")?
                 == prepared.expected.evidence_manifest_hash
             && artifact_hash(&evidence, "change_summary")? == prepared.expected.change_summary_hash
@@ -998,12 +1026,23 @@ impl AcceptanceService {
                          JOIN internal_tasks t ON t.id = r.task_id
                          JOIN projects p ON p.id = t.project_id
                          JOIN project_policy_acknowledgements a ON a.id = ?1
+                         LEFT JOIN project_policy_presentation_acknowledgements pa
+                           ON pa.id = ?13
                          WHERE r.id = ?2 AND r.task_id = ?3 AND r.status = 'passed'
                            AND t.project_id = ?4 AND t.demand_id = ?5
                            AND r.source_snapshot_id = ?6 AND r.source_snapshot_hash = ?7
                            AND r.task_context_hash = ?8 AND r.loop_contract_id = ?9
                            AND a.project_id = ?4 AND a.policy_id = ?10
-                           AND a.policy_version = ?11 AND a.policy_hash = ?12",
+                           AND a.policy_version = ?11 AND a.policy_hash = ?12
+                           AND (
+                             (?13 IS NULL AND ?14 IS NULL AND ?15 IS NULL AND ?16 IS NULL)
+                             OR (
+                               pa.project_id = ?4 AND pa.policy_id = ?10
+                               AND pa.policy_version = ?11 AND pa.policy_hash = ?12
+                               AND pa.locale = ?14 AND pa.presentation_version = ?15
+                               AND pa.presentation_hash = ?16
+                             )
+                           )",
                         params![
                             record.policy_acknowledgement_id.as_str(),
                             record.run_id.as_str(),
@@ -1017,6 +1056,22 @@ impl AcceptanceService {
                             record.policy.policy_id,
                             record.policy.version,
                             record.policy.content_hash,
+                            record
+                                .presentation_acknowledgement_id
+                                .as_ref()
+                                .map(|id| id.as_str()),
+                            record
+                                .presentation
+                                .as_ref()
+                                .map(|value| value.locale.as_str()),
+                            record
+                                .presentation
+                                .as_ref()
+                                .map(|value| value.presentation_version.as_str()),
+                            record
+                                .presentation
+                                .as_ref()
+                                .map(|value| value.presentation_hash.as_str()),
                         ],
                         |row| row.get::<_, String>(0),
                     )
@@ -1091,8 +1146,8 @@ fn render_prepared_bytes(
         policy_version: &expected.policy_version,
         policy_hash: &expected.policy_hash,
         acknowledgement_id: &expected.acknowledgement_id,
-        presentation: None,
-        presentation_acknowledgement_id: None,
+        presentation: Some(&expected.presentation),
+        presentation_acknowledgement_id: Some(&expected.presentation_acknowledgement_id),
         source_snapshot_id: &expected.source_snapshot_id,
         source_snapshot_hash: &expected.source_snapshot_hash,
         task_context_hash: &expected.task_context_hash,
@@ -1248,6 +1303,12 @@ fn validate_evidence(
             "the exact Acceptance policy has not been acknowledged".to_string(),
         ));
     }
+    if !evidence.acceptance_policy.presentation_acknowledged {
+        return Err(AcceptanceServiceError::Conflict(
+            "the exact Chinese Acceptance policy presentation has not been acknowledged"
+                .to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -1300,6 +1361,8 @@ fn revalidate_in_transaction(
            JOIN source_of_truth_snapshots s ON s.id = r.source_snapshot_id
            JOIN loop_contracts c ON c.id = r.loop_contract_id
            JOIN project_policy_acknowledgements a ON a.project_id = t.project_id
+           JOIN project_policy_presentation_acknowledgements pa
+             ON pa.project_id = t.project_id
            WHERE r.id = ?1 AND r.task_id = ?2 AND t.project_id = ?3 AND t.demand_id = ?4
              AND r.status = ?5 AND t.status = ?6 AND d.status = ?7
              AND r.source_snapshot_id = ?8 AND r.source_snapshot_hash = ?9
@@ -1311,6 +1374,10 @@ fn revalidate_in_transaction(
              AND t.task_context_hash = ?10
              AND a.id = ?12 AND a.policy_id = ?13
              AND a.policy_version = ?14 AND a.policy_hash = ?15
+             AND pa.id = ?16 AND pa.policy_id = ?13
+             AND pa.policy_version = ?14 AND pa.policy_hash = ?15
+             AND pa.locale = ?17 AND pa.presentation_version = ?18
+             AND pa.presentation_hash = ?19
              AND NOT EXISTS (
                SELECT 1 FROM runs later WHERE later.task_id = r.task_id
                  AND (later.attempt > r.attempt OR
@@ -1333,6 +1400,10 @@ fn revalidate_in_transaction(
             expected.policy_id,
             expected.policy_version,
             expected.policy_hash,
+            expected.presentation_acknowledgement_id,
+            expected.presentation.locale,
+            expected.presentation.presentation_version,
+            expected.presentation.presentation_hash,
         ],
         |row| row.get::<_, bool>(0),
     )?;

@@ -14,7 +14,8 @@ use workbench_api::agent::fake::{
 use workbench_api::app::{build_router_with_state, AppState};
 use workbench_api::db::repositories::{
     DeliveryPlanRepository, DemandRepository, LoopContractRepository,
-    PolicyAcknowledgementRepository, ProjectRepository, SystemLoopPolicyRepository,
+    PolicyAcknowledgementRepository, PolicyPresentationAcknowledgementRepository,
+    ProjectRepository, SystemLoopPolicyRepository, SystemPolicyPresentationRepository,
 };
 use workbench_api::db::Database;
 use workbench_api::domain::discovery::{
@@ -24,6 +25,7 @@ use workbench_api::domain::discovery::{
 use workbench_api::domain::ids::{DiscoverySessionId, ProjectId};
 use workbench_api::orchestration::coordinator::LoopCoordinator;
 use workbench_api::orchestration::reviewer::{ReviewerResult, VerificationResult};
+use workbench_api::policies::presentation::bundled_presentation;
 use workbench_api::policies::{acceptance, demand_discovery};
 use workbench_api::services::contract_service::ContractService;
 use workbench_api::services::discovery_service::DiscoveryService;
@@ -43,7 +45,8 @@ pub(crate) struct AcceptanceFixture {
 
 impl AcceptanceFixture {
     pub(crate) fn new(acknowledge_acceptance: bool) -> Self {
-        Self::new_with_reviewer_summary(
+        Self::new_with_acceptance_gates(
+            acknowledge_acceptance,
             acknowledge_acceptance,
             "the change satisfies the confirmed contract",
         )
@@ -51,6 +54,18 @@ impl AcceptanceFixture {
 
     pub(crate) fn new_with_reviewer_summary(
         acknowledge_acceptance: bool,
+        reviewer_summary: &str,
+    ) -> Self {
+        Self::new_with_acceptance_gates(
+            acknowledge_acceptance,
+            acknowledge_acceptance,
+            reviewer_summary,
+        )
+    }
+
+    pub(crate) fn new_with_acceptance_gates(
+        acknowledge_acceptance_policy: bool,
+        acknowledge_acceptance_presentation: bool,
         reviewer_summary: &str,
     ) -> Self {
         let temp = tempfile::tempdir().unwrap();
@@ -72,6 +87,16 @@ impl AcceptanceFixture {
             .unwrap();
         PolicyAcknowledgementRepository::new(db.clone())
             .acknowledge(&project.id, &discovery_policy.reference())
+            .unwrap();
+        let discovery_presentation =
+            bundled_presentation("system.demand-discovery", "1.0.0", "zh-CN")
+                .unwrap()
+                .unwrap();
+        SystemPolicyPresentationRepository::new(db.clone())
+            .upsert(&discovery_presentation)
+            .unwrap();
+        PolicyPresentationAcknowledgementRepository::new(db.clone())
+            .acknowledge(&project.id, &discovery_presentation.reference)
             .unwrap();
         let demand = DemandRepository::new(db.clone())
             .create(&project.id, "Demand", "Build the accepted slice")
@@ -118,11 +143,25 @@ impl AcceptanceFixture {
         SystemLoopPolicyRepository::new(db.clone())
             .upsert(&acceptance_policy)
             .unwrap();
-        if acknowledge_acceptance {
+        if acknowledge_acceptance_policy {
             PolicyAcknowledgementRepository::new(db.clone())
                 .acknowledge(
                     &ProjectId::new(project.id.as_str()),
                     &acceptance_policy.reference(),
+                )
+                .unwrap();
+        }
+        let acceptance_presentation = bundled_presentation("system.acceptance", "1.0.0", "zh-CN")
+            .unwrap()
+            .unwrap();
+        SystemPolicyPresentationRepository::new(db.clone())
+            .upsert(&acceptance_presentation)
+            .unwrap();
+        if acknowledge_acceptance_presentation {
+            PolicyPresentationAcknowledgementRepository::new(db.clone())
+                .acknowledge(
+                    &ProjectId::new(project.id.as_str()),
+                    &acceptance_presentation.reference,
                 )
                 .unwrap();
         }

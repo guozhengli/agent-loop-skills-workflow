@@ -313,6 +313,8 @@ pub enum DbError {
     ExecutionSlotBusy,
     #[error("the required system loop policy has not been acknowledged")]
     PolicyNotAcknowledged,
+    #[error("the required Chinese policy presentation has not been acknowledged")]
+    PolicyPresentationNotAcknowledged,
     #[error("the task or contract is bound to stale execution context")]
     StaleContractBinding,
     #[error("the referenced records do not belong to the same workflow context")]
@@ -365,6 +367,10 @@ impl DbError {
 
     pub fn is_policy_not_acknowledged(&self) -> bool {
         matches!(self, Self::PolicyNotAcknowledged)
+    }
+
+    pub fn is_policy_presentation_not_acknowledged(&self) -> bool {
+        matches!(self, Self::PolicyPresentationNotAcknowledged)
     }
 
     pub fn is_stale_contract_binding(&self) -> bool {

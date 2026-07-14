@@ -29,6 +29,7 @@ impl DiscoverySessionRepository {
         project_id: &ProjectId,
         demand_id: &DemandId,
         policy: &PolicyReference,
+        presentation: &PolicyPresentationReference,
     ) -> Result<DiscoverySession, DbError> {
         let session = DiscoverySession {
             id: DiscoverySessionId::generate(),
@@ -38,7 +39,7 @@ impl DiscoverySessionRepository {
             policy_version: policy.version.clone(),
             policy_hash: policy.content_hash.clone(),
             acknowledgement_id: PolicyAcknowledgementId::new(""),
-            presentation: None,
+            presentation: Some(presentation.clone()),
             presentation_acknowledgement_id: None,
             status: DiscoverySessionStatus::Created,
             resume_status: None,
@@ -86,12 +87,32 @@ impl DiscoverySessionRepository {
                 )
                 .optional()?
                 .ok_or(DbError::PolicyNotAcknowledged)?;
+            let presentation_acknowledgement_id = transaction
+                .query_row(
+                    "SELECT id FROM project_policy_presentation_acknowledgements
+                     WHERE project_id = ?1 AND policy_id = ?2 AND policy_version = ?3
+                       AND policy_hash = ?4 AND locale = ?5
+                       AND presentation_version = ?6 AND presentation_hash = ?7",
+                    params![
+                        project_id.as_str(),
+                        presentation.policy_id,
+                        presentation.policy_version,
+                        presentation.policy_hash,
+                        presentation.locale,
+                        presentation.presentation_version,
+                        presentation.presentation_hash,
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .ok_or(DbError::PolicyPresentationNotAcknowledged)?;
 
             transaction.execute(
                 "INSERT INTO discovery_sessions
                  (id, project_id, demand_id, policy_id, policy_version, policy_hash,
-                  acknowledgement_id, status, no_progress_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'created', 0)",
+                  acknowledgement_id, presentation_locale, presentation_version,
+                  presentation_hash, presentation_acknowledgement_id, status, no_progress_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'created', 0)",
                 params![
                     session.id.as_str(),
                     session.project_id.as_str(),
@@ -99,7 +120,11 @@ impl DiscoverySessionRepository {
                     session.policy_id,
                     session.policy_version,
                     session.policy_hash,
-                    acknowledgement_id
+                    acknowledgement_id,
+                    presentation.locale,
+                    presentation.presentation_version,
+                    presentation.presentation_hash,
+                    presentation_acknowledgement_id,
                 ],
             )?;
 
@@ -142,11 +167,14 @@ impl DiscoverySessionRepository {
                 params![demand_id.as_str()],
             )?;
             transaction.commit()?;
-            Ok(acknowledgement_id)
+            Ok((acknowledgement_id, presentation_acknowledgement_id))
         })?;
 
         Ok(DiscoverySession {
-            acknowledgement_id: PolicyAcknowledgementId::new(acknowledgement_id),
+            acknowledgement_id: PolicyAcknowledgementId::new(acknowledgement_id.0),
+            presentation_acknowledgement_id: Some(PolicyPresentationAcknowledgementId::new(
+                acknowledgement_id.1,
+            )),
             ..session
         })
     }

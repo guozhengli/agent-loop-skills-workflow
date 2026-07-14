@@ -13,6 +13,8 @@ async fn accepted_decision_records_projection_candidate_and_transition() {
 
     assert_eq!(response.status, StatusCode::OK, "{}", response.body);
     assert_eq!(response.body["decision"], "accepted");
+    assert_eq!(response.body["presentation"]["locale"], "zh-CN");
+    assert!(response.body["presentation_acknowledgement_id"].is_string());
     assert!(response.body["knowledge_candidate_id"].is_string());
     assert_eq!(fixture.status("demands"), "accepted");
     assert_eq!(fixture.status("internal_tasks"), "passed");
@@ -27,6 +29,15 @@ async fn accepted_decision_records_projection_candidate_and_transition() {
         .join(&fixture.demand_id)
         .join(format!("{acceptance_id}.md"))
         .is_file());
+    let acceptance_path: String = fixture
+        .connection()
+        .query_row("SELECT record_path FROM acceptance_records", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let acceptance = std::fs::read_to_string(fixture.project_root.join(acceptance_path)).unwrap();
+    assert!(acceptance.contains("Presentation locale: `zh-CN`"));
+    assert!(acceptance.contains("Presentation acknowledgement id:"));
     let candidate_path: String = fixture
         .connection()
         .query_row(
@@ -102,6 +113,20 @@ async fn change_requested_preserves_run_and_evidence_but_changes_task_and_demand
 #[tokio::test]
 async fn acceptance_requires_exact_policy_acknowledgement() {
     let fixture = AcceptanceFixture::new(false);
+
+    let response = fixture.post(json!({"decision": "accepted"})).await;
+
+    assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.body);
+    assert_eq!(fixture.count("acceptance_records"), 0);
+}
+
+#[tokio::test]
+async fn acceptance_requires_exact_chinese_presentation_acknowledgement() {
+    let fixture = AcceptanceFixture::new_with_acceptance_gates(
+        true,
+        false,
+        "the change satisfies the confirmed contract",
+    );
 
     let response = fixture.post(json!({"decision": "accepted"})).await;
 

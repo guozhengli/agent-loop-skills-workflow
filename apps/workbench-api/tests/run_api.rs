@@ -19,7 +19,8 @@ use workbench_api::agent::task_context::{IterationContext, ReviewContext, Verifi
 use workbench_api::app::{build_router_with_state, AppState};
 use workbench_api::db::repositories::{
     DeliveryPlanRepository, DemandRepository, LoopContractRepository,
-    PolicyAcknowledgementRepository, ProjectRepository,
+    PolicyAcknowledgementRepository, PolicyPresentationAcknowledgementRepository,
+    ProjectRepository, SystemPolicyPresentationRepository,
 };
 use workbench_api::db::Database;
 use workbench_api::domain::discovery::{
@@ -35,6 +36,7 @@ use workbench_api::orchestration::runtime::{
     TaskRuntimeFactory,
 };
 use workbench_api::policies::demand_discovery::bundled_policy;
+use workbench_api::policies::presentation::bundled_presentation;
 use workbench_api::services::contract_service::ContractService;
 use workbench_api::services::discovery_service::DiscoveryService;
 
@@ -908,6 +910,15 @@ impl RunApiFixture {
         let project = projects.create("Demo", &project_root).unwrap();
         acknowledgements
             .acknowledge(&project.id, &policy.reference())
+            .unwrap();
+        let presentation = bundled_presentation("system.demand-discovery", "1.0.0", "zh-CN")
+            .unwrap()
+            .unwrap();
+        SystemPolicyPresentationRepository::new(db.clone())
+            .upsert(&presentation)
+            .unwrap();
+        PolicyPresentationAcknowledgementRepository::new(db.clone())
+            .acknowledge(&project.id, &presentation.reference)
             .unwrap();
         let demand = demands
             .create(&project.id, "Demand", "Build a bounded task loop")
