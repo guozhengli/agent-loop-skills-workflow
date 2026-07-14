@@ -1079,7 +1079,7 @@ git commit -m "feat: add typed change intake client"
 - Modify: `apps/workbench-web/src/styles/app.css`
 - Modify: `apps/workbench-web/src/styles/tokens.css`
 
-- [ ] **Step 1: Write failing component tests**
+- [x] **Step 1: Write failing component tests**
 
 Test:
 
@@ -1094,22 +1094,22 @@ Test:
 - immutable record view cannot edit;
 - no component renders a topbar or project sidebar.
 
-- [ ] **Step 2: Run tests and verify RED**
+- [x] **Step 2: Run tests and verify RED**
 
 ```bash
 cd apps/workbench-web
 npm test -- src/features/change-intake/ChangeIntakeWorkspace.test.tsx
 ```
 
-- [ ] **Step 3: Build focused components and hook**
+- [x] **Step 3: Build focused components and hook**
 
 `useChangeIntake` owns request sequencing/abort and ignores responses for a no-longer-selected demand. Components receive typed state and callbacks only.
 
-- [ ] **Step 4: Match the original Workbench visual language**
+- [x] **Step 4: Match the original Workbench visual language**
 
 Use existing tokens, 6-7px radii, compact typography, border-led grouping, Lucide icons and the original prototype density. The newer Change Intake HTML contributes only center-detail content order.
 
-- [ ] **Step 5: Run tests/typecheck and commit**
+- [x] **Step 5: Run tests/typecheck and commit**
 
 ```bash
 cd apps/workbench-web
