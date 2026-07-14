@@ -100,6 +100,152 @@ impl Database {
         ))?;
         transaction.commit()?;
 
+        connection.execute_batch(include_str!("../../migrations/0005_change_intake.sql"))?;
+        let needs_delivery_plan_rebuild =
+            !column_exists(&connection, "delivery_plans", "origin_kind")?;
+        if needs_delivery_plan_rebuild {
+            connection.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        }
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        add_column_if_missing(
+            &transaction,
+            "discovery_sessions",
+            "presentation_locale",
+            "TEXT",
+        )?;
+        add_column_if_missing(
+            &transaction,
+            "discovery_sessions",
+            "presentation_version",
+            "TEXT",
+        )?;
+        add_column_if_missing(
+            &transaction,
+            "discovery_sessions",
+            "presentation_hash",
+            "TEXT",
+        )?;
+        add_column_if_missing(
+            &transaction,
+            "discovery_sessions",
+            "presentation_acknowledgement_id",
+            "TEXT REFERENCES project_policy_presentation_acknowledgements(id) ON DELETE RESTRICT",
+        )?;
+        add_column_if_missing(
+            &transaction,
+            "discovery_sessions",
+            "origin_change_intake_id",
+            "TEXT REFERENCES change_intake_sessions(id) ON DELETE RESTRICT",
+        )?;
+        for column in [
+            "presentation_locale",
+            "presentation_version",
+            "presentation_hash",
+        ] {
+            add_column_if_missing(&transaction, "acceptance_records", column, "TEXT")?;
+        }
+        add_column_if_missing(
+            &transaction,
+            "acceptance_records",
+            "presentation_acknowledgement_id",
+            "TEXT REFERENCES project_policy_presentation_acknowledgements(id) ON DELETE RESTRICT",
+        )?;
+        add_column_if_missing(
+            &transaction,
+            "internal_tasks",
+            "replaces_task_id",
+            "TEXT REFERENCES internal_tasks(id) ON DELETE RESTRICT",
+        )?;
+        add_column_if_missing(
+            &transaction,
+            "internal_tasks",
+            "origin_change_intake_id",
+            "TEXT REFERENCES change_intake_sessions(id) ON DELETE RESTRICT",
+        )?;
+        add_column_if_missing(
+            &transaction,
+            "user_stories",
+            "replaces_story_id",
+            "TEXT REFERENCES user_stories(id) ON DELETE RESTRICT",
+        )?;
+        add_column_if_missing(
+            &transaction,
+            "user_stories",
+            "origin_change_intake_id",
+            "TEXT REFERENCES change_intake_sessions(id) ON DELETE RESTRICT",
+        )?;
+        add_column_if_missing(
+            &transaction,
+            "loop_contracts",
+            "replaces_contract_id",
+            "TEXT REFERENCES loop_contracts(id) ON DELETE RESTRICT",
+        )?;
+        add_column_if_missing(
+            &transaction,
+            "loop_contracts",
+            "origin_change_intake_id",
+            "TEXT REFERENCES change_intake_sessions(id) ON DELETE RESTRICT",
+        )?;
+        add_column_if_missing(
+            &transaction,
+            "demands",
+            "origin_change_intake_id",
+            "TEXT REFERENCES change_intake_sessions(id) ON DELETE RESTRICT",
+        )?;
+        add_column_if_missing(
+            &transaction,
+            "demands",
+            "parent_demand_id",
+            "TEXT REFERENCES demands(id) ON DELETE RESTRICT",
+        )?;
+        if needs_delivery_plan_rebuild {
+            transaction.execute_batch(
+                "CREATE TABLE delivery_plans_new (
+                   id TEXT PRIMARY KEY,
+                   session_id TEXT UNIQUE REFERENCES discovery_sessions(id) ON DELETE CASCADE,
+                   demand_id TEXT NOT NULL REFERENCES demands(id) ON DELETE CASCADE,
+                   source_snapshot_id TEXT NOT NULL
+                     REFERENCES source_of_truth_snapshots(id) ON DELETE RESTRICT,
+                   content_hash TEXT NOT NULL,
+                   status TEXT NOT NULL DEFAULT 'draft',
+                   origin_kind TEXT NOT NULL DEFAULT 'discovery' CHECK (
+                     origin_kind IN ('discovery', 'change_intake_replacement')
+                   ),
+                   origin_change_intake_id TEXT
+                     REFERENCES change_intake_sessions(id) ON DELETE RESTRICT,
+                   replaces_delivery_plan_id TEXT
+                     REFERENCES delivery_plans_new(id) ON DELETE RESTRICT,
+                   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                   CHECK (
+                     (origin_kind = 'discovery' AND session_id IS NOT NULL
+                       AND origin_change_intake_id IS NULL)
+                     OR
+                     (origin_kind = 'change_intake_replacement' AND session_id IS NULL
+                       AND origin_change_intake_id IS NOT NULL)
+                   )
+                 );
+                 INSERT INTO delivery_plans_new
+                   (id, session_id, demand_id, source_snapshot_id, content_hash, status,
+                    origin_kind, created_at)
+                 SELECT id, session_id, demand_id, source_snapshot_id, content_hash, status,
+                        'discovery', created_at
+                 FROM delivery_plans;
+                 DROP TABLE delivery_plans;
+                 ALTER TABLE delivery_plans_new RENAME TO delivery_plans;",
+            )?;
+        }
+        transaction.commit()?;
+        if needs_delivery_plan_rebuild {
+            connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        }
+        let foreign_key_errors: i64 =
+            connection.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })?;
+        if foreign_key_errors != 0 {
+            return Err(DbError::ForeignKeyCheckFailed(foreign_key_errors));
+        }
+
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
@@ -114,6 +260,31 @@ impl Database {
     }
 }
 
+fn column_exists(connection: &Connection, table: &str, column: &str) -> Result<bool, DbError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM pragma_table_info(?1)
+           WHERE name = ?2
+         )",
+        (table, column),
+        |row| row.get(0),
+    )?)
+}
+
+fn add_column_if_missing(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), DbError> {
+    if !column_exists(connection, table, column)? {
+        connection.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+        ))?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error("database error: {0}")]
@@ -124,6 +295,8 @@ pub enum DbError {
     LockPoisoned,
     #[error("database file system error: {0}")]
     FileSystem(#[from] std::io::Error),
+    #[error("database foreign key check failed with {0} violation(s)")]
+    ForeignKeyCheckFailed(i64),
     #[error("loop contract must be confirmed before creating a run")]
     ContractNotConfirmed,
     #[error("loop contract is missing required execution fields")]
