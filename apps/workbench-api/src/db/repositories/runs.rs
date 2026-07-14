@@ -345,6 +345,20 @@ fn ensure_execution_slot(
     transaction: &Transaction<'_>,
     binding: &ExecutionBinding,
 ) -> Result<(), DbError> {
+    let active_change_intake = transaction.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM change_intake_sessions
+           WHERE demand_id = ?1 AND status IN (
+             'created', 'clarifying', 'assessing', 'awaiting_route_confirmation',
+             'materializing', 'materialization_failed', 'blocked', 'paused'
+           )
+         )",
+        params![binding.task_demand_id],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if active_change_intake {
+        return Err(DbError::ActiveChangeIntakeExists);
+    }
     let active_project_run = transaction
         .query_row(
             "SELECT r.id FROM runs r

@@ -149,7 +149,7 @@ impl TaskGuard {
         if !confirmed_execution_authority_matches(&project.root_path, &bundle)? {
             return Err(TaskGuardError::StaleBinding);
         }
-        let (executing_demand, open_decisions, other_active_runs) =
+        let (executing_demand, open_decisions, other_active_runs, active_change_intakes) =
             self.db.with_connection(|connection| {
                 let executing_demand = connection
                     .query_row(
@@ -175,8 +175,25 @@ impl TaskGuard {
                     params![task.project_id.as_str(), run_id.map(RunId::as_str)],
                     |row| row.get::<_, i64>(0),
                 )?;
-                Ok((executing_demand, open_decisions, other_active_runs))
+                let active_change_intakes = connection.query_row(
+                    "SELECT COUNT(*) FROM change_intake_sessions
+                     WHERE demand_id = ?1 AND status IN (
+                       'created', 'clarifying', 'assessing', 'awaiting_route_confirmation',
+                       'materializing', 'materialization_failed', 'blocked', 'paused'
+                     )",
+                    params![task.demand_id.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                Ok((
+                    executing_demand,
+                    open_decisions,
+                    other_active_runs,
+                    active_change_intakes,
+                ))
             })?;
+        if run_id.is_none() && active_change_intakes > 0 {
+            return Err(TaskGuardError::ActiveChangeIntake);
+        }
         if open_decisions > 0 {
             return Err(TaskGuardError::BlockingDecision);
         }
@@ -534,6 +551,8 @@ pub enum TaskGuardError {
     ExecutionSlotUnavailable,
     #[error("the project already has another active run")]
     ActiveRunExists,
+    #[error("an active Change Intake locks task runs for this demand")]
+    ActiveChangeIntake,
     #[error("the task has an unresolved blocking decision")]
     BlockingDecision,
     #[error("the task status does not allow a new execution iteration")]

@@ -309,6 +309,8 @@ pub enum DbError {
     ExecutingDemandExists,
     #[error("another task run is already active for this project")]
     ActiveRunExists,
+    #[error("an active Change Intake locks task runs for this demand")]
+    ActiveChangeIntakeExists,
     #[error("the local execution slot stayed busy for the full wait window; retry the operation")]
     ExecutionSlotBusy,
     #[error("the required system loop policy has not been acknowledged")]

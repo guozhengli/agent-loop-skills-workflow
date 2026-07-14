@@ -223,6 +223,7 @@ fn map_db_error(error: DbError) -> AppError {
     match error {
         DbError::NotFound => AppError::NotFound,
         DbError::ActiveRunExists
+        | DbError::ActiveChangeIntakeExists
         | DbError::ExecutingDemandExists
         | DbError::ExecutionSlotBusy
         | DbError::ContractNotConfirmed

@@ -405,6 +405,50 @@ fn create_delegates_to_atomic_execution_preparation() {
 }
 
 #[test]
+fn prepare_execution_rejects_an_active_change_intake_in_the_same_transaction() {
+    let fixture = CoordinatorFixture::new();
+    seed_active_change_intake(&fixture.database_path, fixture.task_id.as_str());
+
+    let error = fixture
+        .runs
+        .prepare_execution(&fixture.task_id, "fake")
+        .unwrap_err();
+
+    assert!(
+        error.to_string().contains("active Change Intake"),
+        "{error}"
+    );
+    let connection = rusqlite::Connection::open(&fixture.database_path).unwrap();
+    let run_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM runs
+             WHERE status IN ('queued', 'preparing', 'running', 'verifying', 'reviewing')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(run_count, 0);
+    assert_eq!(
+        fixture
+            .tasks
+            .find(&fixture.task_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        TaskStatus::Ready
+    );
+    assert_eq!(
+        fixture
+            .demands
+            .find(&fixture.demand_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        DemandStatus::Planned
+    );
+}
+
+#[test]
 fn concurrent_prepare_execution_returns_a_domain_conflict_instead_of_database_busy() {
     let fixture = CoordinatorFixture::new();
     let first = RunRepository::new(Database::open(&fixture.database_path).unwrap());
@@ -752,6 +796,68 @@ fn cancellation_requested_at(path: &std::path::Path, run_id: &RunId) -> Option<S
             |row| row.get(0),
         )
         .unwrap()
+}
+
+fn seed_active_change_intake(database_path: &std::path::Path, task_id: &str) {
+    let connection = rusqlite::Connection::open(database_path).unwrap();
+    connection
+        .execute(
+            "INSERT INTO runs
+             (id, task_id, loop_contract_id, source_snapshot_id, source_snapshot_hash,
+              task_context_hash, adapter_kind, status, attempt)
+             SELECT 'run_fixture', t.id, t.loop_contract_id, t.source_snapshot_id,
+                    c.source_snapshot_hash, t.task_context_hash, 'fake', 'failed', 99
+             FROM internal_tasks t JOIN loop_contracts c ON c.id = t.loop_contract_id
+             WHERE t.id = ?1",
+            [task_id],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO acceptance_records
+             (id, project_id, demand_id, task_id, run_id, policy_id, policy_version,
+              policy_hash, policy_acknowledgement_id, presentation_locale,
+              presentation_version, presentation_hash, presentation_acknowledgement_id,
+              decision, reason, source_snapshot_id, source_snapshot_hash, task_context_hash,
+              loop_contract_id, loop_contract_hash, evidence_manifest_hash,
+              change_summary_hash, reviewer_result_hash, record_path, record_hash)
+             SELECT 'acceptance_fixture', t.project_id, t.demand_id, t.id, 'run_fixture',
+                    pa.policy_id, pa.policy_version, pa.policy_hash, pa.id,
+                    ppa.locale, ppa.presentation_version, ppa.presentation_hash, ppa.id,
+                    'change_requested', 'fixture', t.source_snapshot_id,
+                    c.source_snapshot_hash, t.task_context_hash, t.loop_contract_id,
+                    'contract_hash', 'manifest_hash', 'change_hash', 'reviewer_hash',
+                    '.ai-dev/acceptance/fixture.md', 'record_hash'
+             FROM internal_tasks t
+             JOIN loop_contracts c ON c.id = t.loop_contract_id
+             JOIN project_policy_acknowledgements pa ON pa.project_id = t.project_id
+             JOIN project_policy_presentation_acknowledgements ppa
+               ON ppa.project_id = t.project_id AND ppa.policy_id = pa.policy_id
+              AND ppa.policy_version = pa.policy_version AND ppa.policy_hash = pa.policy_hash
+             WHERE t.id = ?1 LIMIT 1",
+            [task_id],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO change_intake_sessions
+             (id, project_id, demand_id, acceptance_id, run_id, task_id, loop_contract_id,
+              source_snapshot_id, policy_id, policy_version, policy_hash,
+              policy_acknowledgement_id, presentation_locale, presentation_version,
+              presentation_hash, presentation_acknowledgement_id, status, stage, context_hash,
+              draft_path)
+             SELECT 'change_intake_active', t.project_id, t.demand_id, a.id,
+                    a.run_id, t.id, t.loop_contract_id, t.source_snapshot_id,
+                    a.policy_id, a.policy_version, a.policy_hash, a.policy_acknowledgement_id,
+                    a.presentation_locale, a.presentation_version, a.presentation_hash,
+                    a.presentation_acknowledgement_id,
+                    'created', 'load_context', 'context_hash',
+                    '.ai-dev/change-intake/demand_fixture/change_intake_active/draft.md'
+             FROM internal_tasks t JOIN acceptance_records a ON a.task_id = t.id
+             WHERE t.id = ?1",
+            [task_id],
+        )
+        .unwrap();
 }
 
 fn complete_discovery(service: &DiscoveryService, session_id: &DiscoverySessionId) {

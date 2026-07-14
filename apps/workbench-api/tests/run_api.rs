@@ -91,9 +91,69 @@ async fn unavailable_capabilities_return_conflict_before_run_creation() {
     assert_eq!(response.body["details"]["checker_available"], false);
     let run_count: i64 = fixture
         .connection()
-        .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM runs
+             WHERE status IN ('queued', 'preparing', 'running', 'verifying', 'reviewing')",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(run_count, 0);
+}
+
+#[tokio::test]
+async fn active_change_intake_locks_run_start_before_creation() {
+    let fixture = RunApiFixture::new(Arc::new(SuccessfulFactory));
+    seed_active_change_intake(&fixture.database_path, &fixture.task_id);
+
+    let response = fixture
+        .request(
+            Method::POST,
+            &format!("/api/tasks/{}/runs", fixture.task_id),
+            true,
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.body);
+    assert!(response.body["error"]
+        .as_str()
+        .unwrap()
+        .contains("active Change Intake"));
+    let run_count: i64 = fixture
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM runs
+             WHERE status IN ('queued', 'preparing', 'running', 'verifying', 'reviewing')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(run_count, 0);
+}
+
+#[tokio::test]
+async fn terminal_change_intake_history_does_not_lock_a_ready_task() {
+    let fixture = RunApiFixture::new(Arc::new(SuccessfulFactory));
+    seed_active_change_intake(&fixture.database_path, &fixture.task_id);
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_sessions SET status = 'cancelled'
+             WHERE id = 'change_intake_active'",
+            [],
+        )
+        .unwrap();
+
+    let response = fixture
+        .request(
+            Method::POST,
+            &format!("/api/tasks/{}/runs", fixture.task_id),
+            true,
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.body);
+    assert_eq!(response.body["status"], "preparing");
 }
 
 #[tokio::test]
@@ -1027,6 +1087,68 @@ impl RunApiFixture {
 struct ApiResponse {
     status: StatusCode,
     body: Value,
+}
+
+fn seed_active_change_intake(database_path: &std::path::Path, task_id: &str) {
+    let connection = rusqlite::Connection::open(database_path).unwrap();
+    connection
+        .execute(
+            "INSERT INTO runs
+             (id, task_id, loop_contract_id, source_snapshot_id, source_snapshot_hash,
+              task_context_hash, adapter_kind, status, attempt)
+             SELECT 'run_fixture', t.id, t.loop_contract_id, t.source_snapshot_id,
+                    c.source_snapshot_hash, t.task_context_hash, 'fake', 'failed', 99
+             FROM internal_tasks t JOIN loop_contracts c ON c.id = t.loop_contract_id
+             WHERE t.id = ?1",
+            [task_id],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO acceptance_records
+             (id, project_id, demand_id, task_id, run_id, policy_id, policy_version,
+              policy_hash, policy_acknowledgement_id, presentation_locale,
+              presentation_version, presentation_hash, presentation_acknowledgement_id,
+              decision, reason, source_snapshot_id, source_snapshot_hash, task_context_hash,
+              loop_contract_id, loop_contract_hash, evidence_manifest_hash,
+              change_summary_hash, reviewer_result_hash, record_path, record_hash)
+             SELECT 'acceptance_fixture', t.project_id, t.demand_id, t.id, 'run_fixture',
+                    pa.policy_id, pa.policy_version, pa.policy_hash, pa.id,
+                    ppa.locale, ppa.presentation_version, ppa.presentation_hash, ppa.id,
+                    'change_requested', 'fixture', t.source_snapshot_id,
+                    c.source_snapshot_hash, t.task_context_hash, t.loop_contract_id,
+                    'contract_hash', 'manifest_hash', 'change_hash', 'reviewer_hash',
+                    '.ai-dev/acceptance/fixture.md', 'record_hash'
+             FROM internal_tasks t
+             JOIN loop_contracts c ON c.id = t.loop_contract_id
+             JOIN project_policy_acknowledgements pa ON pa.project_id = t.project_id
+             JOIN project_policy_presentation_acknowledgements ppa
+               ON ppa.project_id = t.project_id AND ppa.policy_id = pa.policy_id
+              AND ppa.policy_version = pa.policy_version AND ppa.policy_hash = pa.policy_hash
+             WHERE t.id = ?1 LIMIT 1",
+            [task_id],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO change_intake_sessions
+             (id, project_id, demand_id, acceptance_id, run_id, task_id, loop_contract_id,
+              source_snapshot_id, policy_id, policy_version, policy_hash,
+              policy_acknowledgement_id, presentation_locale, presentation_version,
+              presentation_hash, presentation_acknowledgement_id, status, stage, context_hash,
+              draft_path)
+             SELECT 'change_intake_active', t.project_id, t.demand_id, a.id,
+                    a.run_id, t.id, t.loop_contract_id, t.source_snapshot_id,
+                    a.policy_id, a.policy_version, a.policy_hash, a.policy_acknowledgement_id,
+                    a.presentation_locale, a.presentation_version, a.presentation_hash,
+                    a.presentation_acknowledgement_id,
+                    'created', 'load_context', 'context_hash',
+                    '.ai-dev/change-intake/demand_fixture/change_intake_active/draft.md'
+             FROM internal_tasks t JOIN acceptance_records a ON a.task_id = t.id
+             WHERE t.id = ?1",
+            [task_id],
+        )
+        .unwrap();
 }
 
 fn complete_discovery(service: &DiscoveryService, session_id: &DiscoverySessionId) {
