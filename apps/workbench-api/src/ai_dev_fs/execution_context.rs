@@ -100,7 +100,25 @@ fn immutable_execution_artifacts_match(
 }
 
 fn rendered_files(project_root: &Path, bundle: &ExecutionArtifactBundle) -> Vec<(PathBuf, String)> {
-    rendered_files_with_contract_status(project_root, bundle, ContractProjectionStatus::Draft)
+    rendered_draft_execution_files(bundle)
+        .into_iter()
+        .map(|(path, contents)| (project_root.join(path), contents))
+        .collect()
+}
+
+pub(crate) fn rendered_draft_execution_files(
+    bundle: &ExecutionArtifactBundle,
+) -> Vec<(PathBuf, String)> {
+    relative_rendered_files(bundle, ContractProjectionStatus::Draft)
+}
+
+pub(crate) fn rendered_confirmed_contract_file(
+    bundle: &ExecutionArtifactBundle,
+) -> (PathBuf, String) {
+    (
+        relative_contract_path(bundle),
+        render_contract(bundle, ContractProjectionStatus::Confirmed),
+    )
 }
 
 fn rendered_files_with_contract_status(
@@ -108,9 +126,17 @@ fn rendered_files_with_contract_status(
     bundle: &ExecutionArtifactBundle,
     contract_status: ContractProjectionStatus,
 ) -> Vec<(PathBuf, String)> {
-    let task_dir = project_root
-        .join(".ai-dev/tasks")
-        .join(bundle.task_id.as_str());
+    relative_rendered_files(bundle, contract_status)
+        .into_iter()
+        .map(|(path, contents)| (project_root.join(path), contents))
+        .collect()
+}
+
+fn relative_rendered_files(
+    bundle: &ExecutionArtifactBundle,
+    contract_status: ContractProjectionStatus,
+) -> Vec<(PathBuf, String)> {
+    let task_dir = PathBuf::from(".ai-dev/tasks").join(bundle.task_id.as_str());
     vec![
         (task_dir.join("task.md"), render_task(bundle)),
         (
@@ -119,44 +145,46 @@ fn rendered_files_with_contract_status(
         ),
         (
             task_dir.join("progress.md"),
-            "# Progress\n\n## Status\n\nNot started. Execution requires a separately confirmed Task Loop Contract.\n"
+            "# 进度\n\n## 状态\n\n尚未开始。只有用户单独确认任务循环合同后才允许执行。\n"
                 .to_string(),
         ),
         (
             task_dir.join("findings.md"),
-            "# Findings\n\nNo findings recorded.\n".to_string(),
+            "# 发现\n\n尚未记录发现。\n".to_string(),
         ),
         (
             task_dir.join("decisions.md"),
-            "# Decisions\n\nNo task decisions recorded.\n".to_string(),
+            "# 决策\n\n尚未记录任务决策。\n".to_string(),
         ),
         (
-            contract_path(project_root, bundle),
+            relative_contract_path(bundle),
             render_contract(bundle, contract_status),
         ),
     ]
 }
 
 fn contract_path(project_root: &Path, bundle: &ExecutionArtifactBundle) -> PathBuf {
-    project_root
-        .join(".ai-dev/loop-contracts")
-        .join(format!("{}.md", bundle.contract_id.as_str()))
+    project_root.join(relative_contract_path(bundle))
+}
+
+fn relative_contract_path(bundle: &ExecutionArtifactBundle) -> PathBuf {
+    PathBuf::from(".ai-dev/loop-contracts").join(format!("{}.md", bundle.contract_id.as_str()))
 }
 
 fn render_task(bundle: &ExecutionArtifactBundle) -> String {
     format!(
-        "# Task\n\n## Identity\n\n- Task id: `{}`\n- Contract id: `{}`\n\n## Title\n\n{}\n\n## Body\n\n{}\n\n## Acceptance Criteria\n\n{}\n",
+        "# 任务\n\n## 标识\n\n- 任务 ID：`{}`\n- 合同 ID：`{}`\n\n## 标题\n\n{}\n\n## 内容\n\n{}\n\n## 验收标准\n\n{}\n",
         bundle.task_id,
         bundle.contract_id,
         bundle.task_title,
         bundle.task_body,
-        bullets(&bundle.acceptance_criteria)
+        display_bullets(&bundle.acceptance_criteria)
     )
 }
 
 fn render_task_context(bundle: &ExecutionArtifactBundle) -> String {
     format!(
-        "# Task Context\n\n## Source of Truth Binding\n\n- Snapshot id: `{}`\n- Snapshot hash: `{}`\n- Task-context hash: `{}`\n\n## Execution Gate\n\nNo automated execution until the linked Task Loop Contract is separately confirmed by the user.\n",
+        "# 任务上下文\n\n## Source of Truth 绑定\n\n- 快照 ID：`{}`\n- 快照 hash：`{}`\n- 任务上下文 hash：`{}`\n\n## 执行门禁\n\n关联的任务循环合同由用户单独确认前，不允许自动执行。\n",
         bundle.source_snapshot_id, bundle.source_snapshot_hash, bundle.task_context_hash
     )
 }
@@ -164,35 +192,33 @@ fn render_task_context(bundle: &ExecutionArtifactBundle) -> String {
 fn render_contract(bundle: &ExecutionArtifactBundle, status: ContractProjectionStatus) -> String {
     let contract = &bundle.contract;
     let confirmation_gate = match status {
-        ContractProjectionStatus::Draft => {
-            "This draft grants no execution authority until the user separately confirms it after Discovery completes."
-        }
+        ContractProjectionStatus::Draft => "这是合同草稿。在用户单独确认前，不授予任何执行权限。",
         ContractProjectionStatus::Confirmed => {
-            "User confirmation recorded. Execution authority remains conditional on current Source of Truth and task-context bindings."
+            "已记录用户确认。执行权限仍以当前 Source of Truth 和任务上下文绑定有效为前提。"
         }
     };
     format!(
-        "# Task Loop Contract\n\n## Identity\n\n- Contract id: `{}`\n- Task id: `{}`\n- Status: `{}`\n- Loop type: `{}`\n\n## Goal\n\n{}\n\n## Inputs\n\n{}\n\n## Allowed Actions\n\n{}\n\n## Forbidden Actions\n\n{}\n\n## Success Criteria\n\n{}\n\n## Stop Conditions\n\n{}\n\n## Violation Conditions\n\n{}\n\n## Retry Policy\n\n```json\n{}\n```\n\n## Human Decision Points\n\n{}\n\n## Verification Commands\n\n{}\n\n## Evidence Required\n\n{}\n\n## Downstream Effects\n\n{}\n\n## Decision Boundary\n\n- Allows execution after user confirmation: `{}`\n\n### Autonomous Decisions\n\n{}\n\n### Requires Human\n\n{}\n\n### Always Forbidden\n\n{}\n\n## Source of Truth Binding\n\n- Snapshot id: `{}`\n- Snapshot hash: `{}`\n- Task-context hash: `{}`\n\n## Execution Budgets\n\n- Max attempts: {}\n- Max wall-clock seconds: {}\n- No-progress attempts: {}\n- Command timeout seconds: {}\n- Max output bytes: {}\n- Max agent turns: {}\n\n## Confirmation Gate\n\n{}\n",
+        "# 任务循环合同\n\n## 标识\n\n- 合同 ID：`{}`\n- 任务 ID：`{}`\n- 状态：`{}`\n- 循环类型：`{}`\n\n## 目标\n\n{}\n\n## 输入\n\n{}\n\n## 允许的操作\n\n{}\n\n## 禁止的操作\n\n{}\n\n## 成功标准\n\n{}\n\n## 停止条件\n\n{}\n\n## 违规条件\n\n{}\n\n## 重试策略\n\n```json\n{}\n```\n\n## 需要用户决策的情况\n\n{}\n\n## 验证命令\n\n{}\n\n## 所需证据\n\n{}\n\n## 下游影响\n\n{}\n\n## 决策边界\n\n- 用户确认后允许执行：`{}`\n\n### 可自主决策\n\n{}\n\n### 必须询问用户\n\n{}\n\n### 始终禁止\n\n{}\n\n## Source of Truth 绑定\n\n- 快照 ID：`{}`\n- 快照 hash：`{}`\n- 任务上下文 hash：`{}`\n\n## 执行预算\n\n- 最大尝试次数：{}\n- 最大运行秒数：{}\n- 无进展尝试次数：{}\n- 命令超时秒数：{}\n- 最大输出字节数：{}\n- 最大 Agent 轮数：{}\n\n## 确认门禁\n\n{}\n",
         bundle.contract_id,
         bundle.task_id,
         status.as_str(),
         contract.loop_type,
         contract.goal,
-        bullets(&contract.inputs),
-        bullets(&contract.allowed_actions),
-        bullets(&contract.forbidden_actions),
-        bullets(&contract.success_criteria),
-        bullets(&contract.stop_conditions),
-        bullets(&contract.violation_conditions),
+        display_bullets(&contract.inputs),
+        display_bullets(&contract.allowed_actions),
+        display_bullets(&contract.forbidden_actions),
+        display_bullets(&contract.success_criteria),
+        display_bullets(&contract.stop_conditions),
+        display_bullets(&contract.violation_conditions),
         serde_json::to_string_pretty(&contract.retry_policy).unwrap_or_else(|_| "{}".to_string()),
-        bullets(&contract.human_decision_points),
-        bullets(&contract.verification_commands),
-        bullets(&contract.evidence_required),
-        bullets(&contract.downstream_effects),
+        display_bullets(&contract.human_decision_points),
+        display_bullets(&contract.verification_commands),
+        display_bullets(&contract.evidence_required),
+        display_bullets(&contract.downstream_effects),
         contract.decision_boundary.allows_execution,
-        bullets(&contract.decision_boundary.autonomous_decisions),
-        bullets(&contract.decision_boundary.requires_human),
-        bullets(&contract.decision_boundary.forbidden_actions),
+        display_bullets(&contract.decision_boundary.autonomous_decisions),
+        display_bullets(&contract.decision_boundary.requires_human),
+        display_bullets(&contract.decision_boundary.forbidden_actions),
         bundle.source_snapshot_id,
         bundle.source_snapshot_hash,
         bundle.task_context_hash,
@@ -221,10 +247,83 @@ impl ContractProjectionStatus {
     }
 }
 
-fn bullets(items: &[String]) -> String {
+fn display_bullets(items: &[String]) -> String {
     items
         .iter()
-        .map(|item| format!("- {item}"))
+        .map(|item| format!("- {}", display_text(item)))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn display_text(value: &str) -> &str {
+    match value {
+        "Frozen Source of Truth snapshot and content hash" => {
+            "已冻结的 Source of Truth 快照及内容 hash"
+        }
+        "Task context and acceptance criteria" => "任务上下文与验收标准",
+        "Authorized project files inside the task boundary" => "任务边界内获授权的项目文件",
+        "Read non-sensitive files inside the authorized project root" => {
+            "读取已授权项目根目录内的非敏感文件"
+        }
+        "Modify product and test files required by this task" => {
+            "修改本任务所需的产品代码与测试文件"
+        }
+        "Run contract-defined verification commands" => "运行合同规定的验证命令",
+        "Repair verification failures inside the confirmed boundary" => {
+            "在已确认边界内修复验证失败"
+        }
+        "Change the frozen Source of Truth or this contract" => {
+            "修改已冻结的 Source of Truth 或本合同"
+        }
+        "Expand product scope or acceptance criteria" => "扩大产品范围或验收标准",
+        "Read secrets or expand filesystem/network authority" => {
+            "读取秘密信息或扩大文件系统、网络权限"
+        }
+        "Deploy, publish, or create paid resources" => "部署、发布或创建付费资源",
+        "Discard unrelated user changes" => "丢弃与任务无关的用户修改",
+        "The task goal is satisfied and observable" => "任务目标已达成且结果可观察",
+        "Required deterministic verification passes" => "规定的确定性验证全部通过",
+        "Required evidence and change summary are recorded" => "所需证据与变更摘要已记录",
+        "All success criteria and required evidence pass" => "全部成功标准与所需证据通过",
+        "A budget or no-progress threshold is reached" => "达到预算或无进展阈值",
+        "The user cancels or pauses the task" => "用户取消或暂停任务",
+        "An action exceeds the confirmed task or permission boundary" => {
+            "操作超出已确认的任务或权限边界"
+        }
+        "Snapshot or task-context bindings become stale" => "快照或任务上下文绑定已失效",
+        "A forbidden action is proposed or attempted" => "提出或尝试了禁止操作",
+        "Product behavior or acceptance criteria must change" => "必须修改产品行为或验收标准",
+        "Architecture, persistence, dependency class, or permission must expand" => {
+            "必须扩大架构、持久化、依赖类别或权限"
+        }
+        "Security, destructive recovery, publication, or deployment is required" => {
+            "需要安全相关操作、破坏性恢复、发布或部署"
+        }
+        "Verification command results" => "验证命令结果",
+        "Changed-file summary" => "变更文件摘要",
+        "Browser and console evidence when UI is in scope" => "涉及 UI 时的浏览器与控制台证据",
+        "Independent review result" => "独立审查结果",
+        "The task may become ready for evidence-backed human acceptance" => {
+            "任务可进入基于证据的用户验收阶段"
+        }
+        "Stable accepted facts may later be proposed for project Source of Truth" => {
+            "稳定且已验收的事实可在之后提议写入项目 Source of Truth"
+        }
+        "Routine implementation details within the confirmed architecture" => {
+            "已确认架构内的常规实现细节"
+        }
+        "Test organization and bounded bug repair" => "测试组织与边界内缺陷修复",
+        "Implementation order inside this task" => "本任务内部的实现顺序",
+        "Scope, product, architecture, permission, or acceptance changes" => {
+            "范围、产品、架构、权限或验收标准发生变化"
+        }
+        "Repeated failure or uncertainty beyond the configured threshold" => {
+            "重复失败或不确定性超过配置阈值"
+        }
+        "Self-confirm this contract or declare completion without evidence" => {
+            "自行确认本合同或在没有证据时宣告完成"
+        }
+        "Bypass verification, review, or user acceptance gates" => "绕过验证、审查或用户验收门禁",
+        _ => value,
+    }
 }

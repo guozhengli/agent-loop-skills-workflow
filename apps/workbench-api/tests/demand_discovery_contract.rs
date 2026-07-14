@@ -951,9 +951,9 @@ fn discovery_completion_requires_bound_plan_confirmation_and_evidence() {
         .join(".ai-dev/loop-contracts")
         .join(format!("{}.md", plan.contract_ids[0].as_str()));
     let contract_markdown = fs::read_to_string(contract_path).unwrap();
-    assert!(contract_markdown.contains("## Allowed Actions"));
-    assert!(contract_markdown.contains("## Decision Boundary"));
-    assert!(contract_markdown.contains("## Execution Budgets"));
+    assert!(contract_markdown.contains("## 允许的操作"));
+    assert!(contract_markdown.contains("## 决策边界"));
+    assert!(contract_markdown.contains("## 执行预算"));
     let missing_evidence = fixture.service.complete_discovery(&session.id).unwrap_err();
     assert!(missing_evidence.is_discovery_gate_not_satisfied());
 

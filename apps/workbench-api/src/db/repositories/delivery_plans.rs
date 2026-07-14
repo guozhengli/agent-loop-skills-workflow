@@ -450,25 +450,128 @@ impl DeliveryPlanRepository {
         &self,
         task_id: &TaskId,
     ) -> Result<Option<ExecutionArtifactBundle>, DbError> {
-        let session_id = self.db.with_connection(|connection| {
-            connection
+        self.db.with_connection(|connection| {
+            let row = connection
                 .query_row(
-                    "SELECT p.session_id FROM internal_tasks t
+                    "SELECT t.id, t.title, t.body, t.task_context_hash,
+                            us.acceptance_criteria_json, c.id, c.source_snapshot_id,
+                            c.source_snapshot_hash, c.loop_type, c.goal, c.inputs_json,
+                            c.allowed_actions_json, c.forbidden_actions_json,
+                            c.success_criteria_json, c.stop_conditions_json,
+                            c.violation_conditions_json, c.retry_policy_json,
+                            c.human_decision_points_json, c.verification_commands_json,
+                            c.evidence_required_json, c.downstream_effects_json,
+                            c.decision_boundary_json, c.max_attempts,
+                            c.max_wall_clock_seconds, c.no_progress_attempts,
+                            c.command_timeout_seconds, c.max_output_bytes, c.max_agent_turns
+                     FROM internal_tasks t
                      JOIN delivery_plans p ON p.id = t.delivery_plan_id
+                     JOIN user_stories us ON us.id = t.story_id
+                     JOIN loop_contracts c ON c.id = t.loop_contract_id
                      WHERE t.id = ?1",
                     params![task_id.as_str()],
-                    |row| row.get::<_, String>(0),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                            row.get::<_, String>(6)?,
+                            row.get::<_, String>(7)?,
+                            row.get::<_, String>(8)?,
+                            row.get::<_, String>(9)?,
+                            row.get::<_, String>(10)?,
+                            row.get::<_, String>(11)?,
+                            row.get::<_, String>(12)?,
+                            row.get::<_, String>(13)?,
+                            row.get::<_, String>(14)?,
+                            row.get::<_, String>(15)?,
+                            row.get::<_, String>(16)?,
+                            row.get::<_, String>(17)?,
+                            row.get::<_, String>(18)?,
+                            row.get::<_, String>(19)?,
+                            row.get::<_, String>(20)?,
+                            row.get::<_, String>(21)?,
+                            row.get::<_, i64>(22)?,
+                            row.get::<_, i64>(23)?,
+                            row.get::<_, i64>(24)?,
+                            row.get::<_, i64>(25)?,
+                            row.get::<_, i64>(26)?,
+                            row.get::<_, i64>(27)?,
+                        ))
+                    },
                 )
-                .optional()
-                .map_err(DbError::from)
-        })?;
-        let Some(session_id) = session_id else {
-            return Ok(None);
-        };
-        Ok(self
-            .execution_artifacts(&crate::domain::ids::DiscoverySessionId::new(session_id))?
-            .into_iter()
-            .find(|bundle| bundle.task_id == *task_id))
+                .optional()?;
+            let Some((
+                task_id,
+                task_title,
+                task_body,
+                task_context_hash,
+                acceptance_json,
+                contract_id,
+                snapshot_id,
+                snapshot_hash,
+                loop_type,
+                goal,
+                inputs_json,
+                allowed_json,
+                forbidden_json,
+                success_json,
+                stop_json,
+                violation_json,
+                retry_json,
+                human_json,
+                verification_json,
+                evidence_json,
+                downstream_json,
+                boundary_json,
+                max_attempts,
+                max_wall_clock_seconds,
+                no_progress_attempts,
+                command_timeout_seconds,
+                max_output_bytes,
+                max_agent_turns,
+            )) = row
+            else {
+                return Ok(None);
+            };
+            Ok(Some(ExecutionArtifactBundle {
+                task_id: TaskId::new(task_id),
+                task_title,
+                task_body,
+                task_context_hash,
+                acceptance_criteria: serde_json::from_str(&acceptance_json)?,
+                contract_id: LoopContractId::new(contract_id),
+                source_snapshot_id: SourceOfTruthSnapshotId::new(snapshot_id),
+                source_snapshot_hash: snapshot_hash,
+                contract: TaskLoopContractTerms {
+                    loop_type,
+                    goal,
+                    inputs: serde_json::from_str(&inputs_json)?,
+                    allowed_actions: serde_json::from_str(&allowed_json)?,
+                    forbidden_actions: serde_json::from_str(&forbidden_json)?,
+                    success_criteria: serde_json::from_str(&success_json)?,
+                    stop_conditions: serde_json::from_str(&stop_json)?,
+                    violation_conditions: serde_json::from_str(&violation_json)?,
+                    retry_policy: serde_json::from_str(&retry_json)?,
+                    human_decision_points: serde_json::from_str(&human_json)?,
+                    verification_commands: serde_json::from_str(&verification_json)?,
+                    evidence_required: serde_json::from_str(&evidence_json)?,
+                    downstream_effects: serde_json::from_str(&downstream_json)?,
+                    decision_boundary: serde_json::from_str(&boundary_json)?,
+                    budgets: ExecutionBudgets {
+                        max_attempts,
+                        max_wall_clock_seconds,
+                        no_progress_attempts,
+                        command_timeout_seconds,
+                        max_output_bytes,
+                        max_agent_turns,
+                    },
+                },
+            }))
+        })
     }
 
     fn count_for_session(

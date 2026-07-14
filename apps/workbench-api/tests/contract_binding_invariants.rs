@@ -10,6 +10,12 @@ use workbench_api::domain::loop_contract::{LoopContractStatus, NewLoopContract};
 use workbench_api::domain::task::{NewInternalTask, TaskStatus};
 use workbench_api::services::contract_service::ContractService;
 
+mod support;
+
+use support::change_intake::{confirmed_intake, fixture as change_intake_fixture};
+use workbench_api::domain::ids::{ChangeIntakeSessionId, LoopContractId, TaskId};
+use workbench_api::services::change_intake_materializer::ChangeIntakeMaterializer;
+
 #[test]
 fn unconfirmed_contract_rejects_run_creation() {
     let fixture = Fixture::new();
@@ -52,6 +58,305 @@ fn unconfirmed_contract_rejects_run_creation() {
         .unwrap_err();
 
     assert!(error.is_contract_not_confirmed());
+}
+
+#[tokio::test]
+async fn replacement_contract_confirmation_atomically_transfers_execution_authority() {
+    let fixture = change_intake_fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    let session_id = ChangeIntakeSessionId::new(&intake_id);
+    ChangeIntakeMaterializer::new(fixture.database())
+        .materialize(&session_id)
+        .unwrap();
+    let connection = fixture.connection();
+    let (old_contract_id, old_task_id, new_contract_id, new_task_id, demand_id): (
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = connection
+        .query_row(
+            "SELECT s.loop_contract_id, s.task_id, c.id, t.id, s.demand_id
+             FROM change_intake_sessions s
+             JOIN internal_tasks t ON t.origin_change_intake_id = s.id
+             JOIN loop_contracts c ON c.id = t.loop_contract_id
+             WHERE s.id = ?1",
+            [intake_id.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+
+    let before: (String, String, String, String, String) = connection
+        .query_row(
+            "SELECT old.status, old_task.status, new.status, new_task.status, d.status
+             FROM loop_contracts old
+             JOIN internal_tasks old_task ON old_task.id = ?2
+             JOIN loop_contracts new ON new.id = ?3
+             JOIN internal_tasks new_task ON new_task.id = ?4
+             JOIN demands d ON d.id = ?5
+             WHERE old.id = ?1",
+            rusqlite::params![
+                old_contract_id,
+                old_task_id,
+                new_contract_id,
+                new_task_id,
+                demand_id,
+            ],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        before,
+        (
+            "confirmed".into(),
+            "change_requested".into(),
+            "draft".into(),
+            "not_started".into(),
+            "change_requested".into(),
+        )
+    );
+    assert!(
+        workbench_api::db::repositories::RunRepository::new(fixture.database())
+            .prepare_execution(&TaskId::new(&new_task_id), "codex_cli")
+            .is_err()
+    );
+
+    ContractService::new(fixture.database())
+        .confirm(&LoopContractId::new(&new_contract_id))
+        .unwrap();
+
+    let after: (String, String, String, String, String) = fixture
+        .connection()
+        .query_row(
+            "SELECT old.status, old_task.status, new.status, new_task.status, d.status
+             FROM loop_contracts old
+             JOIN internal_tasks old_task ON old_task.id = ?2
+             JOIN loop_contracts new ON new.id = ?3
+             JOIN internal_tasks new_task ON new_task.id = ?4
+             JOIN demands d ON d.id = ?5
+             WHERE old.id = ?1",
+            rusqlite::params![
+                old_contract_id,
+                old_task_id,
+                new_contract_id,
+                new_task_id,
+                demand_id,
+            ],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        after,
+        (
+            "superseded".into(),
+            "change_requested".into(),
+            "confirmed".into(),
+            "ready".into(),
+            "planned".into(),
+        )
+    );
+    let run = workbench_api::db::repositories::RunRepository::new(fixture.database())
+        .prepare_execution(&TaskId::new(new_task_id), "codex_cli")
+        .unwrap();
+    assert_eq!(run.loop_contract_id, LoopContractId::new(new_contract_id));
+}
+
+#[tokio::test]
+async fn failed_replacement_confirmation_rolls_back_every_authority_transition() {
+    let fixture = change_intake_fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    ChangeIntakeMaterializer::new(fixture.database())
+        .materialize(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap();
+    let connection = fixture.connection();
+    let (old_contract_id, new_contract_id, new_task_id, demand_id): (
+        String,
+        String,
+        String,
+        String,
+    ) = connection
+        .query_row(
+            "SELECT s.loop_contract_id, c.id, t.id, s.demand_id
+             FROM change_intake_sessions s
+             JOIN internal_tasks t ON t.origin_change_intake_id = s.id
+             JOIN loop_contracts c ON c.id = t.loop_contract_id
+             WHERE s.id = ?1",
+            [intake_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_replacement_task_promotion
+             BEFORE UPDATE OF status ON internal_tasks
+             WHEN OLD.id = '{}' AND NEW.status = 'ready'
+             BEGIN SELECT RAISE(FAIL, 'injected replacement promotion failure'); END;",
+            new_task_id
+        ))
+        .unwrap();
+
+    assert!(ContractService::new(fixture.database())
+        .confirm(&LoopContractId::new(&new_contract_id))
+        .is_err());
+
+    let retained: (String, String, String, String) = fixture
+        .connection()
+        .query_row(
+            "SELECT old.status, new.status, task.status, demand.status
+             FROM loop_contracts old
+             JOIN loop_contracts new ON new.id = ?2
+             JOIN internal_tasks task ON task.id = ?3
+             JOIN demands demand ON demand.id = ?4
+             WHERE old.id = ?1",
+            rusqlite::params![old_contract_id, new_contract_id, new_task_id, demand_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        retained,
+        (
+            "confirmed".into(),
+            "draft".into(),
+            "not_started".into(),
+            "change_requested".into(),
+        )
+    );
+}
+
+#[tokio::test]
+async fn replacement_confirmation_rejects_tampered_record_output_refs() {
+    let fixture = change_intake_fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    ChangeIntakeMaterializer::new(fixture.database())
+        .materialize(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap();
+    let new_contract_id: String = fixture
+        .connection()
+        .query_row(
+            "SELECT id FROM loop_contracts WHERE origin_change_intake_id = ?1",
+            [intake_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_records
+             SET output_refs_json = json_set(
+               output_refs_json, '$.replacement_contract_id', 'contract_tampered'
+             )
+             WHERE session_id = ?1",
+            [intake_id.as_str()],
+        )
+        .unwrap();
+
+    let result =
+        ContractService::new(fixture.database()).confirm(&LoopContractId::new(&new_contract_id));
+
+    assert!(result.is_err());
+    let statuses: (String, String) = fixture
+        .connection()
+        .query_row(
+            "SELECT c.status, t.status FROM loop_contracts c
+             JOIN internal_tasks t ON t.id = c.task_id WHERE c.id = ?1",
+            [new_contract_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(statuses, ("draft".into(), "not_started".into()));
+}
+
+#[tokio::test]
+async fn replacement_confirmation_rejects_old_task_outside_change_requested() {
+    let fixture = change_intake_fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    ChangeIntakeMaterializer::new(fixture.database())
+        .materialize(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap();
+    let (new_contract_id, old_task_id): (String, String) = fixture
+        .connection()
+        .query_row(
+            "SELECT c.id, t.replaces_task_id
+             FROM loop_contracts c JOIN internal_tasks t ON t.id = c.task_id
+             WHERE c.origin_change_intake_id = ?1",
+            [intake_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    fixture
+        .connection()
+        .execute(
+            "UPDATE internal_tasks SET status = 'ready' WHERE id = ?1",
+            [old_task_id],
+        )
+        .unwrap();
+
+    let result =
+        ContractService::new(fixture.database()).confirm(&LoopContractId::new(&new_contract_id));
+
+    assert!(result.is_err());
+    let new_status: String = fixture
+        .connection()
+        .query_row(
+            "SELECT status FROM loop_contracts WHERE id = ?1",
+            [new_contract_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(new_status, "draft");
+}
+
+#[tokio::test]
+async fn confirmed_replacement_remains_valid_during_startup_recovery() {
+    let fixture = change_intake_fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    let session_id = ChangeIntakeSessionId::new(&intake_id);
+    let materializer = ChangeIntakeMaterializer::new(fixture.database());
+    materializer.materialize(&session_id).unwrap();
+    let new_contract_id: String = fixture
+        .connection()
+        .query_row(
+            "SELECT id FROM loop_contracts WHERE origin_change_intake_id = ?1",
+            [intake_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    ContractService::new(fixture.database())
+        .confirm(&LoopContractId::new(new_contract_id))
+        .unwrap();
+
+    let report = materializer.reconcile_startup().unwrap();
+
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.integrity_issues, 0);
+    assert!(materializer
+        .committed_record_is_current(&session_id)
+        .unwrap());
 }
 
 #[test]

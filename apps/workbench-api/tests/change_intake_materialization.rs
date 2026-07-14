@@ -53,13 +53,17 @@ async fn materialize_prepares_deterministic_owned_outputs_and_commits_once() {
         intent.owned_paths[1],
         format!("{}.{}.tmp", record.record_path, intent.id)
     );
-    assert!(intent
-        .owned_paths
-        .iter()
-        .all(|path| path.starts_with(&format!(
+    assert!(intent.owned_paths.iter().all(|path| {
+        path.starts_with(&format!(
             ".ai-dev/change-intake/{}/{intake_id}/",
             fixture.demand_id
-        ))));
+        )) || path.starts_with(".ai-dev/tasks/")
+            || path.starts_with(".ai-dev/loop-contracts/")
+    }));
+    assert!(intent
+        .owned_paths
+        .chunks_exact(2)
+        .all(|pair| pair[1] == format!("{}.{}.tmp", pair[0], intent.id)));
     for forbidden in [
         "acceptance",
         "runs",
@@ -479,11 +483,11 @@ async fn prepared_intent_persists_a_deterministic_owned_temp_path() {
         .prepare(&ChangeIntakeSessionId::new(intake_id))
         .unwrap();
 
-    assert_eq!(prepared.owned_paths.len(), 2);
-    assert_eq!(
-        prepared.owned_paths[1],
-        format!("{}.{}.tmp", prepared.owned_paths[0], prepared.id)
-    );
+    assert_eq!(prepared.owned_paths.len(), 14);
+    assert!(prepared
+        .owned_paths
+        .chunks_exact(2)
+        .all(|pair| pair[1] == format!("{}.{}.tmp", pair[0], prepared.id)));
 }
 
 #[tokio::test]
@@ -493,21 +497,16 @@ async fn files_installed_recovery_cleans_only_the_owned_deterministic_temp() {
     let prepared = ChangeIntakeMaterializer::new(fixture.database())
         .prepare(&ChangeIntakeSessionId::new(&intake_id))
         .unwrap();
-    let final_path = fixture.project_root.join(&prepared.owned_paths[0]);
     let temp_path = fixture.project_root.join(&prepared.owned_paths[1]);
-    fs::create_dir_all(final_path.parent().unwrap()).unwrap();
-    fs::write(
-        &final_path,
-        prepared.projection["files"][0]["bytes"]
-            .as_str()
-            .unwrap()
-            .as_bytes(),
-    )
-    .unwrap();
+    let mut installed_hashes = serde_json::Map::new();
+    for file in prepared.projection["files"].as_array().unwrap() {
+        let relative_path = file["path"].as_str().unwrap();
+        let final_path = fixture.project_root.join(relative_path);
+        fs::create_dir_all(final_path.parent().unwrap()).unwrap();
+        fs::write(&final_path, file["bytes"].as_str().unwrap().as_bytes()).unwrap();
+        installed_hashes.insert(relative_path.to_string(), file["sha256"].clone());
+    }
     fs::write(&temp_path, b"owned interrupted write").unwrap();
-    let installed_hashes = json!({
-        prepared.owned_paths[0].clone(): prepared.projection["files"][0]["sha256"]
-    });
     fixture
         .connection()
         .execute(
@@ -515,7 +514,7 @@ async fn files_installed_recovery_cleans_only_the_owned_deterministic_temp() {
              SET status = 'files_installed', installed_hashes_json = ?1
              WHERE id = ?2",
             rusqlite::params![
-                serde_json::to_string(&installed_hashes).unwrap(),
+                serde_json::to_string(&serde_json::Value::Object(installed_hashes)).unwrap(),
                 prepared.id.as_str(),
             ],
         )
@@ -526,7 +525,16 @@ async fn files_installed_recovery_cleans_only_the_owned_deterministic_temp() {
 
     assert!(result.is_ok());
     assert!(!temp_path.exists());
-    assert!(final_path.exists());
+    assert!(prepared.projection["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|file| {
+            fixture
+                .project_root
+                .join(file["path"].as_str().unwrap())
+                .is_file()
+        }));
 }
 
 #[tokio::test]

@@ -5,6 +5,7 @@ pub use change_intake::{
     ChangeIntakeRepository, CompletedMaterializationReconciliation,
     MalformedMaterializationReconciliation, MaterializationRecoveryCandidate,
 };
+pub(crate) use change_intake::{CompletedMaterializationExpected, MaterializationCommitExpected};
 pub use delivery_plans::DeliveryPlanRepository;
 pub use demands::DemandRepository;
 pub use discovery_sessions::DiscoverySessionRepository;

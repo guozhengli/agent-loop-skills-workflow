@@ -1,7 +1,10 @@
 use rusqlite::{params, OptionalExtension};
 
 use crate::db::{Database, DbError};
-use crate::domain::ids::{DemandId, LoopContractId, ProjectId, SourceOfTruthSnapshotId, TaskId};
+use crate::domain::change_intake::ReplacementAuthority;
+use crate::domain::ids::{
+    ChangeIntakeSessionId, DemandId, LoopContractId, ProjectId, SourceOfTruthSnapshotId, TaskId,
+};
 use crate::domain::loop_contract::{
     DecisionBoundary, ExecutionBudgets, LoopContract, LoopContractReview, LoopContractStatus,
     NewLoopContract, TaskLoopContractTerms,
@@ -54,6 +57,14 @@ impl LoopContractRepository {
     }
 
     pub fn confirm(&self, contract_id: &LoopContractId) -> Result<(), DbError> {
+        self.confirm_with_replacement_authority(contract_id, None)
+    }
+
+    pub(crate) fn confirm_with_replacement_authority(
+        &self,
+        contract_id: &LoopContractId,
+        expected_replacement: Option<&ReplacementAuthority>,
+    ) -> Result<(), DbError> {
         self.db.with_connection(|connection| {
             let transaction = connection.unchecked_transaction()?;
             let contract_state = transaction
@@ -87,13 +98,22 @@ impl LoopContractRepository {
                 return Err(DbError::ContractNotReady);
             }
 
-            let discovery_is_complete = transaction.query_row(
+            let controlled_origin_is_complete = transaction.query_row(
                 "SELECT CASE
                    WHEN t.delivery_plan_id IS NULL THEN 1
                    ELSE EXISTS(
                      SELECT 1 FROM delivery_plans p
                      JOIN discovery_sessions ds ON ds.id = p.session_id
                      WHERE p.id = t.delivery_plan_id AND ds.status = 'completed'
+                   )
+                   OR EXISTS(
+                     SELECT 1 FROM delivery_plans p
+                     JOIN change_intake_sessions intake ON intake.id = p.origin_change_intake_id
+                     JOIN change_intake_records record ON record.session_id = intake.id
+                     WHERE p.id = t.delivery_plan_id
+                       AND p.origin_kind = 'change_intake_replacement'
+                       AND intake.status = 'completed'
+                       AND record.selected_route = 'implementation_correction'
                    )
                  END
                  FROM loop_contracts c
@@ -102,7 +122,7 @@ impl LoopContractRepository {
                 params![contract_id.as_str()],
                 |row| row.get::<_, bool>(0),
             )?;
-            if !discovery_is_complete {
+            if !controlled_origin_is_complete {
                 return Err(DbError::DiscoveryGateNotSatisfied);
             }
 
@@ -170,6 +190,110 @@ impl LoopContractRepository {
             )?;
             if !binding_is_current {
                 return Err(DbError::StaleContractBinding);
+            }
+
+            let replacement_state = transaction
+                .query_row(
+                    "SELECT c.replaces_contract_id, c.origin_change_intake_id,
+                            t.replaces_task_id, t.demand_id
+                     FROM loop_contracts c
+                     JOIN internal_tasks t ON t.id = c.task_id
+                     WHERE c.id = ?1 AND c.origin_change_intake_id IS NOT NULL",
+                    params![contract_id.as_str()],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((old_contract_id, intake_id, old_task_id, demand_id)) = replacement_state {
+                let expected_replacement = expected_replacement.ok_or(DbError::ContractNotReady)?;
+                if expected_replacement.contract.id != contract_id.as_str()
+                    || expected_replacement.contract.replaces_contract_id != old_contract_id
+                    || expected_replacement.plan.origin_change_intake_id != intake_id
+                    || expected_replacement.task.replaces_task_id != old_task_id
+                    || expected_replacement.plan.demand_id != demand_id
+                    || !super::change_intake::replacement_authority_matches_in_connection(
+                        &transaction,
+                        Some(expected_replacement),
+                        false,
+                    )?
+                {
+                    return Err(DbError::ContractNotReady);
+                }
+                if status == "confirmed" && task_status != "not_started" {
+                    transaction.commit()?;
+                    return Ok(());
+                }
+                let authority_valid = transaction.query_row(
+                    "SELECT EXISTS(
+                       SELECT 1 FROM change_intake_records record
+                       JOIN change_intake_sessions intake ON intake.id = record.session_id
+                       JOIN delivery_plans plan ON plan.origin_change_intake_id = intake.id
+                       JOIN internal_tasks new_task ON new_task.delivery_plan_id = plan.id
+                       JOIN loop_contracts new_contract ON new_contract.id = new_task.loop_contract_id
+                       JOIN internal_tasks old_task ON old_task.id = new_task.replaces_task_id
+                       JOIN loop_contracts old_contract ON old_contract.id = new_contract.replaces_contract_id
+                       JOIN demands demand ON demand.id = new_task.demand_id
+                       JOIN source_of_truth_snapshots snapshot ON snapshot.id = new_task.source_snapshot_id
+                       WHERE intake.id = ?1 AND intake.status = 'completed'
+                         AND record.selected_route = 'implementation_correction'
+                         AND json_extract(record.output_refs_json, '$.replacement_delivery_plan_id') = plan.id
+                         AND json_extract(record.output_refs_json, '$.replacement_story_id') = new_task.story_id
+                         AND json_extract(record.output_refs_json, '$.replacement_task_id') = new_task.id
+                         AND json_extract(record.output_refs_json, '$.replacement_contract_id') = new_contract.id
+                         AND new_contract.id = ?2 AND new_contract.status = 'draft'
+                         AND new_task.status = 'not_started' AND old_task.id = ?3
+                         AND old_task.status = 'change_requested'
+                         AND old_contract.id = ?4 AND old_contract.status = 'confirmed'
+                         AND demand.id = ?5 AND demand.status = 'change_requested'
+                         AND snapshot.status = 'current'
+                     )",
+                    params![
+                        intake_id,
+                        contract_id.as_str(),
+                        old_task_id,
+                        old_contract_id,
+                        demand_id,
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )?;
+                if !authority_valid {
+                    return Err(DbError::ContractNotReady);
+                }
+                let superseded = transaction.execute(
+                    "UPDATE loop_contracts SET status = 'superseded'
+                     WHERE id = ?1 AND status = 'confirmed'",
+                    params![old_contract_id],
+                )?;
+                let confirmed = transaction.execute(
+                    "UPDATE loop_contracts
+                     SET status = 'confirmed', confirmed_at = CURRENT_TIMESTAMP
+                     WHERE id = ?1 AND status = 'draft'",
+                    params![contract_id.as_str()],
+                )?;
+                let promoted = transaction.execute(
+                    "UPDATE internal_tasks SET status = 'ready', updated_at = CURRENT_TIMESTAMP
+                     WHERE id = ?1 AND loop_contract_id = ?2 AND status = 'not_started'",
+                    params![task_id, contract_id.as_str()],
+                )?;
+                let demand_changed = transaction.execute(
+                    "UPDATE demands SET status = 'planned', updated_at = CURRENT_TIMESTAMP
+                     WHERE id = ?1 AND status = 'change_requested'",
+                    params![demand_id],
+                )?;
+                if superseded != 1 || confirmed != 1 || promoted != 1 || demand_changed != 1 {
+                    return Err(DbError::ContractNotReady);
+                }
+                transaction.commit()?;
+                return Ok(());
+            }
+            if expected_replacement.is_some() {
+                return Err(DbError::ContractNotReady);
             }
 
             if status == "draft" {
@@ -251,9 +375,9 @@ impl LoopContractRepository {
         self.db.with_connection(|connection| {
             connection
                 .query_row(
-                    "SELECT t.delivery_plan_id IS NOT NULL
+                    "SELECT COALESCE(t.delivery_plan_id IS NOT NULL
                             AND p.status = 'contracts_generated'
-                            AND ds.status = 'completed'
+                            AND ds.status = 'completed', 0)
                      FROM loop_contracts c
                      JOIN internal_tasks t ON t.id = c.task_id
                      LEFT JOIN delivery_plans p ON p.id = t.delivery_plan_id
@@ -264,6 +388,23 @@ impl LoopContractRepository {
                 )
                 .optional()
                 .map(|value| value.unwrap_or(false))
+                .map_err(DbError::from)
+        })
+    }
+
+    pub fn replacement_change_intake_id(
+        &self,
+        contract_id: &LoopContractId,
+    ) -> Result<Option<ChangeIntakeSessionId>, DbError> {
+        self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT origin_change_intake_id FROM loop_contracts
+                     WHERE id = ?1 AND origin_change_intake_id IS NOT NULL",
+                    params![contract_id.as_str()],
+                    |row| row.get::<_, String>(0).map(ChangeIntakeSessionId::new),
+                )
+                .optional()
                 .map_err(DbError::from)
         })
     }

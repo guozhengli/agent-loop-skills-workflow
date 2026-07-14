@@ -9,6 +9,7 @@ use crate::db::repositories::{
 use crate::db::{Database, DbError};
 use crate::domain::ids::{DemandId, LoopContractId};
 use crate::domain::loop_contract::{LoopContractReview, LoopContractStatus};
+use crate::services::change_intake_materializer::ChangeIntakeMaterializer;
 use crate::verification::runner::VerificationCommand;
 
 #[derive(Clone)]
@@ -17,6 +18,7 @@ pub struct ContractService {
     demands: DemandRepository,
     snapshots: SourceOfTruthRepository,
     plans: DeliveryPlanRepository,
+    change_intake_materializer: ChangeIntakeMaterializer,
 }
 
 impl ContractService {
@@ -25,7 +27,8 @@ impl ContractService {
             contracts: LoopContractRepository::new(db.clone()),
             demands: DemandRepository::new(db.clone()),
             snapshots: SourceOfTruthRepository::new(db.clone()),
-            plans: DeliveryPlanRepository::new(db),
+            plans: DeliveryPlanRepository::new(db.clone()),
+            change_intake_materializer: ChangeIntakeMaterializer::new(db),
         }
     }
 
@@ -59,11 +62,27 @@ impl ContractService {
 
     pub fn confirm(&self, contract_id: &LoopContractId) -> Result<LoopContractReview, DbError> {
         let contract = self.contracts.find(contract_id)?.ok_or(DbError::NotFound)?;
+        let mut replacement_authority = None;
         if !self
             .contracts
             .is_generated_by_completed_discovery(contract_id)?
         {
-            return Err(DbError::DiscoveryGateNotSatisfied);
+            let intake_id = self
+                .contracts
+                .replacement_change_intake_id(contract_id)?
+                .ok_or(DbError::DiscoveryGateNotSatisfied)?;
+            replacement_authority = Some(
+                self.change_intake_materializer
+                    .confirmed_replacement_authority(&intake_id)
+                    .map_err(|_| DbError::StaleContractBinding)?,
+            );
+            let current = self
+                .change_intake_materializer
+                .committed_record_is_current(&intake_id)
+                .map_err(|_| DbError::StaleContractBinding)?;
+            if !current {
+                return Err(DbError::StaleContractBinding);
+            }
         }
         if !self.execution_files_are_current(&contract.demand_id)? {
             return Err(DbError::StaleContractBinding);
@@ -96,7 +115,10 @@ impl ContractService {
             return Err(DbError::ContractNotReady);
         }
         write_confirmed_contract_artifact(&project.root_path, &bundle)?;
-        if let Err(error) = self.contracts.confirm(contract_id) {
+        if let Err(error) = self
+            .contracts
+            .confirm_with_replacement_authority(contract_id, replacement_authority.as_ref())
+        {
             let current = self.contracts.find(contract_id)?.ok_or(DbError::NotFound)?;
             if current.status == LoopContractStatus::Confirmed {
                 write_confirmed_contract_artifact(&project.root_path, &bundle)?;
@@ -132,6 +154,13 @@ impl ContractService {
             return Err(DbError::ContractNotReady);
         }
         let contract = self.contracts.find(contract_id)?.ok_or(DbError::NotFound)?;
+        if self
+            .contracts
+            .replacement_change_intake_id(contract_id)?
+            .is_some()
+        {
+            return Err(DbError::ContractNotReady);
+        }
         let previous_commands = self
             .contracts
             .review(contract_id)?

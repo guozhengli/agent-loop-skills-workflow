@@ -10,7 +10,7 @@ use crate::domain::change_intake::{
     ChangeIntakeSession, ChangeIntakeStage, ChangeIntakeStatus, ChangeRoute,
     CurrentDeliveryDisposition, MaterializationIntent, MaterializationIntentStatus,
     NewChangeIntakeConfirmation, NewChangeIntakeRecord, NewChangeIntakeSession,
-    NewMaterializationIntent,
+    NewMaterializationIntent, ReplacementAuthority,
 };
 use crate::domain::ids::{
     AcceptanceId, ChangeIntakeConfirmationId, ChangeIntakeInteractionId,
@@ -42,6 +42,18 @@ pub enum MalformedMaterializationReconciliation {
     InProgress,
     Failed,
     Blocked,
+}
+
+pub(crate) struct MaterializationCommitExpected<'a> {
+    pub confirmation: &'a ChangeIntakeConfirmation,
+    pub record: &'a NewChangeIntakeRecord,
+    pub expected_state: &'a Value,
+}
+
+pub(crate) struct CompletedMaterializationExpected<'a> {
+    pub record: &'a NewChangeIntakeRecord,
+    pub expected_state: &'a Value,
+    pub blocked_reason: &'a str,
 }
 
 #[derive(Clone)]
@@ -987,13 +999,12 @@ impl ChangeIntakeRepository {
         })
     }
 
-    pub fn commit_materialization<F>(
+    pub(crate) fn commit_materialization<F>(
         &self,
         intent_id: &ChangeIntakeMaterializationIntentId,
         owner_token: &str,
         expected_revision: i64,
-        expected_confirmation: &ChangeIntakeConfirmation,
-        record: &NewChangeIntakeRecord,
+        expected: MaterializationCommitExpected<'_>,
         validate_files: F,
     ) -> Result<ChangeIntakeRecord, DbError>
     where
@@ -1018,19 +1029,21 @@ impl ChangeIntakeRepository {
             }
             let confirmation = find_confirmation(&transaction, &intent.session_id)?
                 .ok_or(DbError::ChangeIntakeConflict)?;
-            if confirmation != *expected_confirmation
+            if confirmation != *expected.confirmation
                 || confirmation.id != intent.confirmation_id
                 || confirmation.subject_hash != intent.subject_hash
                 || confirmation.selected_route != intent.route
-                || record.confirmation_id != intent.confirmation_id
-                || record.selected_route != intent.route
-                || record.session_id != intent.session_id
+                || expected.record.confirmation_id != intent.confirmation_id
+                || expected.record.selected_route != intent.route
+                || expected.record.session_id != intent.session_id
+                || intent.expected_state != *expected.expected_state
             {
                 return Err(DbError::ChangeIntakeConflict);
             }
-            if !record_matches_intent_expected_state(&intent, record)? {
+            if !record_matches_intent_expected_state(&intent, expected.record)? {
                 return Err(DbError::ChangeIntakeConflict);
             }
+            let replacement = replacement_from_intent(&intent)?;
             let expected_authority_hash = intent
                 .expected_state
                 .get("authority_hash")
@@ -1042,13 +1055,16 @@ impl ChangeIntakeRepository {
                 return Err(DbError::ChangeIntakeConflict);
             }
             validate_files(&intent)?;
+            insert_or_validate_replacement(&transaction, replacement.as_ref())?;
 
-            if let Some(existing) = find_record_by_session(&transaction, &record.session_id)? {
-                if !final_record_matches(&existing, record) {
+            if let Some(existing) =
+                find_record_by_session(&transaction, &expected.record.session_id)?
+            {
+                if !final_record_matches(&existing, expected.record) {
                     return Err(DbError::ChangeIntakeConflict);
                 }
             } else {
-                insert_record(&transaction, record)?;
+                insert_record(&transaction, expected.record)?;
             }
             let session_changed = transaction.execute(
                 "UPDATE change_intake_sessions
@@ -1060,7 +1076,7 @@ impl ChangeIntakeRepository {
                  WHERE id = ?1 AND status IN (
                    'materializing', 'materialization_failed', 'completed'
                  )",
-                [record.session_id.as_str()],
+                [expected.record.session_id.as_str()],
             )?;
             if session_changed != 1 {
                 return Err(DbError::ChangeIntakeConflict);
@@ -1078,21 +1094,20 @@ impl ChangeIntakeRepository {
             if intent_changed != 1 {
                 return Err(DbError::ChangeIntakeConflict);
             }
-            let stored = find_record_by_session(&transaction, &record.session_id)?
+            let stored = find_record_by_session(&transaction, &expected.record.session_id)?
                 .ok_or(DbError::NotFound)?;
             transaction.commit()?;
             Ok(stored)
         })
     }
 
-    pub fn reconcile_completed_materialization<F>(
+    pub(crate) fn reconcile_completed_materialization<F>(
         &self,
         intent_id: &ChangeIntakeMaterializationIntentId,
         owner_token: &str,
         expected_revision: i64,
-        expected_record: &NewChangeIntakeRecord,
+        expected: CompletedMaterializationExpected<'_>,
         validate_files: F,
-        blocked_reason: &str,
     ) -> Result<CompletedMaterializationReconciliation, DbError>
     where
         F: FnOnce(&MaterializationIntent) -> Result<(), DbError>,
@@ -1101,6 +1116,10 @@ impl ChangeIntakeRepository {
             let transaction =
                 Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
             let intent = find_intent(&transaction, intent_id)?.ok_or(DbError::NotFound)?;
+            if intent.expected_state != *expected.expected_state {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let expected_replacement = replacement_from_intent(&intent)?;
             let session =
                 find_session(&transaction, &intent.session_id)?.ok_or(DbError::NotFound)?;
             let confirmation = find_confirmation(&transaction, &intent.session_id)?;
@@ -1138,24 +1157,30 @@ impl ChangeIntakeRepository {
                 confirmation.id == intent.confirmation_id
                     && confirmation.subject_hash == intent.subject_hash
                     && confirmation.selected_route == intent.route
-                    && confirmation.proposal_hash == expected_record.proposal_hash
+                    && confirmation.proposal_hash == expected.record.proposal_hash
                     && confirmation.session_id == intent.session_id
             });
             let record_matches = record
                 .as_ref()
-                .is_some_and(|record| final_record_matches(record, expected_record));
+                .is_some_and(|record| final_record_matches(record, expected.record));
             let files_match = match validate_files(&intent) {
                 Ok(()) => true,
                 Err(DbError::ChangeIntakeConflict) => false,
                 Err(error) => return Err(error),
             };
             let expected_state_matches =
-                record_matches_intent_expected_state(&intent, expected_record).unwrap_or(false);
+                record_matches_intent_expected_state(&intent, expected.record).unwrap_or(false);
+            let replacement_matches = replacement_authority_matches_in_connection(
+                &transaction,
+                expected_replacement.as_ref(),
+                true,
+            )?;
             let consistent = authority_matches
                 && confirmation_matches
                 && record_matches
                 && files_match
-                && expected_state_matches;
+                && expected_state_matches
+                && replacement_matches;
             let installed_hashes = if consistent {
                 Some(projection_hashes_from_intent(&intent)?)
             } else {
@@ -1193,7 +1218,7 @@ impl ChangeIntakeRepository {
                            ELSE state_revision + 1 END,
                          updated_at = CURRENT_TIMESTAMP
                      WHERE id = ?2 AND status = 'completed'",
-                    params![blocked_reason, intent.session_id.as_str()],
+                    params![expected.blocked_reason, intent.session_id.as_str()],
                 )?;
             }
             transaction.commit()?;
@@ -1320,6 +1345,354 @@ impl ChangeIntakeRepository {
             Ok(stored)
         })
     }
+
+    pub fn replacement_authority_matches(
+        &self,
+        replacement: Option<&ReplacementAuthority>,
+        allow_historical_progression: bool,
+    ) -> Result<bool, DbError> {
+        self.db.with_connection(|connection| {
+            replacement_authority_matches_in_connection(
+                connection,
+                replacement,
+                allow_historical_progression,
+            )
+        })
+    }
+}
+
+fn replacement_from_intent(
+    intent: &MaterializationIntent,
+) -> Result<Option<ReplacementAuthority>, DbError> {
+    intent
+        .expected_state
+        .get("replacement")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(DbError::from)
+}
+
+fn insert_or_validate_replacement(
+    connection: &rusqlite::Connection,
+    replacement: Option<&ReplacementAuthority>,
+) -> Result<(), DbError> {
+    let Some(replacement) = replacement else {
+        return Ok(());
+    };
+    if replacement_authority_matches_in_connection(connection, Some(replacement), false)? {
+        return Ok(());
+    }
+    let existing_rows: i64 = connection.query_row(
+        "SELECT
+           (SELECT COUNT(*) FROM delivery_plans WHERE id = ?1 OR origin_change_intake_id = ?5)
+           + (SELECT COUNT(*) FROM user_stories WHERE id = ?2 OR origin_change_intake_id = ?5)
+           + (SELECT COUNT(*) FROM internal_tasks WHERE id = ?3 OR origin_change_intake_id = ?5)
+           + (SELECT COUNT(*) FROM loop_contracts WHERE id = ?4 OR origin_change_intake_id = ?5)",
+        params![
+            replacement.plan.id,
+            replacement.story.id,
+            replacement.task.id,
+            replacement.contract.id,
+            replacement.plan.origin_change_intake_id,
+        ],
+        |row| row.get(0),
+    )?;
+    if existing_rows != 0 {
+        return Err(DbError::ChangeIntakeConflict);
+    }
+    let source_is_valid = connection.query_row(
+        "SELECT EXISTS(
+           SELECT 1
+           FROM change_intake_sessions intake
+           JOIN demands d ON d.id = intake.demand_id
+           JOIN internal_tasks old_task ON old_task.id = intake.task_id
+           JOIN user_stories old_story ON old_story.id = old_task.story_id
+           JOIN delivery_plans old_plan ON old_plan.id = old_task.delivery_plan_id
+           JOIN loop_contracts old_contract ON old_contract.id = intake.loop_contract_id
+           JOIN source_of_truth_snapshots snapshot ON snapshot.id = intake.source_snapshot_id
+           WHERE intake.id = ?1 AND intake.status = 'materializing'
+             AND d.id = ?2 AND d.status = 'change_requested'
+             AND old_task.id = ?3 AND old_task.status = 'change_requested'
+             AND old_story.id = ?4 AND old_plan.id = ?5
+             AND old_contract.id = ?6 AND old_contract.status = 'confirmed'
+             AND snapshot.id = ?7 AND snapshot.status = 'current'
+             AND snapshot.content_hash = ?8
+         )",
+        params![
+            replacement.plan.origin_change_intake_id,
+            replacement.plan.demand_id,
+            replacement.task.replaces_task_id,
+            replacement.story.replaces_story_id,
+            replacement.plan.replaces_delivery_plan_id,
+            replacement.contract.replaces_contract_id,
+            replacement.plan.source_snapshot_id,
+            replacement.contract.source_snapshot_hash,
+        ],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !source_is_valid {
+        return Err(DbError::ChangeIntakeConflict);
+    }
+
+    connection.execute(
+        "INSERT INTO delivery_plans
+         (id, session_id, demand_id, source_snapshot_id, content_hash, status, origin_kind,
+          origin_change_intake_id, replaces_delivery_plan_id)
+         VALUES (?1, NULL, ?2, ?3, ?4, 'contracts_generated',
+                 'change_intake_replacement', ?5, ?6)",
+        params![
+            replacement.plan.id,
+            replacement.plan.demand_id,
+            replacement.plan.source_snapshot_id,
+            replacement.plan.content_hash,
+            replacement.plan.origin_change_intake_id,
+            replacement.plan.replaces_delivery_plan_id,
+        ],
+    )?;
+    connection.execute(
+        "INSERT INTO user_stories
+         (id, demand_id, delivery_plan_id, source_snapshot_id, title, body, status,
+          acceptance_criteria_json, sort_order, replaces_story_id, origin_change_intake_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'draft', ?7, 0, ?8, ?9)",
+        params![
+            replacement.story.id,
+            replacement.story.demand_id,
+            replacement.story.delivery_plan_id,
+            replacement.story.source_snapshot_id,
+            replacement.story.title,
+            replacement.story.body,
+            serde_json::to_string(&replacement.story.acceptance_criteria)?,
+            replacement.story.replaces_story_id,
+            replacement.story.origin_change_intake_id,
+        ],
+    )?;
+    connection.execute(
+        "INSERT INTO internal_tasks
+         (id, story_id, demand_id, project_id, delivery_plan_id, source_snapshot_id,
+          loop_contract_id, title, body, status, task_context_hash, planned_contract_goal,
+          sort_order, replaces_task_id, origin_change_intake_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'not_started', ?10, ?11, 0,
+                 ?12, ?13)",
+        params![
+            replacement.task.id,
+            replacement.task.story_id,
+            replacement.task.demand_id,
+            replacement.task.project_id,
+            replacement.task.delivery_plan_id,
+            replacement.task.source_snapshot_id,
+            replacement.task.loop_contract_id,
+            replacement.task.title,
+            replacement.task.body,
+            replacement.task.task_context_hash,
+            replacement.task.planned_contract_goal,
+            replacement.task.replaces_task_id,
+            replacement.task.origin_change_intake_id,
+        ],
+    )?;
+    let contract = &replacement.contract;
+    let terms = &contract.terms;
+    connection.execute(
+        "INSERT INTO loop_contracts
+         (id, project_id, demand_id, task_id, source_snapshot_id, source_snapshot_hash,
+          task_context_hash, version, status, loop_type, goal, inputs_json,
+          allowed_actions_json, forbidden_actions_json, success_criteria_json,
+          stop_conditions_json, violation_conditions_json, retry_policy_json,
+          human_decision_points_json, verification_commands_json, evidence_required_json,
+          downstream_effects_json, decision_boundary_json, max_attempts,
+          max_wall_clock_seconds, no_progress_attempts, command_timeout_seconds,
+          max_output_bytes, max_agent_turns, replaces_contract_id, origin_change_intake_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 'draft', ?8, ?9, ?10, ?11, ?12,
+                 ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25,
+                 ?26, ?27, ?28, ?29)",
+        params![
+            contract.id,
+            contract.project_id,
+            contract.demand_id,
+            contract.task_id,
+            contract.source_snapshot_id,
+            contract.source_snapshot_hash,
+            contract.task_context_hash,
+            terms.loop_type,
+            terms.goal,
+            serde_json::to_string(&terms.inputs)?,
+            serde_json::to_string(&terms.allowed_actions)?,
+            serde_json::to_string(&terms.forbidden_actions)?,
+            serde_json::to_string(&terms.success_criteria)?,
+            serde_json::to_string(&terms.stop_conditions)?,
+            serde_json::to_string(&terms.violation_conditions)?,
+            serde_json::to_string(&terms.retry_policy)?,
+            serde_json::to_string(&terms.human_decision_points)?,
+            serde_json::to_string(&terms.verification_commands)?,
+            serde_json::to_string(&terms.evidence_required)?,
+            serde_json::to_string(&terms.downstream_effects)?,
+            serde_json::to_string(&terms.decision_boundary)?,
+            terms.budgets.max_attempts,
+            terms.budgets.max_wall_clock_seconds,
+            terms.budgets.no_progress_attempts,
+            terms.budgets.command_timeout_seconds,
+            terms.budgets.max_output_bytes,
+            terms.budgets.max_agent_turns,
+            contract.replaces_contract_id,
+            contract.origin_change_intake_id,
+        ],
+    )?;
+    if replacement_authority_matches_in_connection(connection, Some(replacement), false)? {
+        Ok(())
+    } else {
+        Err(DbError::ChangeIntakeConflict)
+    }
+}
+
+pub(super) fn replacement_authority_matches_in_connection(
+    connection: &rusqlite::Connection,
+    replacement: Option<&ReplacementAuthority>,
+    allow_historical_progression: bool,
+) -> Result<bool, DbError> {
+    let Some(replacement) = replacement else {
+        return Ok(true);
+    };
+    let terms = &replacement.contract.terms;
+    connection
+        .query_row(
+            "SELECT
+               p.session_id IS NULL AND p.demand_id = ?2 AND p.source_snapshot_id = ?3
+               AND p.content_hash = ?4 AND p.status = 'contracts_generated'
+               AND p.origin_kind = 'change_intake_replacement'
+               AND p.origin_change_intake_id = ?5 AND p.replaces_delivery_plan_id = ?6
+               AND story.demand_id = ?7 AND story.delivery_plan_id = ?1
+               AND story.source_snapshot_id = ?3 AND story.title = ?8 AND story.body = ?9
+               AND story.status = 'draft' AND story.acceptance_criteria_json = ?10
+               AND story.replaces_story_id = ?11 AND story.origin_change_intake_id = ?5
+               AND task.story_id = story.id AND task.demand_id = ?2 AND task.project_id = ?12
+               AND task.delivery_plan_id = ?1 AND task.source_snapshot_id = ?3
+               AND task.loop_contract_id = contract.id AND task.title = ?13 AND task.body = ?14
+               AND task.task_context_hash = ?15 AND task.planned_contract_goal = ?16
+               AND task.replaces_task_id = ?17 AND task.origin_change_intake_id = ?5
+               AND contract.project_id = ?12 AND contract.demand_id = ?2
+               AND contract.source_snapshot_id = ?3 AND contract.source_snapshot_hash = ?18
+               AND contract.task_context_hash = ?15 AND contract.version = 1
+               AND contract.loop_type = ?19 AND contract.goal = ?20
+               AND contract.inputs_json = ?21 AND contract.allowed_actions_json = ?22
+               AND contract.forbidden_actions_json = ?23 AND contract.success_criteria_json = ?24
+               AND contract.stop_conditions_json = ?25 AND contract.violation_conditions_json = ?26
+               AND contract.retry_policy_json = ?27 AND contract.human_decision_points_json = ?28
+               AND contract.verification_commands_json = ?29 AND contract.evidence_required_json = ?30
+               AND contract.downstream_effects_json = ?31 AND contract.decision_boundary_json = ?32
+               AND contract.max_attempts = ?33 AND contract.max_wall_clock_seconds = ?34
+               AND contract.no_progress_attempts = ?35 AND contract.command_timeout_seconds = ?36
+               AND contract.max_output_bytes = ?37 AND contract.max_agent_turns = ?38
+               AND contract.replaces_contract_id = ?39 AND contract.origin_change_intake_id = ?5
+               AND snapshot.content_hash = ?18
+               AND old_task.status = 'change_requested'
+               AND (
+                 (?43 = 0 AND snapshot.status = 'current'
+                  AND contract.status = 'draft' AND task.status = 'not_started'
+                  AND old_contract.status = 'confirmed' AND demand.status = 'change_requested')
+                 OR
+                 (?43 = 1
+                  AND (snapshot.status = 'current' OR (
+                    snapshot.status = 'superseded' AND EXISTS(
+                      SELECT 1 FROM source_of_truth_snapshots successor
+                      WHERE successor.demand_id = snapshot.demand_id
+                        AND successor.status = 'current' AND successor.id <> snapshot.id
+                    )
+                  ))
+                  AND (
+                    (contract.status = 'draft' AND task.status = 'not_started'
+                     AND old_contract.status = 'confirmed'
+                     AND demand.status = 'change_requested')
+                    OR
+                    (snapshot.status = 'superseded'
+                     AND contract.status = 'draft' AND task.status = 'not_started'
+                     AND old_contract.status = 'superseded'
+                     AND demand.status IN (
+                       'planned', 'executing', 'awaiting_acceptance', 'accepted',
+                       'change_requested', 'blocked', 'paused'
+                     ))
+                    OR
+                    (contract.status = 'rejected' AND task.status = 'not_started'
+                     AND old_contract.status = 'confirmed'
+                     AND demand.status = 'change_requested')
+                    OR
+                    (contract.status = 'confirmed' AND old_contract.status = 'superseded'
+                     AND task.status IN (
+                       'ready', 'running', 'verifying', 'change_requested',
+                       'passed', 'warning', 'failed', 'blocked'
+                     )
+                     AND demand.status IN (
+                       'planned', 'executing', 'awaiting_acceptance', 'accepted',
+                       'change_requested', 'blocked', 'paused'
+                     ))
+                    OR
+                    (contract.status = 'superseded' AND old_contract.status = 'superseded'
+                     AND task.status = 'change_requested'
+                     AND demand.status IN ('change_requested', 'planned', 'blocked', 'paused'))
+                  ))
+               )
+               AND (SELECT COUNT(*) FROM delivery_plans WHERE origin_change_intake_id = ?5) = 1
+               AND (SELECT COUNT(*) FROM user_stories WHERE origin_change_intake_id = ?5) = 1
+               AND (SELECT COUNT(*) FROM internal_tasks WHERE origin_change_intake_id = ?5) = 1
+               AND (SELECT COUNT(*) FROM loop_contracts WHERE origin_change_intake_id = ?5) = 1
+             FROM delivery_plans p
+             JOIN user_stories story ON story.id = ?40
+             JOIN internal_tasks task ON task.id = ?41
+             JOIN loop_contracts contract ON contract.id = ?42 AND contract.task_id = task.id
+             JOIN internal_tasks old_task ON old_task.id = ?17
+             JOIN loop_contracts old_contract ON old_contract.id = ?39
+             JOIN demands demand ON demand.id = ?2
+             JOIN source_of_truth_snapshots snapshot ON snapshot.id = ?3
+             WHERE p.id = ?1",
+            params![
+                replacement.plan.id,
+                replacement.plan.demand_id,
+                replacement.plan.source_snapshot_id,
+                replacement.plan.content_hash,
+                replacement.plan.origin_change_intake_id,
+                replacement.plan.replaces_delivery_plan_id,
+                replacement.story.demand_id,
+                replacement.story.title,
+                replacement.story.body,
+                serde_json::to_string(&replacement.story.acceptance_criteria)?,
+                replacement.story.replaces_story_id,
+                replacement.task.project_id,
+                replacement.task.title,
+                replacement.task.body,
+                replacement.task.task_context_hash,
+                replacement.task.planned_contract_goal,
+                replacement.task.replaces_task_id,
+                replacement.contract.source_snapshot_hash,
+                terms.loop_type,
+                terms.goal,
+                serde_json::to_string(&terms.inputs)?,
+                serde_json::to_string(&terms.allowed_actions)?,
+                serde_json::to_string(&terms.forbidden_actions)?,
+                serde_json::to_string(&terms.success_criteria)?,
+                serde_json::to_string(&terms.stop_conditions)?,
+                serde_json::to_string(&terms.violation_conditions)?,
+                serde_json::to_string(&terms.retry_policy)?,
+                serde_json::to_string(&terms.human_decision_points)?,
+                serde_json::to_string(&terms.verification_commands)?,
+                serde_json::to_string(&terms.evidence_required)?,
+                serde_json::to_string(&terms.downstream_effects)?,
+                serde_json::to_string(&terms.decision_boundary)?,
+                terms.budgets.max_attempts,
+                terms.budgets.max_wall_clock_seconds,
+                terms.budgets.no_progress_attempts,
+                terms.budgets.command_timeout_seconds,
+                terms.budgets.max_output_bytes,
+                terms.budgets.max_agent_turns,
+                replacement.contract.replaces_contract_id,
+                replacement.story.id,
+                replacement.task.id,
+                replacement.contract.id,
+                i64::from(allow_historical_progression),
+            ],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .map(|value| value.unwrap_or(false))
+        .map_err(DbError::from)
 }
 
 fn projection_hashes_from_intent(intent: &MaterializationIntent) -> Result<Value, DbError> {

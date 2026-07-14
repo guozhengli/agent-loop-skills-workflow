@@ -10,27 +10,36 @@ use uuid::Uuid;
 use crate::ai_dev_fs::change_intake::{
     install_record_noclobber, render_record, ChangeIntakeRecordProjection,
 };
+use crate::ai_dev_fs::execution_context::{
+    rendered_confirmed_contract_file, rendered_draft_execution_files,
+};
 use crate::ai_dev_fs::file_transaction::{read, remove};
 use crate::change_intake_authority::{authority_digest, committed_authority_digest};
 use crate::db::repositories::{
-    ChangeIntakeRepository, CompletedMaterializationReconciliation,
-    MalformedMaterializationReconciliation, MaterializationRecoveryCandidate,
+    ChangeIntakeRepository, CompletedMaterializationExpected,
+    CompletedMaterializationReconciliation, MalformedMaterializationReconciliation,
+    MaterializationCommitExpected, MaterializationRecoveryCandidate,
 };
 use crate::db::{Database, DbError};
 use crate::domain::change_intake::{
     ChangeIntakeConfirmation, ChangeIntakeProposal, ChangeIntakeRecord, ChangeIntakeSession,
-    ChangeIntakeStatus, MaterializationIntent, MaterializationIntentStatus, NewChangeIntakeRecord,
-    NewMaterializationIntent,
+    ChangeIntakeStatus, ImplementationCorrectionBlueprint, MaterializationIntent,
+    MaterializationIntentStatus, NewChangeIntakeRecord, NewMaterializationIntent,
+    ReplacementAuthority, ReplacementContractAuthority, ReplacementPlanAuthority,
+    ReplacementStoryAuthority, ReplacementTaskAuthority,
 };
+use crate::domain::discovery::ExecutionArtifactBundle;
 use crate::domain::ids::{
     ChangeIntakeConfirmationId, ChangeIntakeMaterializationIntentId, ChangeIntakeRecordId,
-    ChangeIntakeSessionId,
+    ChangeIntakeSessionId, LoopContractId, SourceOfTruthSnapshotId, TaskId,
 };
+use crate::domain::loop_contract::TaskLoopContractTerms;
 use crate::domain::policy::PolicyPresentationReference;
 use crate::services::change_intake_service::{
     canonical_confirmation_subject_hash, canonical_proposal_hash, ChangeIntakeService,
     ChangeIntakeServiceError,
 };
+use crate::verification::runner::VerificationCommand;
 
 const LEASE_SECONDS: i64 = 30;
 
@@ -69,6 +78,7 @@ pub enum ChangeIntakeMaterializerError {
 struct PersistedExpectedState {
     record: PersistedRecord,
     output_refs: Value,
+    replacement: Option<ReplacementAuthority>,
     authority_hash: String,
 }
 
@@ -117,6 +127,7 @@ struct AuthoritativeIntent {
     projection: Value,
     owned_paths: Vec<String>,
     record: NewChangeIntakeRecord,
+    replacement: Option<ReplacementAuthority>,
 }
 
 #[derive(Clone)]
@@ -162,7 +173,8 @@ impl ChangeIntakeMaterializer {
         let proposal = repository
             .find_current_proposal(session_id)?
             .ok_or(ChangeIntakeMaterializerError::Conflict)?;
-        let candidate = candidate_intent(&session, &proposal, &confirmation, String::new())?;
+        let candidate =
+            candidate_intent(&self.db, &session, &proposal, &confirmation, String::new())?;
 
         if let Some(existing) = repository.find_materialization_intent_for_session(session_id)? {
             return Ok(existing);
@@ -472,12 +484,16 @@ impl ChangeIntakeMaterializer {
         self.hooks.after_projection_audit(&intent);
         let expected_confirmation = authoritative.confirmation;
         let record = authoritative.record;
+        let expected_state = authoritative.expected_state;
         let commit = repository.commit_materialization(
             &intent.id,
             owner,
             intent.state_revision,
-            &expected_confirmation,
-            &record,
+            MaterializationCommitExpected {
+                confirmation: &expected_confirmation,
+                record: &record,
+                expected_state: &expected_state,
+            },
             |stored_intent| validate_files_in_transaction(&project_root, stored_intent),
         );
         if let Err(error) = commit {
@@ -518,13 +534,18 @@ impl ChangeIntakeMaterializer {
         validate_canonical_authority(&session, &proposal, &confirmation)?;
         let authority_hash = committed_authority_digest(&self.db, &session.id)
             .map_err(map_materialization_db_error)?;
-        let authoritative = candidate_intent(&session, &proposal, &confirmation, authority_hash)?;
+        let authoritative =
+            candidate_intent(&self.db, &session, &proposal, &confirmation, authority_hash)?;
         validate_intent_against_authoritative(intent, &authoritative, false)?;
         let project_root = self.project_root(&intent.session_id)?;
         let projection = persisted_projection(intent)?;
         validate_owned_paths(intent, &projection)?;
-        audit_projection(&project_root, &projection)
-            .map_err(ChangeIntakeMaterializerError::Integrity)?;
+        audit_committed_projection(
+            &project_root,
+            &projection,
+            authoritative.replacement.as_ref(),
+        )
+        .map_err(ChangeIntakeMaterializerError::Integrity)?;
         let expected = authoritative.record;
         let stored = ChangeIntakeRepository::new(self.db.clone())
             .find_record_for_session(&intent.session_id)?
@@ -534,6 +555,12 @@ impl ChangeIntakeMaterializer {
         if !record_matches(&stored, &expected) {
             return Err(ChangeIntakeMaterializerError::Integrity(
                 "committed intent 与最终记录不一致".to_string(),
+            ));
+        }
+        let persisted = persisted_expected(intent)?;
+        if !repository.replacement_authority_matches(persisted.replacement.as_ref(), true)? {
+            return Err(ChangeIntakeMaterializerError::Integrity(
+                "committed intent 与替代执行权威不一致".to_string(),
             ));
         }
         Ok(stored)
@@ -563,6 +590,20 @@ impl ChangeIntakeMaterializer {
         }
     }
 
+    pub(crate) fn confirmed_replacement_authority(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+    ) -> Result<ReplacementAuthority, ChangeIntakeMaterializerError> {
+        let repository = ChangeIntakeRepository::new(self.db.clone());
+        let intent = repository
+            .find_materialization_intent_for_session(session_id)?
+            .ok_or(ChangeIntakeMaterializerError::NotFound)?;
+        self.validate_committed(&intent)?;
+        persisted_expected(&intent)?
+            .replacement
+            .ok_or(ChangeIntakeMaterializerError::Conflict)
+    }
+
     fn reconcile_completed_rows(
         &self,
         repository: &ChangeIntakeRepository,
@@ -571,15 +612,19 @@ impl ChangeIntakeMaterializer {
         owner: &str,
     ) -> Result<MaterializationOutcome, ChangeIntakeMaterializerError> {
         let expected_record = record_from_intent(&intent)?;
+        let expected_state = intent.expected_state.clone();
         self.hooks.before_completed_seal(&intent);
         match repository
             .reconcile_completed_materialization(
                 &intent.id,
                 owner,
                 intent.state_revision,
-                &expected_record,
+                CompletedMaterializationExpected {
+                    record: &expected_record,
+                    expected_state: &expected_state,
+                    blocked_reason: "已提交的变更受理记录完整性校验失败，执行已阻断",
+                },
                 |stored_intent| validate_files_in_transaction(project_root, stored_intent),
-                "已提交的变更受理记录完整性校验失败，执行已阻断",
             )
             .map_err(map_materialization_db_error)?
         {
@@ -715,7 +760,8 @@ impl ChangeIntakeMaterializer {
             .ok_or(ChangeIntakeMaterializerError::Conflict)?;
         let authority_hash = authority_digest(&self.db, &session.id)?;
         validate_canonical_authority(session, &proposal, &confirmation)?;
-        let authoritative = candidate_intent(session, &proposal, &confirmation, authority_hash)?;
+        let authoritative =
+            candidate_intent(&self.db, session, &proposal, &confirmation, authority_hash)?;
         validate_intent_against_authoritative(
             intent,
             &authoritative,
@@ -815,6 +861,7 @@ impl ChangeIntakeMaterializer {
 }
 
 fn candidate_intent(
+    db: &Database,
     session: &ChangeIntakeSession,
     proposal: &ChangeIntakeProposal,
     confirmation: &ChangeIntakeConfirmation,
@@ -830,13 +877,22 @@ fn candidate_intent(
         "change_intake_materialization_intent",
         &[confirmation.id.as_str()],
     ));
-    let output_ids = json!({"record_id": record_id.as_str()});
+    let replacement = replacement_authority(db, session, confirmation)?;
+    let output_ids = match replacement.as_ref() {
+        Some(replacement) => json!({
+            "record_id": record_id.as_str(),
+            "replacement_delivery_plan_id": replacement.plan.id,
+            "replacement_story_id": replacement.story.id,
+            "replacement_task_id": replacement.task.id,
+            "replacement_contract_id": replacement.contract.id,
+        }),
+        None => json!({"record_id": record_id.as_str()}),
+    };
     let record_path = format!(
         ".ai-dev/change-intake/{}/{}/record.md",
         session.demand_id, session.id
     );
-    let temp_path = format!("{record_path}.{}.tmp", intent_id.as_str());
-    let bytes = render_record(&ChangeIntakeRecordProjection {
+    let record_bytes = render_record(&ChangeIntakeRecordProjection {
         record_id: record_id.as_str(),
         intake_id: session.id.as_str(),
         project_id: session.project_id.as_str(),
@@ -856,8 +912,8 @@ fn candidate_intent(
         presentation_hash: &session.presentation.presentation_hash,
         presentation_acknowledgement_id: session.presentation_acknowledgement_id.as_str(),
     })?;
-    let record_hash = sha256(&bytes);
-    let bytes = String::from_utf8(bytes)
+    let record_hash = sha256(&record_bytes);
+    let record_bytes = String::from_utf8(record_bytes)
         .map_err(|_| ChangeIntakeMaterializerError::Integrity("记录不是 UTF-8".to_string()))?;
     let expected = PersistedExpectedState {
         record: PersistedRecord {
@@ -879,6 +935,7 @@ fn candidate_intent(
             record_hash: record_hash.clone(),
         },
         output_refs: output_ids.clone(),
+        replacement: replacement.clone(),
         authority_hash,
     };
     let record = NewChangeIntakeRecord {
@@ -898,6 +955,31 @@ fn candidate_intent(
         record_path: record_path.clone(),
         record_hash: record_hash.clone(),
     };
+    let mut files = vec![PersistedFile {
+        path: record_path.clone(),
+        bytes: record_bytes,
+        sha256: record_hash,
+    }];
+    if let Some(replacement) = replacement.as_ref() {
+        let bundle = replacement_execution_bundle(replacement);
+        for (path, bytes) in rendered_draft_execution_files(&bundle) {
+            let path = path.to_string_lossy().into_owned();
+            files.push(PersistedFile {
+                path,
+                sha256: sha256(bytes.as_bytes()),
+                bytes,
+            });
+        }
+    }
+    let owned_paths = files
+        .iter()
+        .flat_map(|file| {
+            [
+                file.path.clone(),
+                format!("{}.{}.tmp", file.path, intent_id.as_str()),
+            ]
+        })
+        .collect();
     Ok(AuthoritativeIntent {
         id: intent_id,
         confirmation: confirmation.clone(),
@@ -906,16 +988,179 @@ fn candidate_intent(
         route: confirmation.selected_route,
         expected_state: serde_json::to_value(expected)?,
         output_ids,
-        projection: serde_json::to_value(PersistedProjection {
-            files: vec![PersistedFile {
-                path: record_path.clone(),
-                bytes,
-                sha256: record_hash,
-            }],
-        })?,
-        owned_paths: vec![record_path, temp_path],
+        projection: serde_json::to_value(PersistedProjection { files })?,
+        owned_paths,
         record,
+        replacement,
     })
+}
+
+fn replacement_authority(
+    db: &Database,
+    session: &ChangeIntakeSession,
+    confirmation: &ChangeIntakeConfirmation,
+) -> Result<Option<ReplacementAuthority>, ChangeIntakeMaterializerError> {
+    if confirmation.selected_route
+        != crate::domain::change_intake::ChangeRoute::ImplementationCorrection
+    {
+        return Ok(None);
+    }
+    let blueprint: ImplementationCorrectionBlueprint =
+        serde_json::from_value(confirmation.selected_blueprint.clone())?;
+    if blueprint.replacement_task.verification_commands.is_empty()
+        || blueprint
+            .replacement_task
+            .verification_commands
+            .iter()
+            .any(|command| !VerificationCommand::is_registered(command))
+    {
+        return Err(ChangeIntakeMaterializerError::Integrity(
+            "替代任务包含未注册的验证命令".to_string(),
+        ));
+    }
+    let (old_plan_id, old_story_id, snapshot_hash): (String, String, String) =
+        db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT t.delivery_plan_id, t.story_id, snap.content_hash
+                     FROM internal_tasks t
+                     JOIN source_of_truth_snapshots snap ON snap.id = t.source_snapshot_id
+                     WHERE t.id = ?1 AND t.demand_id = ?2 AND t.project_id = ?3
+                       AND t.source_snapshot_id = ?4",
+                    rusqlite::params![
+                        session.task_id.as_str(),
+                        session.demand_id.as_str(),
+                        session.project_id.as_str(),
+                        session.source_snapshot_id.as_str(),
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(DbError::from)
+        })?;
+    let plan_id = stable_id("delivery_plan", &[confirmation.id.as_str()]);
+    let story_id = stable_id("story", &[confirmation.id.as_str()]);
+    let task_id = stable_id("task", &[confirmation.id.as_str()]);
+    let contract_id = stable_id("contract", &[confirmation.id.as_str()]);
+    let plan_hash = sha256(&serde_json::to_vec(&confirmation.selected_blueprint)?);
+    let task_context_hash = replacement_task_context_hash(
+        session.source_snapshot_id.as_str(),
+        &snapshot_hash,
+        &blueprint.replacement_story.acceptance_criteria,
+        &blueprint.replacement_task.title,
+        &blueprint.replacement_task.body,
+    )?;
+    let mut terms = TaskLoopContractTerms::for_task(
+        &blueprint.replacement_task.goal,
+        &blueprint.replacement_story.acceptance_criteria,
+    );
+    append_unique(
+        &mut terms.allowed_actions,
+        &blueprint.contract_scope.allowed_actions,
+    );
+    append_unique(
+        &mut terms.forbidden_actions,
+        &blueprint.contract_scope.forbidden_actions,
+    );
+    append_unique(
+        &mut terms.human_decision_points,
+        &blueprint.contract_scope.human_decision_points,
+    );
+    terms.verification_commands = blueprint.replacement_task.verification_commands.clone();
+    Ok(Some(ReplacementAuthority {
+        plan: ReplacementPlanAuthority {
+            id: plan_id.clone(),
+            demand_id: session.demand_id.to_string(),
+            source_snapshot_id: session.source_snapshot_id.to_string(),
+            content_hash: plan_hash,
+            origin_change_intake_id: session.id.to_string(),
+            replaces_delivery_plan_id: old_plan_id,
+        },
+        story: ReplacementStoryAuthority {
+            id: story_id.clone(),
+            demand_id: session.demand_id.to_string(),
+            delivery_plan_id: plan_id.clone(),
+            source_snapshot_id: session.source_snapshot_id.to_string(),
+            title: blueprint.replacement_story.title,
+            body: blueprint.replacement_story.body,
+            acceptance_criteria: blueprint.replacement_story.acceptance_criteria,
+            origin_change_intake_id: session.id.to_string(),
+            replaces_story_id: old_story_id,
+        },
+        task: ReplacementTaskAuthority {
+            id: task_id.clone(),
+            story_id,
+            demand_id: session.demand_id.to_string(),
+            project_id: session.project_id.to_string(),
+            delivery_plan_id: plan_id,
+            source_snapshot_id: session.source_snapshot_id.to_string(),
+            loop_contract_id: contract_id.clone(),
+            title: blueprint.replacement_task.title,
+            body: blueprint.replacement_task.body,
+            task_context_hash: task_context_hash.clone(),
+            planned_contract_goal: blueprint.replacement_task.goal,
+            origin_change_intake_id: session.id.to_string(),
+            replaces_task_id: session.task_id.to_string(),
+        },
+        contract: ReplacementContractAuthority {
+            id: contract_id,
+            project_id: session.project_id.to_string(),
+            demand_id: session.demand_id.to_string(),
+            task_id,
+            source_snapshot_id: session.source_snapshot_id.to_string(),
+            source_snapshot_hash: snapshot_hash,
+            task_context_hash,
+            terms,
+            origin_change_intake_id: session.id.to_string(),
+            replaces_contract_id: session.loop_contract_id.to_string(),
+        },
+    }))
+}
+
+fn replacement_execution_bundle(replacement: &ReplacementAuthority) -> ExecutionArtifactBundle {
+    ExecutionArtifactBundle {
+        task_id: TaskId::new(&replacement.task.id),
+        task_title: replacement.task.title.clone(),
+        task_body: replacement.task.body.clone(),
+        task_context_hash: replacement.task.task_context_hash.clone(),
+        acceptance_criteria: replacement.story.acceptance_criteria.clone(),
+        contract_id: LoopContractId::new(&replacement.contract.id),
+        source_snapshot_id: SourceOfTruthSnapshotId::new(&replacement.contract.source_snapshot_id),
+        source_snapshot_hash: replacement.contract.source_snapshot_hash.clone(),
+        contract: replacement.contract.terms.clone(),
+    }
+}
+
+#[derive(Serialize)]
+struct ReplacementTaskContext<'a> {
+    snapshot_id: &'a str,
+    snapshot_hash: &'a str,
+    acceptance_criteria: &'a [String],
+    title: &'a str,
+    body: &'a str,
+}
+
+fn replacement_task_context_hash(
+    snapshot_id: &str,
+    snapshot_hash: &str,
+    acceptance_criteria: &[String],
+    title: &str,
+    body: &str,
+) -> Result<String, ChangeIntakeMaterializerError> {
+    Ok(sha256(&serde_json::to_vec(&ReplacementTaskContext {
+        snapshot_id,
+        snapshot_hash,
+        acceptance_criteria,
+        title,
+        body,
+    })?))
+}
+
+fn append_unique(target: &mut Vec<String>, additional: &[String]) {
+    for value in additional {
+        if !target.contains(value) {
+            target.push(value.clone());
+        }
+    }
 }
 
 fn validate_canonical_authority(
@@ -1054,35 +1299,44 @@ fn validate_owned_paths(
     intent: &MaterializationIntent,
     projection: &PersistedProjection,
 ) -> Result<(), ChangeIntakeMaterializerError> {
+    let expected = persisted_expected(intent)?;
     let expected_prefix = format!(
         ".ai-dev/change-intake/{}/{}/",
-        persisted_expected(intent)?.record.demand_id,
-        intent.session_id
+        expected.record.demand_id, intent.session_id
     );
     let projected = projection
         .files
         .iter()
         .map(|file| file.path.clone())
         .collect::<Vec<_>>();
-    if projected.len() != 1 {
+    let expected_projected = match expected.replacement.as_ref() {
+        Some(replacement) => vec![
+            format!("{expected_prefix}record.md"),
+            format!(".ai-dev/tasks/{}/task.md", replacement.task.id),
+            format!(".ai-dev/tasks/{}/task-context.md", replacement.task.id),
+            format!(".ai-dev/tasks/{}/progress.md", replacement.task.id),
+            format!(".ai-dev/tasks/{}/findings.md", replacement.task.id),
+            format!(".ai-dev/tasks/{}/decisions.md", replacement.task.id),
+            format!(".ai-dev/loop-contracts/{}.md", replacement.contract.id),
+        ],
+        None => vec![format!("{expected_prefix}record.md")],
+    };
+    if projected != expected_projected {
         return Err(ChangeIntakeMaterializerError::Integrity(
             "owned_paths 包含非本 intent 的路径".to_string(),
         ));
     }
-    let expected_temp = format!("{}.{}.tmp", projected[0], intent.id.as_str());
-    if intent.owned_paths != vec![projected[0].clone(), expected_temp.clone()]
-        || projected.iter().any(|path| {
-            !path.starts_with(&expected_prefix)
-                || path != &format!("{expected_prefix}record.md")
-                || Path::new(path).is_absolute()
+    let expected_owned = projected
+        .iter()
+        .flat_map(|path| [path.clone(), format!("{path}.{}.tmp", intent.id.as_str())])
+        .collect::<Vec<_>>();
+    if intent.owned_paths != expected_owned
+        || expected_owned.iter().any(|path| {
+            Path::new(path).is_absolute()
                 || Path::new(path)
                     .components()
                     .any(|component| !matches!(component, std::path::Component::Normal(_)))
         })
-        || Path::new(&expected_temp).is_absolute()
-        || Path::new(&expected_temp)
-            .components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
     {
         return Err(ChangeIntakeMaterializerError::Integrity(
             "owned_paths 包含非本 intent 的路径".to_string(),
@@ -1110,6 +1364,30 @@ fn audit_projection(project_root: &Path, projection: &PersistedProjection) -> Re
         let destination = project_root.join(&file.path);
         let actual = read(project_root, &destination).map_err(|error| error.to_string())?;
         if actual != file.bytes.as_bytes() || sha256(&actual) != file.sha256 {
+            return Err(format!("文件完整性校验失败: {}", file.path));
+        }
+    }
+    Ok(())
+}
+
+fn audit_committed_projection(
+    project_root: &Path,
+    projection: &PersistedProjection,
+    replacement: Option<&ReplacementAuthority>,
+) -> Result<(), String> {
+    let confirmed_contract = replacement.map(|replacement| {
+        let bundle = replacement_execution_bundle(replacement);
+        let (path, bytes) = rendered_confirmed_contract_file(&bundle);
+        (path.to_string_lossy().into_owned(), bytes)
+    });
+    for file in &projection.files {
+        let destination = project_root.join(&file.path);
+        let actual = read(project_root, &destination).map_err(|error| error.to_string())?;
+        let draft_matches = actual == file.bytes.as_bytes() && sha256(&actual) == file.sha256;
+        let confirmed_matches = confirmed_contract
+            .as_ref()
+            .is_some_and(|(path, bytes)| path == &file.path && actual == bytes.as_bytes());
+        if !draft_matches && !confirmed_matches {
             return Err(format!("文件完整性校验失败: {}", file.path));
         }
     }

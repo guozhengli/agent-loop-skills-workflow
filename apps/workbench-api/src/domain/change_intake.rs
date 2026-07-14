@@ -8,6 +8,7 @@ use super::ids::{
     ChangeIntakeSessionId, DemandId, LoopContractId, PolicyAcknowledgementId,
     PolicyPresentationAcknowledgementId, ProjectId, RunId, SourceOfTruthSnapshotId, TaskId,
 };
+use super::loop_contract::TaskLoopContractTerms;
 use super::policy::{PolicyPresentationReference, PolicyReference};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +219,73 @@ pub struct ImplementationCorrectionRouteBlueprint {
     pub available: bool,
     pub unavailable_reason: Option<String>,
     pub blueprint: Option<ImplementationCorrectionBlueprint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacementAuthority {
+    pub plan: ReplacementPlanAuthority,
+    pub story: ReplacementStoryAuthority,
+    pub task: ReplacementTaskAuthority,
+    pub contract: ReplacementContractAuthority,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacementPlanAuthority {
+    pub id: String,
+    pub demand_id: String,
+    pub source_snapshot_id: String,
+    pub content_hash: String,
+    pub origin_change_intake_id: String,
+    pub replaces_delivery_plan_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacementStoryAuthority {
+    pub id: String,
+    pub demand_id: String,
+    pub delivery_plan_id: String,
+    pub source_snapshot_id: String,
+    pub title: String,
+    pub body: String,
+    pub acceptance_criteria: Vec<String>,
+    pub origin_change_intake_id: String,
+    pub replaces_story_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacementTaskAuthority {
+    pub id: String,
+    pub story_id: String,
+    pub demand_id: String,
+    pub project_id: String,
+    pub delivery_plan_id: String,
+    pub source_snapshot_id: String,
+    pub loop_contract_id: String,
+    pub title: String,
+    pub body: String,
+    pub task_context_hash: String,
+    pub planned_contract_goal: String,
+    pub origin_change_intake_id: String,
+    pub replaces_task_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacementContractAuthority {
+    pub id: String,
+    pub project_id: String,
+    pub demand_id: String,
+    pub task_id: String,
+    pub source_snapshot_id: String,
+    pub source_snapshot_hash: String,
+    pub task_context_hash: String,
+    pub terms: TaskLoopContractTerms,
+    pub origin_change_intake_id: String,
+    pub replaces_contract_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

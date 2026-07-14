@@ -261,8 +261,8 @@ async fn contract_review_preserves_full_boundary_and_confirmation_gate() {
             .join(format!("{contract_id}.md")),
     )
     .unwrap();
-    assert!(contract_projection.contains("- Status: `confirmed`"));
-    assert!(contract_projection.contains("User confirmation recorded"));
+    assert!(contract_projection.contains("- 状态：`confirmed`"));
+    assert!(contract_projection.contains("已记录用户确认"));
 }
 
 #[tokio::test]
@@ -299,7 +299,7 @@ async fn draft_contract_verification_commands_can_be_updated_before_confirmation
             .join(format!("{contract_id}.md")),
     )
     .unwrap();
-    assert!(projection.contains("## Verification Commands\n\n- make test"));
+    assert!(projection.contains("## 验证命令\n\n- make test"));
 
     let confirmed = fixture
         .request(
@@ -393,7 +393,7 @@ async fn retrying_contract_confirmation_is_idempotent_and_keeps_the_confirmed_pr
             .join(format!("{contract_id}.md")),
     )
     .unwrap();
-    assert!(projection.contains("- Status: `confirmed`"));
+    assert!(projection.contains("- 状态：`confirmed`"));
 }
 
 #[tokio::test]

@@ -829,7 +829,7 @@ git commit -m "feat: add recoverable change materialization"
 - Test: `apps/workbench-api/tests/change_intake_implementation_correction.rs`
 - Test: `apps/workbench-api/tests/contract_binding_invariants.rs`
 
-- [ ] **Step 1: Write failing replacement-chain tests**
+- [x] **Step 1: Write failing replacement-chain tests**
 
 Assert materialization creates exactly one replacement plan/story/task/draft contract with:
 
@@ -844,26 +844,26 @@ same current Source of Truth snapshot
 
 Before new contract confirmation, run API remains locked and old objects remain immutable. Contract confirmation atomically supersedes old contract, confirms new contract, makes new task ready and demand planned.
 
-- [ ] **Step 2: Run tests and verify RED**
+- [x] **Step 2: Run tests and verify RED**
 
 ```bash
 cd apps/workbench-api
 cargo test --test change_intake_implementation_correction --test contract_binding_invariants -- --nocapture
 ```
 
-- [ ] **Step 3: Implement replacement plan materialization**
+- [x] **Step 3: Implement replacement plan materialization**
 
 Derive plan content hash only from the confirmed expanded blueprint. Verification commands must parse through the existing command registry.
 
-- [ ] **Step 4: Extend controlled-plan validation in `ContractService`**
+- [x] **Step 4: Extend controlled-plan validation in `ContractService`**
 
 Accept either completed Discovery origin or completed/integrity-valid Change Intake replacement origin. Revalidate record file hash, output refs, current snapshot and old task `change_requested` status.
 
-- [ ] **Step 5: Implement atomic replacement contract confirmation**
+- [x] **Step 5: Implement atomic replacement contract confirmation**
 
 Use one SQLite transaction and expected statuses. Never allow a confirmed historical contract alone to start a non-ready old task.
 
-- [ ] **Step 6: Run tests and commit**
+- [x] **Step 6: Run tests and commit**
 
 ```bash
 cd apps/workbench-api
