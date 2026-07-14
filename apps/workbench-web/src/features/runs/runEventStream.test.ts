@@ -88,7 +88,7 @@ describe("RunEventStreamParser", () => {
     expect(parsed).toEqual([
       {
         kind: "error",
-        error: "Run event 1 (planning_started) returned invalid JSON"
+        error: "运行事件 1（planning_started）返回了无效 JSON"
       }
     ]);
     expect(parser.closed).toBe(true);
@@ -202,7 +202,7 @@ describe("useRunEventStream", () => {
     );
 
     await waitFor(() => expect(result.current.status).toBe("error"));
-    expect(result.current.error).toBe("browser command authentication required");
+    expect(result.current.error).toBe("写入授权已失效，请从本地工作台入口重新打开页面");
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 

@@ -5,6 +5,7 @@ import {
   WorkbenchApiError,
   type FetchLike
 } from "../../api/client";
+import { localizedRequestError } from "../../localization/zh-CN";
 import {
   RunEventStreamParser,
   TERMINAL_RUN_EVENTS,
@@ -100,7 +101,7 @@ export function useRunEventStream(
             return;
           }
           if (!response.body) {
-            throw new Error("Run event stream response had no readable body");
+            throw new Error("运行事件流没有可读取的响应内容");
           }
           setState((current) => ({ ...current, status: "open", error: null }));
           const reader = response.body.getReader();
@@ -149,7 +150,9 @@ export function useRunEventStream(
           if (!active || abortError(error)) {
             return;
           }
-          const message = error instanceof Error ? error.message : "Run event stream failed";
+          const message = error instanceof WorkbenchApiError
+            ? localizedRequestError(error.status)
+            : "运行事件流连接失败";
           if (error instanceof WorkbenchApiError && [401, 403, 404].includes(error.status)) {
             setState((current) => ({ ...current, status: "error", error: message }));
             return;

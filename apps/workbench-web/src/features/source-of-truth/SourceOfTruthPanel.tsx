@@ -1,6 +1,7 @@
 import { FileCheck2, FileText, Fingerprint } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { SourceOfTruthView } from "../../api/client";
+import { sourceModeLabel } from "../../localization/statusLabels";
 
 export function SourceOfTruthPanel({ source }: { source: SourceOfTruthView }) {
   const [selectedFile, setSelectedFile] = useState(source.files[0]?.name ?? "");
@@ -14,15 +15,15 @@ export function SourceOfTruthPanel({ source }: { source: SourceOfTruthView }) {
   const activeFile = source.files.find((file) => file.name === selectedFile) ?? source.files[0];
 
   return (
-    <section className="source-panel" aria-label="Source of Truth files">
+    <section className="source-panel" aria-label="事实源文件">
       <div className="source-panel-head">
         <div>
-          <span className="thread-kicker">Source of Truth</span>
-          <strong>{source.mode === "frozen" ? `Snapshot v${source.snapshot?.version}` : "Demand draft"}</strong>
+          <span className="thread-kicker">事实源</span>
+          <strong>{source.mode === "frozen" ? `快照 v${source.snapshot?.version}` : "需求草稿"}</strong>
         </div>
         <span className={`source-mode ${source.mode}`}>
           {source.mode === "frozen" ? <FileCheck2 size={13} aria-hidden="true" /> : <FileText size={13} aria-hidden="true" />}
-          {source.mode}
+          {sourceModeLabel(source.mode)}
         </span>
       </div>
 
@@ -34,7 +35,7 @@ export function SourceOfTruthPanel({ source }: { source: SourceOfTruthView }) {
         </div>
       )}
 
-      <div className="source-file-tabs" role="tablist" aria-label="Source files">
+      <div className="source-file-tabs" role="tablist" aria-label="事实源文件列表">
         {source.files.map((file) => (
           <button
             key={file.name}
@@ -56,7 +57,7 @@ export function SourceOfTruthPanel({ source }: { source: SourceOfTruthView }) {
           <pre><code>{activeFile.content}</code></pre>
         </div>
       ) : (
-        <p className="inspector-empty">No Source of Truth files are available.</p>
+        <p className="inspector-empty">当前没有可用的事实源文件。</p>
       )}
     </section>
   );

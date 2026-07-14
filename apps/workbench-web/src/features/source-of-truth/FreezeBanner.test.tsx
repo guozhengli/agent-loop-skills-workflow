@@ -14,9 +14,9 @@ describe("FreezeBanner", () => {
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Confirm and freeze" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认并冻结" }));
 
     expect(onFreeze).toHaveBeenCalledTimes(1);
-    expect(screen.getByText(/7 Source of Truth files/i)).toBeInTheDocument();
+    expect(screen.getByText(/7 个事实源文件/)).toBeInTheDocument();
   });
 });

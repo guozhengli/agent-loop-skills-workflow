@@ -4,11 +4,11 @@ import type { RunSummary, TaskEvidence } from "../../api/client";
 import type { RunStreamEvent } from "./runEventStream";
 
 const STAGES = [
-  { label: "Planning", started: "planning_started", completed: "planning_completed" },
-  { label: "Execution", started: "execution_started", completed: "execution_completed" },
-  { label: "Verification", started: "verification_started", completed: "verification_completed" },
-  { label: "Review", started: "review_started", completed: "review_completed" },
-  { label: "Evidence", started: "iteration_persisted", completed: "run_passed" }
+  { label: "规划", started: "planning_started", completed: "planning_completed" },
+  { label: "执行", started: "execution_started", completed: "execution_completed" },
+  { label: "验证", started: "verification_started", completed: "verification_completed" },
+  { label: "审查", started: "review_started", completed: "review_completed" },
+  { label: "证据", started: "iteration_persisted", completed: "run_passed" }
 ] as const;
 
 type StageState = "pending" | "current" | "complete";
@@ -22,7 +22,7 @@ interface Props {
 export function RunStageStrip({ run, evidence, events }: Props) {
   const progress = stageProgress(run, evidence, events);
   return (
-    <ol className="run-stage-strip" aria-label="Run stages">
+    <ol className="run-stage-strip" aria-label="运行阶段">
       {STAGES.map((stage, index) => {
         const state = stageState(index, progress);
         return (
@@ -30,7 +30,7 @@ export function RunStageStrip({ run, evidence, events }: Props) {
             key={stage.label}
             className={`run-stage ${state}`}
             data-state={state}
-            aria-label={`${stage.label} ${state}`}
+            aria-label={`${stage.label} ${stageStateLabel(state)}`}
           >
             <span className="run-stage-icon" aria-hidden="true">
               {state === "complete" ? (
@@ -47,6 +47,10 @@ export function RunStageStrip({ run, evidence, events }: Props) {
       })}
     </ol>
   );
+}
+
+function stageStateLabel(state: StageState) {
+  return state === "complete" ? "已完成" : state === "current" ? "进行中" : "待开始";
 }
 
 interface StageProgress {

@@ -1,7 +1,11 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import type { KnowledgeCandidate, KnowledgeFeedbackResult } from "../../api/client";
+import {
+  WorkbenchApiError,
+  type KnowledgeCandidate,
+  type KnowledgeFeedbackResult
+} from "../../api/client";
 import { KnowledgeCandidateCard } from "./KnowledgeCandidateCard";
 
 describe("KnowledgeCandidateCard", () => {
@@ -11,8 +15,8 @@ describe("KnowledgeCandidateCard", () => {
       <KnowledgeCandidateCard candidate={candidate()} feedback={null} onFeedback={onFeedback} />
     );
 
-    const useful = screen.getByRole("button", { name: "Mark knowledge useful" });
-    expect(useful).toHaveAttribute("title", "Mark knowledge useful");
+    const useful = screen.getByRole("button", { name: "标记为有帮助" });
+    expect(useful).toHaveAttribute("title", "标记为有帮助");
     fireEvent.click(useful);
     fireEvent.click(useful);
 
@@ -26,11 +30,11 @@ describe("KnowledgeCandidateCard", () => {
       <KnowledgeCandidateCard candidate={candidate()} feedback={null} onFeedback={onFeedback} />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Mark knowledge not useful" }));
+    fireEvent.click(screen.getByRole("button", { name: "标记为无帮助" }));
     await waitFor(() => expect(onFeedback).toHaveBeenCalledWith("knowledge_1", -1, undefined));
-    await waitFor(() => expect(screen.getByText("Not useful")).toBeInTheDocument());
-    expect(screen.getByText("rejected")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Mark knowledge useful" })).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText("无帮助")).toBeInTheDocument());
+    expect(screen.getByText("已拒绝")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "标记为有帮助" })).not.toBeInTheDocument();
   });
 
   it("restores immutable feedback supplied after reload", () => {
@@ -46,8 +50,24 @@ describe("KnowledgeCandidateCard", () => {
       />
     );
 
-    expect(screen.getByText("Useful")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Mark knowledge not useful" })).not.toBeInTheDocument();
+    expect(screen.getByText("有帮助")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "标记为无帮助" })).not.toBeInTheDocument();
+  });
+
+  it("does not expose an English backend error to the user", async () => {
+    const onFeedback = vi.fn().mockRejectedValue(
+      new WorkbenchApiError(409, "knowledge feedback already exists")
+    );
+    render(
+      <KnowledgeCandidateCard candidate={candidate()} feedback={null} onFeedback={onFeedback} />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "标记为有帮助" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "当前状态已发生变化，请刷新后重试"
+    );
+    expect(screen.queryByText("knowledge feedback already exists")).not.toBeInTheDocument();
   });
 
   it("ignores feedback returned for a previously selected candidate", async () => {
@@ -59,7 +79,7 @@ describe("KnowledgeCandidateCard", () => {
     const { rerender } = render(
       <KnowledgeCandidateCard candidate={candidate()} feedback={null} onFeedback={onFeedback} />
     );
-    fireEvent.click(screen.getByRole("button", { name: "Mark knowledge useful" }));
+    fireEvent.click(screen.getByRole("button", { name: "标记为有帮助" }));
 
     rerender(
       <KnowledgeCandidateCard
@@ -72,8 +92,8 @@ describe("KnowledgeCandidateCard", () => {
 
     await waitFor(() => expect(onFeedback).toHaveBeenCalledTimes(1));
     expect(screen.getByText("Second candidate")).toBeInTheDocument();
-    expect(screen.queryByText("Useful")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Mark knowledge useful" })).toBeInTheDocument();
+    expect(screen.queryByText("有帮助")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "标记为有帮助" })).toBeInTheDocument();
   });
 });
 

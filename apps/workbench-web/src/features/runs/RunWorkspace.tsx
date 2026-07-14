@@ -6,6 +6,7 @@ import type { RunStreamEvent } from "./runEventStream";
 import { RunEventTimeline } from "./RunEventTimeline";
 import { RunStageStrip } from "./RunStageStrip";
 import type { RunStreamStatus } from "./useRunEventStream";
+import { runStatusLabel } from "../../localization/statusLabels";
 
 interface Props {
   contract: LoopContractReview;
@@ -44,12 +45,12 @@ export function RunWorkspace({
       <RunStageStrip run={run} evidence={evidence} events={events} />
       <header className="run-workspace-header">
         <div>
-          <span className="thread-kicker">Codex-backed task loop</span>
+          <span className="thread-kicker">Codex 驱动的任务循环</span>
           <h1>{contract.task_title}</h1>
           <p>{contract.terms.goal}</p>
         </div>
         <div className={`run-status-badge ${integrityIssue ? "integrity-invalid" : run?.status ?? "ready"}`}>
-          {integrityIssue ? "Evidence invalid" : statusLabel(run)}
+          {integrityIssue ? "证据完整性异常" : statusLabel(run)}
         </div>
       </header>
 
@@ -64,8 +65,8 @@ export function RunWorkspace({
         <section className="run-timeline-panel" aria-labelledby="run-timeline-title">
           <div className="run-panel-heading">
             <div>
-              <span>Persisted event stream</span>
-              <strong id="run-timeline-title">Execution timeline</strong>
+              <span>持久化事件流</span>
+              <strong id="run-timeline-title">执行时间线</strong>
             </div>
             <span className={`stream-state ${streamStatus}`}>
               {streamLabel(streamStatus, run)}
@@ -77,36 +78,36 @@ export function RunWorkspace({
         {evidence && (
           <>
             <div className={`run-outcome ${readyForAcceptance ? "passed" : integrityIssue ? "integrity-invalid" : retained ? "retained" : "available"}`}>
-              <strong>{readyForAcceptance ? "Ready for acceptance" : integrityIssue ? "Evidence integrity issue" : retained ? "Evidence retained" : "Evidence available"}</strong>
-              <span>{run?.stop_reason ?? evidence.completion_integrity.reason ?? "Bound runtime evidence remains inspectable."}</span>
+              <strong>{readyForAcceptance ? "可以验收" : integrityIssue ? "证据完整性异常" : retained ? "证据已保留" : "证据可查看"}</strong>
+              <span>{run?.stop_reason ?? evidence.completion_integrity.reason ?? "与本次运行绑定的证据仍可检查。"}</span>
             </div>
             <ChangeSummaryThread evidence={evidence} />
           </>
         )}
       </div>
 
-      <footer className="run-control-bar" role="region" aria-label="Run controls">
+      <footer className="run-control-bar" role="region" aria-label="运行控制">
         <div>
-          <strong>{run ? `Attempt ${run.attempt}` : "Ready to run"}</strong>
-          <span>{run ? run.adapter_kind : "Confirmed contract required"}</span>
+          <strong>{run ? `第 ${run.attempt} 次尝试` : "可以运行"}</strong>
+          <span>{run ? run.adapter_kind : "需要已确认的合同"}</span>
         </div>
         <div>
           {!run && (
             <button className="run-button" type="button" disabled={starting} onClick={onStart}>
               {starting ? <LoaderCircle size={14} className="spin" /> : <Play size={14} fill="currentColor" />}
-              Run task
+              运行任务
             </button>
           )}
           {active && (
             <button className="cancel-run-button" type="button" disabled={cancelling} onClick={onCancel}>
               {cancelling ? <LoaderCircle size={14} className="spin" /> : <Square size={13} fill="currentColor" />}
-              Cancel run
+              取消运行
             </button>
           )}
           {run && !active && run.status !== "passed" && (
             <button className="secondary-button" type="button" disabled>
               <RotateCcw size={14} />
-              User decision required
+              需要用户决策
             </button>
           )}
         </div>
@@ -116,22 +117,21 @@ export function RunWorkspace({
 }
 
 function statusLabel(run: RunSummary | null) {
-  if (!run) return "Ready";
-  if (run.status === "passed") return "Run passed";
-  return run.status.replaceAll("_", " ");
+  if (!run) return "就绪";
+  return runStatusLabel(run.status);
 }
 
 function streamLabel(status: RunStreamStatus, run: RunSummary | null) {
   if ((status === "connecting" || status === "reconnecting") && run && !ACTIVE_RUN_STATUSES.has(run.status)) {
-    return "Reconnecting to persisted events";
+    return "正在重新连接持久化事件";
   }
   const labels: Record<RunStreamStatus, string> = {
-    idle: "Stream idle",
-    connecting: "Connecting",
-    open: "Live",
-    reconnecting: "Reconnecting",
-    closed: "Stream complete",
-    error: "Stream error"
+    idle: "事件流空闲",
+    connecting: "连接中",
+    open: "实时",
+    reconnecting: "重新连接中",
+    closed: "事件流已完成",
+    error: "事件流异常"
   };
   return labels[status];
 }

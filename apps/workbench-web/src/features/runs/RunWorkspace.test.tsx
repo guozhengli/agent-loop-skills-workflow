@@ -173,7 +173,17 @@ function evidence(status: RunSummary["status"] = "passed"): TaskEvidence {
       version: "1.0.0",
       content_hash: "acceptance-hash",
       acknowledged: false,
-      acknowledgement_id: null
+      acknowledgement_id: null,
+      presentation: {
+        policy_id: "system.acceptance",
+        policy_version: "1.0.0",
+        policy_hash: "acceptance-hash",
+        locale: "zh-CN",
+        presentation_version: "1.0.0",
+        presentation_hash: "acceptance-presentation-hash"
+      },
+      presentation_acknowledged: false,
+      presentation_acknowledgement_id: null
     },
     acceptance: null,
     acceptance_integrity: { status: "not_available", reason: null, artifact: null },
@@ -208,75 +218,75 @@ describe("RunWorkspace", () => {
   it("maps persisted events onto fixed execution stages", () => {
     render(<RunWorkspace {...workspaceProps()} />);
 
-    const stages = screen.getByRole("list", { name: "Run stages" });
-    expect(screen.getByRole("listitem", { name: "Planning complete" })).toHaveAttribute(
+    const stages = screen.getByRole("list", { name: "运行阶段" });
+    expect(screen.getByRole("listitem", { name: "规划 已完成" })).toHaveAttribute(
       "data-state",
       "complete"
     );
-    expect(screen.getByRole("listitem", { name: "Execution complete" })).toHaveAttribute(
+    expect(screen.getByRole("listitem", { name: "执行 已完成" })).toHaveAttribute(
       "data-state",
       "complete"
     );
-    expect(screen.getByRole("listitem", { name: "Verification pending" })).toHaveAttribute(
+    expect(screen.getByRole("listitem", { name: "验证 待开始" })).toHaveAttribute(
       "data-state",
       "pending"
     );
     expect(withinStageLabels(stages)).toEqual([
-      "Planning",
-      "Execution",
-      "Verification",
-      "Review",
-      "Evidence"
+      "规划",
+      "执行",
+      "验证",
+      "审查",
+      "证据"
     ]);
   });
 
   it("shows high-signal events by default and expands Maker and Checker rows", () => {
     render(<RunWorkspace {...workspaceProps()} />);
 
-    expect(screen.getByText("Planning started")).toBeInTheDocument();
-    expect(screen.getByText("Execution completed")).toBeInTheDocument();
+    expect(screen.getByText("开始规划")).toBeInTheDocument();
+    expect(screen.getByText("执行完成")).toBeInTheDocument();
     expect(screen.queryByText('"turn.started"')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Expand Maker event 2" }));
+    fireEvent.click(screen.getByRole("button", { name: "展开实现事件 2" }));
     expect(screen.getAllByText(/turn.started/)).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Expand Checker event 4" }));
+    fireEvent.click(screen.getByRole("button", { name: "展开审查事件 4" }));
     expect(screen.getAllByText(/turn.started/)).toHaveLength(2);
-    expect(screen.getByRole("region", { name: "Run controls" })).toHaveClass("run-control-bar");
+    expect(screen.getByRole("region", { name: "运行控制" })).toHaveClass("run-control-bar");
   });
 
   it("offers cancel only for active runs and invokes it once", () => {
     const onCancel = vi.fn();
     const { rerender } = render(<RunWorkspace {...workspaceProps({ onCancel })} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Cancel run" }));
+    fireEvent.click(screen.getByRole("button", { name: "取消运行" }));
     expect(onCancel).toHaveBeenCalledTimes(1);
 
     rerender(<RunWorkspace {...workspaceProps({ run: run("passed"), evidence: evidence() })} />);
-    expect(screen.queryByRole("button", { name: "Cancel run" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "取消运行" })).not.toBeInTheDocument();
   });
 
   it("shows passed evidence and leaves final decisions to the acceptance surface", () => {
     render(<RunWorkspace {...workspaceProps({ run: run("passed"), evidence: evidence() })} />);
 
-    expect(screen.getByText("Ready for acceptance")).toBeInTheDocument();
+    expect(screen.getByText("可以验收")).toBeInTheDocument();
     expect(screen.getByText("README.md now contains the accepted vertical slice marker")).toBeInTheDocument();
     expect(screen.getByText("cargo test passed")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Accept" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Request changes" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "接受" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "请求变更" })).not.toBeInTheDocument();
   });
 
   it("retains evidence for blocked, failed, and cancelled runs", () => {
     const { rerender } = render(
       <RunWorkspace {...workspaceProps({ run: run("blocked"), evidence: evidence("blocked") })} />
     );
-    expect(screen.getByText("Evidence retained")).toBeInTheDocument();
+    expect(screen.getByText("证据已保留")).toBeInTheDocument();
     expect(screen.getByText("Verification command: cargo test")).toBeInTheDocument();
 
     for (const status of ["failed", "cancelled"] as const) {
       rerender(
         <RunWorkspace {...workspaceProps({ run: run(status), evidence: evidence(status) })} />
       );
-      expect(screen.getByText("Evidence retained")).toBeInTheDocument();
+      expect(screen.getByText("证据已保留")).toBeInTheDocument();
       expect(screen.getByText("Verification command: cargo test")).toBeInTheDocument();
     }
   });
@@ -293,9 +303,9 @@ describe("RunWorkspace", () => {
       />
     );
 
-    expect(screen.getByText("Run passed")).toBeInTheDocument();
+    expect(document.querySelector(".run-status-badge")).toHaveTextContent("已通过");
     expect(screen.getByText("README.md now contains the accepted vertical slice marker")).toBeInTheDocument();
-    expect(screen.getByText("Reconnecting to persisted events")).toBeInTheDocument();
+    expect(screen.getByText("正在重新连接持久化事件")).toBeInTheDocument();
   });
 
   it("restores active stages from the persisted run stage before SSE events arrive", () => {
@@ -310,11 +320,11 @@ describe("RunWorkspace", () => {
       />
     );
 
-    for (const stage of ["Planning", "Execution", "Verification"]) {
-      expect(screen.getByRole("listitem", { name: `${stage} complete` })).toBeInTheDocument();
+    for (const stage of ["规划", "执行", "验证"]) {
+      expect(screen.getByRole("listitem", { name: `${stage} 已完成` })).toBeInTheDocument();
     }
-    expect(screen.getByRole("listitem", { name: "Review current" })).toBeInTheDocument();
-    expect(screen.getByRole("listitem", { name: "Evidence pending" })).toBeInTheDocument();
+    expect(screen.getByRole("listitem", { name: "审查 进行中" })).toBeInTheDocument();
+    expect(screen.getByRole("listitem", { name: "证据 待开始" })).toBeInTheDocument();
   });
 
   it("uses only the latest iteration when a repair retry starts", () => {
@@ -334,9 +344,9 @@ describe("RunWorkspace", () => {
       />
     );
 
-    expect(screen.getByRole("listitem", { name: "Planning current" })).toBeInTheDocument();
-    for (const stage of ["Execution", "Verification", "Review", "Evidence"]) {
-      expect(screen.getByRole("listitem", { name: `${stage} pending` })).toBeInTheDocument();
+    expect(screen.getByRole("listitem", { name: "规划 进行中" })).toBeInTheDocument();
+    for (const stage of ["执行", "验证", "审查", "证据"]) {
+      expect(screen.getByRole("listitem", { name: `${stage} 待开始` })).toBeInTheDocument();
     }
   });
 
@@ -352,9 +362,9 @@ describe("RunWorkspace", () => {
       />
     );
 
-    expect(screen.getByRole("listitem", { name: "Planning current" })).toBeInTheDocument();
-    for (const stage of ["Execution", "Verification", "Review", "Evidence"]) {
-      expect(screen.getByRole("listitem", { name: `${stage} pending` })).toBeInTheDocument();
+    expect(screen.getByRole("listitem", { name: "规划 进行中" })).toBeInTheDocument();
+    for (const stage of ["执行", "验证", "审查", "证据"]) {
+      expect(screen.getByRole("listitem", { name: `${stage} 待开始` })).toBeInTheDocument();
     }
   });
 
@@ -371,7 +381,7 @@ describe("RunWorkspace", () => {
       />
     );
 
-    expect(screen.getByText("failed", { selector: ".evidence-item-status" })).toBeInTheDocument();
+    expect(screen.getByText("已失败", { selector: ".evidence-item-status" })).toBeInTheDocument();
     expect(screen.getByText("cargo test failed")).toBeInTheDocument();
   });
 
@@ -387,10 +397,10 @@ describe("RunWorkspace", () => {
       />
     );
 
-    expect(screen.getByText("Evidence integrity issue")).toBeInTheDocument();
-    expect(screen.queryByText("Ready for acceptance")).not.toBeInTheDocument();
-    expect(screen.getByRole("listitem", { name: "Evidence pending" })).toBeInTheDocument();
-    expect(screen.getByText("invalid", { selector: ".completion-integrity-status" })).toHaveClass(
+    expect(document.querySelector(".run-status-badge")).toHaveTextContent("证据完整性异常");
+    expect(screen.queryByText("可以验收")).not.toBeInTheDocument();
+    expect(screen.getByRole("listitem", { name: "证据 待开始" })).toBeInTheDocument();
+    expect(screen.getByText("完整性异常", { selector: ".completion-integrity-status" })).toHaveClass(
       "invalid"
     );
   });
@@ -406,8 +416,8 @@ describe("RunWorkspace", () => {
       />
     );
 
-    for (const stage of ["Planning", "Execution", "Verification", "Review", "Evidence"]) {
-      expect(screen.getByRole("listitem", { name: `${stage} pending` })).toBeInTheDocument();
+    for (const stage of ["规划", "执行", "验证", "审查", "证据"]) {
+      expect(screen.getByRole("listitem", { name: `${stage} 待开始` })).toBeInTheDocument();
     }
   });
 

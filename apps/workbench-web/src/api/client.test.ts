@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   acknowledgePolicy,
+  acknowledgePolicyPresentation,
   authenticatedWorkbenchFetch,
   cancelRun,
   createProject,
@@ -166,10 +167,19 @@ describe("fetchHealth", () => {
       version: "1.0.0",
       content_hash: "acceptance-hash"
     };
+    const acceptancePresentation = {
+      policy_id: "system.acceptance",
+      policy_version: "1.0.0",
+      policy_hash: "acceptance-hash",
+      locale: "zh-CN",
+      presentation_version: "1.0.0",
+      presentation_hash: "presentation-hash"
+    } as const;
 
     await startTaskRun("task_1", fetchMock);
     await cancelRun("run_1", fetchMock);
     await acknowledgePolicy("project_1", acceptancePolicy, fetchMock);
+    await acknowledgePolicyPresentation("project_1", acceptancePresentation, fetchMock);
     await recordAcceptance("run_1", "accepted", undefined, fetchMock);
     await recordAcceptance("run_2", "change_requested", "Tighten the edge case", fetchMock);
     await recordKnowledgeFeedback("knowledge_1", 1, "Useful", fetchMock);
@@ -178,6 +188,7 @@ describe("fetchHealth", () => {
       "/api/tasks/task_1/runs",
       "/api/runs/run_1/cancel",
       "/api/projects/project_1/policy-acknowledgements",
+      "/api/projects/project_1/policy-presentation-acknowledgements",
       "/api/runs/run_1/acceptance",
       "/api/runs/run_2/acceptance",
       "/api/knowledge-candidates/knowledge_1/feedback"
@@ -186,6 +197,7 @@ describe("fetchHealth", () => {
       {},
       {},
       acceptancePolicy,
+      acceptancePresentation,
       { decision: "accepted" },
       { decision: "change_requested", reason: "Tighten the edge case" },
       { value: 1, note: "Useful" }
@@ -215,8 +227,8 @@ describe("fetchHealth", () => {
     expect(fetchMock.mock.calls.map(([uri]) => uri)).toEqual([
       "/api/runs/run_1",
       "/api/tasks/task_1/evidence",
-      "/api/system-loop-policies/system.acceptance/versions/1.0.0",
-      "/api/projects/project_1/policy-acknowledgements?policy_id=system.acceptance&version=1.0.0"
+      "/api/system-loop-policies/system.acceptance/versions/1.0.0?locale=zh-CN",
+      "/api/projects/project_1/policy-acknowledgements?locale=zh-CN&policy_id=system.acceptance&version=1.0.0"
     ]);
     for (const [, init] of fetchMock.mock.calls) {
       expect(new Headers(init.headers).has("X-Workbench-Token")).toBe(false);

@@ -1,5 +1,6 @@
 import { Check, FileText, FolderKanban, LockKeyhole, Plus } from "lucide-react";
 import type { Demand, Project } from "../api/client";
+import { demandStatusLabel } from "../localization/statusLabels";
 
 interface Props {
   projects: Project[];
@@ -32,16 +33,16 @@ export function ProjectSidebar({
   const executingDemand = demands.find((demand) => demand.status === "executing") ?? null;
 
   return (
-    <aside className="project-sidebar" aria-label="Projects">
+    <aside className="project-sidebar" aria-label="项目与需求">
       <div className="sidebar-toolbar">
-        <span>Projects</span>
-        <button className="icon-button" type="button" aria-label="Create project" onClick={onCreateProject} title="Create project">
+        <span>项目</span>
+        <button className="icon-button" type="button" aria-label="创建项目" onClick={onCreateProject} title="创建项目">
           <Plus size={15} aria-hidden="true" />
         </button>
       </div>
       <div className="sidebar-scroll">
         {projects.length === 0 ? (
-          <div className="project-empty">No projects registered</div>
+          <div className="project-empty">尚未登记项目</div>
         ) : (
           projects.map((project) => (
             <button
@@ -61,9 +62,9 @@ export function ProjectSidebar({
 
         {selectedProjectId && (
           <>
-            <div className="sidebar-section-label">Demands</div>
+            <div className="sidebar-section-label">需求</div>
             {demands.length === 0 ? (
-              <div className="project-empty compact">No demands yet</div>
+              <div className="project-empty compact">尚无需求</div>
             ) : (
               demands.map((demand) => (
                 <button
@@ -75,7 +76,7 @@ export function ProjectSidebar({
                   <FileText size={14} aria-hidden="true" />
                   <span className="row-copy">
                     <strong>{demand.title}</strong>
-                    <small>{demand.status}</small>
+                    <small>{demandStatusLabel(demand.status)}</small>
                   </span>
                 </button>
               ))
@@ -85,8 +86,8 @@ export function ProjectSidebar({
       </div>
       <div className="sidebar-footer">
         <div className="execution-slot">
-          <span>Execution slot</span>
-          <strong>{executingDemand?.title ?? "No executing demand"}</strong>
+          <span>执行槽位</span>
+          <strong>{executingDemand?.title ?? "当前没有执行中的需求"}</strong>
         </div>
         <div className={`permission-chip ${executionAuthority.state}`}>
           {executionAuthority.state === "authorized" || executionAuthority.state === "accepted"

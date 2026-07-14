@@ -22,36 +22,36 @@ export function DemandComposer({ project, pendingDemand, submitting, onSubmit }:
   return (
     <section className="demand-workspace" aria-labelledby="demand-title">
       <div className="workspace-intro">
-        <div className="pane-kicker"><FileText size={16} aria-hidden="true" /> {pendingDemand ? "Draft demand" : "New demand"}</div>
-        <h1 id="demand-title">Describe the demand</h1>
-        <p className="pane-copy">{pendingDemand ? "The demand is saved. Retry its Discovery Session after resolving the local error." : project.name}</p>
+        <div className="pane-kicker"><FileText size={16} aria-hidden="true" /> {pendingDemand ? "需求草稿" : "新需求"}</div>
+        <h1 id="demand-title">描述需求</h1>
+        <p className="pane-copy">{pendingDemand ? "需求已经保存。解决本地错误后可重试需求发现会话。" : project.name}</p>
       </div>
       <form className="demand-form" onSubmit={submit}>
         <label>
-          <span>Demand title</span>
+          <span>需求标题</span>
           <input
             value={title}
             onChange={(event) => setTitle(event.target.value)}
             readOnly={Boolean(pendingDemand)}
-            placeholder="A concise working title"
+            placeholder="输入简洁的工作标题"
             autoComplete="off"
           />
         </label>
         <label>
-          <span>Demand details</span>
+          <span>需求详情</span>
           <textarea
             value={details}
             onChange={(event) => setDetails(event.target.value)}
             readOnly={Boolean(pendingDemand)}
-            placeholder="State the outcome in your own words. Uncertainty is expected at this stage."
+            placeholder="用自己的话描述期望结果。这个阶段允许存在不确定性。"
             rows={8}
           />
         </label>
         <div className="form-action-row">
-          <span>{pendingDemand ? "Retries the saved demand without creating a duplicate" : "Creates a planning-only Discovery Session"}</span>
+          <span>{pendingDemand ? "重试已保存需求，不会创建重复记录" : "创建仅具备规划权限的需求发现会话"}</span>
           <button className="primary-button" type="submit" disabled={submitting || !title.trim() || !details.trim()}>
             {submitting ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : <ArrowRight size={15} aria-hidden="true" />}
-            {pendingDemand ? "Retry discovery" : "Start discovery"}
+            {pendingDemand ? "重试需求发现" : "开始需求发现"}
           </button>
         </div>
       </form>

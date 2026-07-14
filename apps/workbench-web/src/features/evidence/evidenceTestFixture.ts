@@ -1,5 +1,14 @@
 import type { TaskEvidence } from "../../api/client";
 
+export const acceptancePresentationReference = {
+  policy_id: "system.acceptance",
+  policy_version: "1.0.0",
+  policy_hash: "acceptance-hash",
+  locale: "zh-CN",
+  presentation_version: "1.0.0",
+  presentation_hash: "acceptance-presentation-hash"
+} as const;
+
 export function evidenceFixture(): TaskEvidence {
   return {
     task: { id: "task_1", title: "Implement feature", body: "Bound task", status: "passed" },
@@ -40,7 +49,10 @@ export function evidenceFixture(): TaskEvidence {
       version: "1.0.0",
       content_hash: "acceptance-hash",
       acknowledged: true,
-      acknowledgement_id: "ack_1"
+      acknowledgement_id: "ack_1",
+      presentation: acceptancePresentationReference,
+      presentation_acknowledged: true,
+      presentation_acknowledgement_id: "presentation_ack_1"
     },
     acceptance: null,
     acceptance_integrity: { status: "not_available", reason: null, artifact: null },

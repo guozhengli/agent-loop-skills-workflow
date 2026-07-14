@@ -12,41 +12,41 @@ export function PolicyGate({ policy, submitting, onAcknowledge }: Props) {
     <section className="onboarding-pane policy-pane" aria-labelledby="policy-title">
       <div className="pane-kicker">
         <FileLock2 size={16} aria-hidden="true" />
-        Fixed system contract
+        固定系统合同
       </div>
-      <h1 id="policy-title">Confirm Demand Discovery policy</h1>
-      <p className="pane-copy">This acknowledgement is required before a Discovery Session can exist.</p>
+      <h1 id="policy-title">确认需求发现策略</h1>
+      <p className="pane-copy">{policy?.presentation.sections.goal ?? "正在加载策略内容。"}</p>
 
       <div className="policy-contract">
         <div className="policy-contract-head">
           <div>
-            <strong>{policy ? `${policy.policy_id}@${policy.version}` : "Loading policy"}</strong>
+            <strong>{policy ? `${policy.policy_id}@${policy.version}` : "正在加载策略"}</strong>
             <span>{policy?.content_hash.slice(0, 16) ?? ""}</span>
           </div>
-          <span className="verified-label"><ShieldCheck size={13} aria-hidden="true" /> Packaged</span>
+          <span className="verified-label"><ShieldCheck size={13} aria-hidden="true" /> 已内置并校验</span>
         </div>
         <div className="policy-boundary-grid">
-          <div>
-            <span className="boundary-icon allow"><Check size={13} aria-hidden="true" /></span>
-            <strong>Planning reads</strong>
-            <p>Non-sensitive project context</p>
-          </div>
-          <div>
-            <span className="boundary-icon allow"><Check size={13} aria-hidden="true" /></span>
-            <strong>Planning writes</strong>
-            <p>Demand drafts under .ai-dev</p>
-          </div>
-          <div>
-            <span className="boundary-icon deny"><X size={13} aria-hidden="true" /></span>
-            <strong>Project execution</strong>
-            <p>Commands and product writes forbidden</p>
-          </div>
-          <div>
-            <span className="boundary-icon deny"><X size={13} aria-hidden="true" /></span>
-            <strong>Implicit confirmation</strong>
-            <p>User checkpoints cannot be inferred</p>
-          </div>
+          {(policy?.presentation.sections.authority ?? []).map((item) => (
+            <div key={item}>
+              <span className="boundary-icon allow"><Check size={13} aria-hidden="true" /></span>
+              <strong>授权边界</strong>
+              <p>{item}</p>
+            </div>
+          ))}
+          {(policy?.presentation.sections.forbidden_operations ?? []).map((item) => (
+            <div key={item}>
+              <span className="boundary-icon deny"><X size={13} aria-hidden="true" /></span>
+              <strong>禁止事项</strong>
+              <p>{item}</p>
+            </div>
+          ))}
         </div>
+        {(policy?.presentation.sections.confirmations.length ?? 0) > 0 && (
+          <div className="policy-confirmations">
+            <strong>必须由用户确认</strong>
+            <p>{policy?.presentation.sections.confirmations.join("、")}</p>
+          </div>
+        )}
       </div>
 
       <button
@@ -56,7 +56,7 @@ export function PolicyGate({ policy, submitting, onAcknowledge }: Props) {
         onClick={() => void onAcknowledge()}
       >
         {submitting ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : <ShieldCheck size={15} aria-hidden="true" />}
-        Acknowledge policy
+        确认策略并继续
       </button>
     </section>
   );

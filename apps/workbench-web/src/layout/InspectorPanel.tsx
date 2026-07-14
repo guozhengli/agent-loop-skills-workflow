@@ -14,6 +14,7 @@ import { AcceptanceBar, type AcceptanceActions } from "../features/acceptance/Ac
 import { EvidenceInspector } from "../features/evidence/EvidenceInspector";
 import { KnowledgeCandidateCard } from "../features/knowledge/KnowledgeCandidateCard";
 import { SourceOfTruthPanel } from "../features/source-of-truth/SourceOfTruthPanel";
+import { confirmationLabel, contractStatusLabel, readinessGateLabel } from "../localization/statusLabels";
 import type { ExecutionAuthorityView } from "./ProjectSidebar";
 
 interface Props {
@@ -34,25 +35,6 @@ interface Props {
   ) => Promise<KnowledgeFeedbackResult>;
 }
 
-const gateLabels: Record<string, string> = {
-  no_critical_assumptions: "No critical assumptions",
-  structural_validation: "Structural validation",
-  requirement_acceptance_mapping: "Requirement mapping",
-  ui_state_coverage: "UI state coverage",
-  architecture_consistency: "Architecture consistency",
-  test_evidence_mapping: "Test evidence mapping",
-  decision_boundary_coverage: "Decision boundary",
-  cross_file_consistency: "Cross-file consistency"
-};
-
-const confirmationLabels: Record<string, string> = {
-  policy_acknowledgement: "Policy acknowledgement",
-  scope_confirmation: "Scope confirmation",
-  design_confirmation: "Design confirmation",
-  source_of_truth_freeze_confirmation: "Freeze confirmation",
-  delivery_plan_confirmation: "Delivery plan confirmation"
-};
-
 export function InspectorPanel({
   project,
   policy,
@@ -69,12 +51,12 @@ export function InspectorPanel({
   const [activeTab, setActiveTab] = useState<"readiness" | "source" | "contract" | "evidence">("readiness");
   const passedGates = snapshot?.readiness_gates.filter((gate) => gate.passed).length ?? 0;
   return (
-    <aside className="inspector-panel" aria-label="Source and evidence">
-      <div className="inspector-tabs" aria-label="Inspector views">
-        <button className={activeTab === "readiness" ? "active" : ""} type="button" onClick={() => setActiveTab("readiness")}>Readiness</button>
-        <button className={activeTab === "source" ? "active" : ""} type="button" onClick={() => setActiveTab("source")}>Source</button>
-        <button className={activeTab === "contract" ? "active" : ""} type="button" onClick={() => setActiveTab("contract")}>Contract</button>
-        <button className={activeTab === "evidence" ? "active" : ""} type="button" onClick={() => setActiveTab("evidence")}>Evidence</button>
+    <aside className="inspector-panel" aria-label="事实源与证据">
+      <div className="inspector-tabs" aria-label="检查器视图">
+        <button className={activeTab === "readiness" ? "active" : ""} type="button" onClick={() => setActiveTab("readiness")}>就绪度</button>
+        <button className={activeTab === "source" ? "active" : ""} type="button" onClick={() => setActiveTab("source")}>事实源</button>
+        <button className={activeTab === "contract" ? "active" : ""} type="button" onClick={() => setActiveTab("contract")}>合同</button>
+        <button className={activeTab === "evidence" ? "active" : ""} type="button" onClick={() => setActiveTab("evidence")}>证据</button>
       </div>
       <div className="inspector-content">
         {activeTab === "evidence" && (
@@ -97,13 +79,13 @@ export function InspectorPanel({
                 )}
               </div>
             )
-            : <p className="inspector-empty">Evidence becomes available when a confirmed task is selected.</p>
+            : <p className="inspector-empty">选择已确认任务后即可查看证据。</p>
         )}
 
         {activeTab === "source" && (
           sourceOfTruth
             ? <SourceOfTruthPanel source={sourceOfTruth} />
-            : <p className="inspector-empty">Source of Truth becomes available after Discovery starts.</p>
+            : <p className="inspector-empty">需求发现开始后即可查看事实源。</p>
         )}
 
         {activeTab === "contract" && (
@@ -115,21 +97,22 @@ export function InspectorPanel({
         <section className="inspector-section">
           <div className="section-heading">
             <ShieldCheck size={14} aria-hidden="true" />
-            <strong>System policy</strong>
+            <strong>系统策略</strong>
           </div>
           <div className="key-value-list">
-            <span>Policy</span><strong>{policy ? `${policy.policy_id}@${policy.version}` : "Loading"}</strong>
-            <span>Project</span><strong>{project?.name ?? "Not registered"}</strong>
-            <span>Acknowledged</span><strong className={policyStatus?.acknowledged ? "ok-text" : "waiting-text"}>{policyStatus?.acknowledged ? "Yes" : "Required"}</strong>
+            <span>策略</span><strong>{policy ? `${policy.policy_id}@${policy.version}` : "加载中"}</strong>
+            <span>项目</span><strong>{project?.name ?? "未登记"}</strong>
+            <span>机器合同</span><strong className={policyStatus?.acknowledged ? "ok-text" : "waiting-text"}>{policyStatus?.acknowledged ? "已确认" : "需要确认"}</strong>
+            <span>中文展示</span><strong className={policyStatus?.presentation_acknowledged ? "ok-text" : "waiting-text"}>{policyStatus?.presentation_acknowledged ? "已确认" : "需要确认"}</strong>
           </div>
         </section>
 
         <section className="inspector-section">
           <div className="readiness-heading">
-            <div className="section-heading"><FileLock2 size={14} aria-hidden="true" /><strong>Readiness gates</strong></div>
+            <div className="section-heading"><FileLock2 size={14} aria-hidden="true" /><strong>就绪门禁</strong></div>
             <span>{passedGates}/{snapshot?.readiness_gates.length ?? 8}</span>
           </div>
-          <div className="readiness-bar" aria-label="Readiness progress">
+          <div className="readiness-bar" aria-label="就绪进度">
             {(snapshot?.readiness_gates ?? Array.from({ length: 8 }, (_, index) => ({ gate: String(index), passed: false }))).map((gate) => (
               <span key={gate.gate} className={gate.passed ? "done" : ""} />
             ))}
@@ -138,21 +121,21 @@ export function InspectorPanel({
             {(snapshot?.readiness_gates ?? []).map((gate) => (
               <div className="gate-row" key={gate.gate}>
                 {gate.passed ? <Check size={13} aria-hidden="true" /> : <Circle size={12} aria-hidden="true" />}
-                <span>{gateLabels[gate.gate] ?? gate.gate}</span>
+                <span>{readinessGateLabel(gate.gate)}</span>
               </div>
             ))}
-            {!snapshot && <p className="inspector-empty">Readiness begins after a Discovery Session is created.</p>}
+            {!snapshot && <p className="inspector-empty">创建需求发现会话后开始计算就绪度。</p>}
           </div>
         </section>
 
         {snapshot && (
           <section className="inspector-section">
-            <div className="section-heading"><Check size={14} aria-hidden="true" /><strong>Confirmations</strong></div>
+            <div className="section-heading"><Check size={14} aria-hidden="true" /><strong>用户确认</strong></div>
             <div className="confirmation-list">
               {Object.entries(snapshot.confirmations).map(([checkpoint, confirmed]) => (
                 <div key={checkpoint}>
                   {confirmed ? <Check size={13} aria-hidden="true" /> : <Circle size={12} aria-hidden="true" />}
-                  <span>{confirmationLabels[checkpoint] ?? checkpoint}</span>
+                  <span>{confirmationLabel(checkpoint)}</span>
                 </div>
               ))}
             </div>
@@ -160,11 +143,11 @@ export function InspectorPanel({
         )}
 
         <section className="inspector-section">
-          <div className="section-heading"><AlertCircle size={14} aria-hidden="true" /><strong>Blockers</strong></div>
+          <div className="section-heading"><AlertCircle size={14} aria-hidden="true" /><strong>阻塞项</strong></div>
           <p className="inspector-empty">
             {snapshot?.open_decision_count
-              ? `${snapshot.open_decision_count} user decision${snapshot.open_decision_count === 1 ? "" : "s"} required.`
-              : "No open user decisions."}
+              ? `仍需用户完成 ${snapshot.open_decision_count} 项决策。`
+              : "当前没有待处理的用户决策。"}
           </p>
         </section>
 
@@ -181,7 +164,7 @@ export function InspectorPanel({
 
 function ContractInspector({ contracts }: { contracts: LoopContractReview[] }) {
   if (contracts.length === 0) {
-    return <p className="inspector-empty">Task Loop Contracts are generated only after a frozen Source of Truth and confirmed delivery plan.</p>;
+    return <p className="inspector-empty">只有冻结事实源并确认交付计划后，才会生成任务循环合同。</p>;
   }
   return (
     <div className="contract-inspector-list">
@@ -189,10 +172,10 @@ function ContractInspector({ contracts }: { contracts: LoopContractReview[] }) {
         <section key={contract.id} className="inspector-section">
           <div className="section-heading"><FileLock2 size={14} aria-hidden="true" /><strong>{contract.task_title}</strong></div>
           <div className="key-value-list">
-            <span>Status</span><strong className={contract.execution_authorized ? "ok-text" : "waiting-text"}>{contract.status}</strong>
-            <span>Snapshot</span><strong>{contract.source_snapshot_id}</strong>
-            <span>Attempts</span><strong>{contract.terms.budgets.max_attempts}</strong>
-            <span>Run</span><strong>{contract.execution_authorized ? "Authorized" : "Locked"}</strong>
+            <span>状态</span><strong className={contract.execution_authorized ? "ok-text" : "waiting-text"}>{contractStatusLabel(contract.status)}</strong>
+            <span>快照</span><strong>{contract.source_snapshot_id}</strong>
+            <span>尝试次数</span><strong>{contract.terms.budgets.max_attempts}</strong>
+            <span>执行</span><strong>{contract.execution_authorized ? "已授权" : "已锁定"}</strong>
           </div>
         </section>
       ))}

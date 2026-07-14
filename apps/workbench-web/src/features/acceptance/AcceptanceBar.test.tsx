@@ -1,8 +1,8 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import type { AcceptanceRecord, TaskEvidence } from "../../api/client";
-import { evidenceFixture } from "../evidence/evidenceTestFixture";
+import type { AcceptanceRecord, SystemLoopPolicy, TaskEvidence } from "../../api/client";
+import { acceptancePresentationReference, evidenceFixture } from "../evidence/evidenceTestFixture";
 import { AcceptanceBar, type AcceptanceActions } from "./AcceptanceBar";
 
 describe("AcceptanceBar", () => {
@@ -10,20 +10,58 @@ describe("AcceptanceBar", () => {
     const evidence = evidenceFixture();
     evidence.acceptance_policy.acknowledged = false;
     evidence.acceptance_policy.acknowledgement_id = null;
+    evidence.acceptance_policy.presentation_acknowledged = false;
+    evidence.acceptance_policy.presentation_acknowledgement_id = null;
     const actions = acceptanceActions();
 
     render(<AcceptanceBar projectId="project_1" evidence={evidence} actions={actions} onEvidenceChange={vi.fn()} />);
 
+    expect(await screen.findByText("展示完整且经过独立检查的证据，并记录用户明确的接受或请求变更决定。")).toBeInTheDocument();
+    expect(actions.getAcceptancePolicy).toHaveBeenCalledTimes(1);
     expect(screen.getByText("system.acceptance@1.0.0")).toBeInTheDocument();
     expect(screen.getByText("acceptance-hash")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Accept" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Request changes" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Acknowledge acceptance policy" }));
+    expect(screen.queryByRole("button", { name: "接受" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "请求变更" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "确认验收策略" }));
 
     await waitFor(() => expect(actions.acknowledgePolicy).toHaveBeenCalledWith(
       "project_1",
-      evidence.acceptance_policy
+      {
+        policy_id: "system.acceptance",
+        version: "1.0.0",
+        content_hash: "acceptance-hash"
+      }
     ));
+    await waitFor(() => expect(actions.acknowledgePolicyPresentation).toHaveBeenCalledWith(
+      "project_1",
+      acceptancePresentationReference
+    ));
+  });
+
+  it("fails closed when the loaded acceptance presentation does not match the evidence binding", async () => {
+    const evidence = evidenceFixture();
+    evidence.acceptance_policy.presentation_acknowledged = false;
+    evidence.acceptance_policy.presentation_acknowledgement_id = null;
+    const stalePolicy = acceptanceSystemPolicy();
+    stalePolicy.content_hash = "stale-acceptance-hash";
+    const actions = acceptanceActions({
+      getAcceptancePolicy: vi.fn().mockResolvedValue(stalePolicy)
+    });
+
+    render(
+      <AcceptanceBar
+        projectId="project_1"
+        evidence={evidence}
+        actions={actions}
+        onEvidenceChange={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "验收策略展示版本与当前证据绑定不一致，已锁定确认。"
+    );
+    expect(screen.getByRole("button", { name: "确认验收策略" })).toBeDisabled();
+    expect(actions.acknowledgePolicyPresentation).not.toHaveBeenCalled();
   });
 
   it("shows decisions only for complete passed evidence and accepts without inventing a reason", async () => {
@@ -56,7 +94,7 @@ describe("AcceptanceBar", () => {
     const onEvidenceChange = vi.fn();
 
     render(<AcceptanceBar projectId="project_1" evidence={evidence} actions={actions} onEvidenceChange={onEvidenceChange} />);
-    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    fireEvent.click(screen.getByRole("button", { name: "接受" }));
 
     await waitFor(() => expect(actions.getTaskEvidence).toHaveBeenCalledTimes(2));
     expect(actions.recordAcceptance).toHaveBeenCalledWith("run_1", "accepted", undefined);
@@ -79,7 +117,7 @@ describe("AcceptanceBar", () => {
         onEvidenceChange={vi.fn()}
       />
     );
-    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    fireEvent.click(screen.getByRole("button", { name: "接受" }));
 
     await waitFor(() => expect(actions.recordAcceptance).toHaveBeenCalledWith(
       "run_2",
@@ -94,10 +132,10 @@ describe("AcceptanceBar", () => {
     const actions = acceptanceActions({ recordAcceptance: vi.fn().mockResolvedValue(changed) });
 
     render(<AcceptanceBar projectId="project_1" evidence={evidence} actions={actions} onEvidenceChange={vi.fn()} />);
-    fireEvent.click(screen.getByRole("button", { name: "Request changes" }));
-    const submit = screen.getByRole("button", { name: "Submit change request" });
+    fireEvent.click(screen.getByRole("button", { name: "请求变更" }));
+    const submit = screen.getByRole("button", { name: "提交变更请求" });
     expect(submit).toBeDisabled();
-    fireEvent.change(screen.getByLabelText("Change request reason"), {
+    fireEvent.change(screen.getByLabelText("变更原因"), {
       target: { value: "  Tighten the edge case  " }
     });
     fireEvent.click(submit);
@@ -116,9 +154,9 @@ describe("AcceptanceBar", () => {
 
     render(<AcceptanceBar projectId="project_1" evidence={evidence} actions={acceptanceActions()} onEvidenceChange={vi.fn()} />);
 
-    expect(screen.getByText("change_requested")).toBeInTheDocument();
+    expect(screen.getByText("已请求变更")).toBeInTheDocument();
     expect(screen.getByText("Tighten the edge case")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Accept" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "接受" })).not.toBeInTheDocument();
   });
 
   it("marks an acceptance record with invalid projection integrity as blocked", () => {
@@ -139,7 +177,7 @@ describe("AcceptanceBar", () => {
       />
     );
 
-    expect(screen.getByText("Acceptance integrity invalid")).toBeInTheDocument();
+    expect(screen.getByText("验收记录完整性异常")).toBeInTheDocument();
     expect(screen.getByText("Acceptance record hash mismatch")).toBeInTheDocument();
   });
 
@@ -149,8 +187,8 @@ describe("AcceptanceBar", () => {
 
     render(<AcceptanceBar projectId="project_1" evidence={evidence} actions={acceptanceActions()} onEvidenceChange={vi.fn()} />);
 
-    expect(screen.getByText("Acceptance locked")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Accept" })).not.toBeInTheDocument();
+    expect(screen.getByText("验收已锁定")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "接受" })).not.toBeInTheDocument();
   });
 
   it("does not submit when refreshed authority integrity is incomplete", async () => {
@@ -167,10 +205,10 @@ describe("AcceptanceBar", () => {
         onEvidenceChange={vi.fn()}
       />
     );
-    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    fireEvent.click(screen.getByRole("button", { name: "接受" }));
 
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(
-      "Evidence changed; acceptance is locked."
+      "证据状态已经变化，验收已锁定。"
     ));
     expect(actions.recordAcceptance).not.toHaveBeenCalled();
   });
@@ -190,7 +228,7 @@ describe("AcceptanceBar", () => {
         onEvidenceChange={onEvidenceChange}
       />
     );
-    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    fireEvent.click(screen.getByRole("button", { name: "接受" }));
 
     await waitFor(() => expect(onEvidenceChange).toHaveBeenCalledWith(refreshed));
     expect(actions.recordAcceptance).not.toHaveBeenCalled();
@@ -215,7 +253,7 @@ describe("AcceptanceBar", () => {
         onEvidenceChange={onEvidenceChange}
       />
     );
-    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    fireEvent.click(screen.getByRole("button", { name: "接受" }));
     await waitFor(() => expect(actions.recordAcceptance).toHaveBeenCalled());
 
     rerender(
@@ -250,11 +288,11 @@ describe("AcceptanceBar", () => {
         onEvidenceChange={vi.fn()}
       />
     );
-    fireEvent.click(screen.getByRole("button", { name: "Request changes" }));
-    fireEvent.change(screen.getByLabelText("Change request reason"), {
+    fireEvent.click(screen.getByRole("button", { name: "请求变更" }));
+    fireEvent.change(screen.getByLabelText("变更原因"), {
       target: { value: "Old task reason" }
     });
-    fireEvent.click(screen.getByRole("button", { name: "Submit change request" }));
+    fireEvent.click(screen.getByRole("button", { name: "提交变更请求" }));
 
     rerender(
       <AcceptanceBar
@@ -265,8 +303,8 @@ describe("AcceptanceBar", () => {
       />
     );
 
-    await waitFor(() => expect(screen.getByRole("button", { name: "Accept" })).toBeEnabled());
-    expect(screen.queryByLabelText("Change request reason")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "接受" })).toBeEnabled());
+    expect(screen.queryByLabelText("变更原因")).not.toBeInTheDocument();
     resolveEvidence(first);
   });
 });
@@ -274,10 +312,32 @@ describe("AcceptanceBar", () => {
 function acceptanceActions(overrides: Partial<AcceptanceActions> = {}): AcceptanceActions {
   return {
     getTaskEvidence: vi.fn().mockResolvedValue(evidenceFixture()),
+    getAcceptancePolicy: vi.fn().mockResolvedValue(acceptanceSystemPolicy()),
     acknowledgePolicy: vi.fn().mockResolvedValue({ id: "ack_1" }),
+    acknowledgePolicyPresentation: vi.fn().mockResolvedValue({ id: "presentation_ack_1" }),
     recordAcceptance: vi.fn().mockResolvedValue(acceptanceRecord("accepted")),
     ...overrides
   } as AcceptanceActions;
+}
+
+function acceptanceSystemPolicy(): SystemLoopPolicy {
+  return {
+    policy_id: "system.acceptance",
+    version: "1.0.0",
+    content_hash: "acceptance-hash",
+    contract_path: "docs/contracts/ACCEPTANCE_LOOP_CONTRACT_V1.json",
+    allow_project_execution: false,
+    presentation: {
+      reference: acceptancePresentationReference,
+      sections: {
+        title: "验收循环合同",
+        goal: "展示完整且经过独立检查的证据，并记录用户明确的接受或请求变更决定。",
+        authority: ["仅允许规划读取和规划写入", "禁止项目执行"],
+        confirmations: ["查看完整证据", "由用户明确选择接受或请求变更"],
+        forbidden_operations: ["不得修改产品文件", "不得启动任务"]
+      }
+    }
+  };
 }
 
 function acceptanceRecord(
@@ -292,6 +352,8 @@ function acceptanceRecord(
     run_id: "run_1",
     policy: { policy_id: "system.acceptance", version: "1.0.0", content_hash: "acceptance-hash" },
     policy_acknowledgement_id: "ack_1",
+    presentation: acceptancePresentationReference,
+    presentation_acknowledgement_id: "presentation_ack_1",
     decision,
     reason,
     source_snapshot_id: "snapshot_1",

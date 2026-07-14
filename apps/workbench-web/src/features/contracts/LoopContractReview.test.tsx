@@ -57,7 +57,7 @@ describe("LoopContractReview", () => {
       />
     );
 
-    expect(screen.getByRole("button", { name: "Run task" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "运行任务" })).toBeDisabled();
     expect(screen.getByText("Routine implementation details")).toBeInTheDocument();
     expect(screen.getByText("Frozen Source of Truth")).toBeInTheDocument();
     expect(screen.getByText("Success criteria pass")).toBeInTheDocument();
@@ -66,7 +66,7 @@ describe("LoopContractReview", () => {
     expect(screen.getByText("Ready for acceptance")).toBeInTheDocument();
     expect(screen.getByText((_, node) => node?.tagName === "CODE" && Boolean(node.textContent?.includes("bounded_automatic_repair")))).toBeInTheDocument();
     expect(screen.getByText("3600s")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Confirm task contract" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认任务循环合同" }));
     expect(onConfirm).toHaveBeenCalledWith("contract_1");
 
     rerender(
@@ -77,7 +77,7 @@ describe("LoopContractReview", () => {
         onRun={vi.fn()}
       />
     );
-    expect(screen.getByRole("button", { name: "Run task" })).toBeEnabled();
-    expect(screen.queryByRole("button", { name: "Confirm task contract" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "运行任务" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "确认任务循环合同" })).not.toBeInTheDocument();
   });
 });

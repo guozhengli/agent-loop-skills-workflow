@@ -1,15 +1,16 @@
 import { AlertTriangle, Check, CircleDot, FileText, ShieldCheck, TerminalSquare } from "lucide-react";
 
 import type { TaskEvidence } from "../../api/client";
+import { integrityStatusLabel, statusLabel } from "../../localization/statusLabels";
 
 export function ChangeSummaryThread({ evidence }: { evidence: TaskEvidence }) {
   return (
-    <section className="change-summary-thread" aria-label="Change summary">
+    <section className="change-summary-thread" aria-label="变更摘要">
       <header>
         <FileText size={15} aria-hidden="true" />
-        <strong>Change summary</strong>
+        <strong>变更摘要</strong>
         <span className={`completion-integrity-status ${evidence.completion_integrity.status}`}>
-          {evidence.completion_integrity.status}
+          {integrityStatusLabel(evidence.completion_integrity.status)}
         </span>
       </header>
       {evidence.iterations.map((iteration) => (
@@ -24,7 +25,7 @@ export function ChangeSummaryThread({ evidence }: { evidence: TaskEvidence }) {
                 <strong>{item.title}</strong>
                 <small>{item.summary}</small>
               </span>
-              <span className="evidence-item-status">{item.status}</span>
+              <span className="evidence-item-status">{statusLabel(item.status)}</span>
             </div>
           ))}
         </div>
@@ -47,8 +48,8 @@ function IterationSummary({ iteration }: { iteration: TaskEvidence["iterations"]
   return (
     <article className="change-iteration">
       <header>
-        <strong>Iteration {iteration.sequence}</strong>
-        <span>{iteration.disposition ?? iteration.status}</span>
+        <strong>第 {iteration.sequence} 次迭代</strong>
+        <span>{statusLabel(iteration.disposition ?? iteration.status)}</span>
       </header>
       {changeSummary && <p className="change-summary-lead">{changeSummary}</p>}
       {changedFiles.length > 0 && (
@@ -61,14 +62,14 @@ function IterationSummary({ iteration }: { iteration: TaskEvidence["iterations"]
           {verificationSummary && (
             <div>
               <TerminalSquare size={14} aria-hidden="true" />
-              <span>Verification</span>
+              <span>验证</span>
               <strong>{verificationSummary}</strong>
             </div>
           )}
           {reviewerSummary && (
             <div>
               <ShieldCheck size={14} aria-hidden="true" />
-              <span>Checker</span>
+              <span>审查</span>
               <strong>{reviewerSummary}</strong>
             </div>
           )}

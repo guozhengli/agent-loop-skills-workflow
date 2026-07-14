@@ -1,6 +1,9 @@
 import { Bot, Check, Circle, FileKey2, LoaderCircle, LockKeyhole, Play, ShieldAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { LoopContractReview as ContractReview } from "../../api/client";
+import { contractStatusLabel } from "../../localization/statusLabels";
+
+const lifecycleStages = ["需求发现", "冻结", "规划", "合同", "执行"];
 
 interface Props {
   contracts: ContractReview[];
@@ -23,8 +26,8 @@ export function LoopContractReview({ contracts, submitting, onConfirm, onRun }: 
 
   return (
     <div className="contract-workspace">
-      <nav className="stagebar" aria-label="Demand lifecycle">
-        {["Discovery", "Freeze", "Plan", "Contract", "Execute"].map((stage, index) => (
+      <nav className="stagebar" aria-label="需求生命周期">
+        {lifecycleStages.map((stage, index) => (
           <span key={stage} className={`stage ${index < 3 ? "done" : index === 3 ? "current" : "pending"}`}>
             <span className="stage-number">{index < 3 ? <Check size={11} aria-hidden="true" /> : index + 1}</span>
             {stage}
@@ -33,8 +36,8 @@ export function LoopContractReview({ contracts, submitting, onConfirm, onRun }: 
       </nav>
 
       <div className="contract-body">
-        <aside className="contract-task-list" aria-label="Planned tasks">
-          <div className="domain-list-head"><span>Task contracts</span><strong>{contracts.length}</strong></div>
+        <aside className="contract-task-list" aria-label="规划任务">
+          <div className="domain-list-head"><span>任务循环合同</span><strong>{contracts.length}</strong></div>
           {contracts.map((item, index) => (
             <button
               key={item.id}
@@ -43,7 +46,7 @@ export function LoopContractReview({ contracts, submitting, onConfirm, onRun }: 
               onClick={() => setSelectedContractId(item.id)}
             >
               <span className="domain-index">{String(index + 1).padStart(2, "0")}</span>
-              <span className="row-copy"><strong>{item.task_title}</strong><small>{item.status}</small></span>
+              <span className="row-copy"><strong>{item.task_title}</strong><small>{contractStatusLabel(item.status)}</small></span>
               {item.execution_authorized ? <Check size={13} aria-hidden="true" /> : <Circle size={12} aria-hidden="true" />}
             </button>
           ))}
@@ -52,11 +55,11 @@ export function LoopContractReview({ contracts, submitting, onConfirm, onRun }: 
         <section className="contract-review" aria-labelledby="contract-title">
           <header className="contract-header">
             <div>
-              <span className="thread-kicker">Task Loop Contract</span>
+              <span className="thread-kicker">任务循环合同</span>
               <h1 id="contract-title">{contract.task_title}</h1>
               <p>{contract.task_body}</p>
             </div>
-            <span className={`contract-status ${contract.status}`}>{contract.status}</span>
+            <span className={`contract-status ${contract.status}`}>{contractStatusLabel(contract.status)}</span>
           </header>
 
           <div className="contract-scroll">
@@ -69,58 +72,58 @@ export function LoopContractReview({ contracts, submitting, onConfirm, onRun }: 
             </section>
 
             <div className="contract-section-grid">
-              <ContractList title="Inputs" icon="neutral" items={contract.terms.inputs} />
-              <ContractList title="Allowed actions" icon="allow" items={contract.terms.allowed_actions} />
-              <ContractList title="Forbidden actions" icon="forbid" items={contract.terms.forbidden_actions} />
-              <ContractList title="Success criteria" icon="allow" items={contract.terms.success_criteria} />
-              <ContractList title="Stop conditions" icon="neutral" items={contract.terms.stop_conditions} />
-              <ContractList title="Violation conditions" icon="forbid" items={contract.terms.violation_conditions} />
-              <ContractList title="Human decision points" icon="neutral" items={contract.terms.human_decision_points} />
-              <ContractList title="Evidence required" icon="neutral" items={contract.terms.evidence_required} />
-              <ContractList title="Downstream effects" icon="neutral" items={contract.terms.downstream_effects} />
+              <ContractList title="输入" icon="neutral" items={contract.terms.inputs} />
+              <ContractList title="允许的操作" icon="allow" items={contract.terms.allowed_actions} />
+              <ContractList title="禁止的操作" icon="forbid" items={contract.terms.forbidden_actions} />
+              <ContractList title="成功标准" icon="allow" items={contract.terms.success_criteria} />
+              <ContractList title="停止条件" icon="neutral" items={contract.terms.stop_conditions} />
+              <ContractList title="违规条件" icon="forbid" items={contract.terms.violation_conditions} />
+              <ContractList title="用户决策点" icon="neutral" items={contract.terms.human_decision_points} />
+              <ContractList title="所需证据" icon="neutral" items={contract.terms.evidence_required} />
+              <ContractList title="下游影响" icon="neutral" items={contract.terms.downstream_effects} />
               <section className="contract-list">
-                <div className="contract-section-title"><FileKey2 size={14} aria-hidden="true" /><strong>Retry policy</strong></div>
+                <div className="contract-section-title"><FileKey2 size={14} aria-hidden="true" /><strong>重试策略</strong></div>
                 <pre className="contract-json"><code>{JSON.stringify(contract.terms.retry_policy, null, 2)}</code></pre>
               </section>
             </div>
 
             <section className="decision-boundary">
-              <div className="contract-section-title"><FileKey2 size={14} aria-hidden="true" /><strong>Decision boundary</strong></div>
+              <div className="contract-section-title"><FileKey2 size={14} aria-hidden="true" /><strong>决策边界</strong></div>
               <div className="boundary-columns">
-                <BoundaryColumn title="AI decides" items={contract.terms.decision_boundary.autonomous_decisions} />
-                <BoundaryColumn title="Ask user" items={contract.terms.decision_boundary.requires_human} />
-                <BoundaryColumn title="Always forbidden" items={contract.terms.decision_boundary.forbidden_actions} />
+                <BoundaryColumn title="AI 自主决定" items={contract.terms.decision_boundary.autonomous_decisions} />
+                <BoundaryColumn title="必须询问用户" items={contract.terms.decision_boundary.requires_human} />
+                <BoundaryColumn title="始终禁止" items={contract.terms.decision_boundary.forbidden_actions} />
               </div>
             </section>
 
             <section className="contract-binding-grid">
-              <div><span>Snapshot</span><code>{contract.source_snapshot_id}</code></div>
-              <div><span>Snapshot hash</span><code>{shortHash(contract.source_snapshot_hash)}</code></div>
-              <div><span>Task context</span><code>{shortHash(contract.task_context_hash)}</code></div>
-              <div><span>Attempt budget</span><strong>{contract.terms.budgets.max_attempts}</strong></div>
-              <div><span>Agent turns</span><strong>{contract.terms.budgets.max_agent_turns}</strong></div>
-              <div><span>Command timeout</span><strong>{contract.terms.budgets.command_timeout_seconds}s</strong></div>
-              <div><span>Wall clock</span><strong>{contract.terms.budgets.max_wall_clock_seconds}s</strong></div>
-              <div><span>No progress</span><strong>{contract.terms.budgets.no_progress_attempts}</strong></div>
-              <div><span>Max output</span><strong>{formatBytes(contract.terms.budgets.max_output_bytes)}</strong></div>
+              <div><span>快照</span><code>{contract.source_snapshot_id}</code></div>
+              <div><span>快照哈希</span><code>{shortHash(contract.source_snapshot_hash)}</code></div>
+              <div><span>任务上下文</span><code>{shortHash(contract.task_context_hash)}</code></div>
+              <div><span>尝试预算</span><strong>{contract.terms.budgets.max_attempts}</strong></div>
+              <div><span>Agent 轮次</span><strong>{contract.terms.budgets.max_agent_turns}</strong></div>
+              <div><span>命令超时</span><strong>{contract.terms.budgets.command_timeout_seconds}s</strong></div>
+              <div><span>总时长</span><strong>{contract.terms.budgets.max_wall_clock_seconds}s</strong></div>
+              <div><span>无进展阈值</span><strong>{contract.terms.budgets.no_progress_attempts}</strong></div>
+              <div><span>最大输出</span><strong>{formatBytes(contract.terms.budgets.max_output_bytes)}</strong></div>
             </section>
           </div>
 
           <footer className="contract-actions">
             <div className={contract.execution_authorized ? "run-authority granted" : "run-authority locked"}>
               {contract.execution_authorized ? <Check size={14} aria-hidden="true" /> : <LockKeyhole size={14} aria-hidden="true" />}
-              <span>{contract.execution_authorized ? "Execution authority granted" : "Execution authority locked"}</span>
+              <span>{contract.execution_authorized ? "已授予执行权限" : "执行权限已锁定"}</span>
             </div>
             <div>
               {contract.status === "draft" && (
                 <button className="primary-button" type="button" disabled={submitting} onClick={() => onConfirm(contract.id)}>
                   {submitting ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <FileKey2 size={14} aria-hidden="true" />}
-                  Confirm task contract
+                  确认任务循环合同
                 </button>
               )}
               <button className="run-button" type="button" disabled={!contract.execution_authorized || submitting} onClick={() => onRun(contract.task_id)}>
                 <Play size={14} fill="currentColor" aria-hidden="true" />
-                Run task
+                运行任务
               </button>
             </div>
           </footer>

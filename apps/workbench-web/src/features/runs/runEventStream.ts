@@ -109,7 +109,7 @@ export class RunEventStreamParser {
       return [
         {
           kind: "error",
-          error: `Run event ${id ?? "without id"} (${event}) returned invalid JSON`
+          error: `运行事件 ${id ?? "无 ID"}（${event}）返回了无效 JSON`
         }
       ];
     }
@@ -122,7 +122,7 @@ export class RunEventStreamParser {
         "error" in payload &&
         typeof payload.error === "string"
           ? payload.error
-          : "Run event stream failed";
+          : "运行事件流失败";
       return [{ kind: "error", error }];
     }
 

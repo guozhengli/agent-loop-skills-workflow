@@ -776,12 +776,50 @@
   padding: 11px 12px;
 }
 
-.acceptance-policy-gate > div,
+.acceptance-policy-identity,
 .acceptance-record > div {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   gap: 5px 9px;
   margin-bottom: 10px;
+  font-size: 8px;
+}
+
+.acceptance-policy-goal,
+.acceptance-policy-error {
+  margin: 0 0 10px;
+  color: var(--color-muted);
+  font-size: 9px;
+  line-height: 1.6;
+}
+
+.acceptance-policy-error {
+  color: var(--color-red);
+}
+
+.acceptance-policy-boundaries {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.acceptance-policy-boundaries p {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  gap: 5px;
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 8px;
+  line-height: 1.5;
+}
+
+.acceptance-policy-boundaries p > span {
+  display: grid;
+  gap: 1px;
+}
+
+.acceptance-policy-boundaries strong {
+  color: var(--color-text);
   font-size: 8px;
 }
 

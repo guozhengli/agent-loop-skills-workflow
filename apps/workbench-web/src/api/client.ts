@@ -17,9 +17,33 @@ export interface PolicyReference {
   content_hash: string;
 }
 
+export interface PolicyPresentationReference {
+  policy_id: string;
+  policy_version: string;
+  policy_hash: string;
+  locale: "zh-CN";
+  presentation_version: string;
+  presentation_hash: string;
+}
+
+export interface PolicyPresentationSections {
+  title: string;
+  goal: string;
+  authority: string[];
+  confirmations: string[];
+  forbidden_operations: string[];
+  [key: string]: unknown;
+}
+
+export interface PolicyPresentation {
+  reference: PolicyPresentationReference;
+  sections: PolicyPresentationSections;
+}
+
 export interface SystemLoopPolicy extends PolicyReference {
   contract_path: string;
   allow_project_execution: boolean;
+  presentation: PolicyPresentation;
 }
 
 export interface PolicyAcknowledgement {
@@ -28,10 +52,19 @@ export interface PolicyAcknowledgement {
   policy: PolicyReference;
 }
 
+export interface PolicyPresentationAcknowledgement {
+  id: string;
+  project_id: string;
+  presentation: PolicyPresentationReference;
+}
+
 export interface PolicyAcknowledgementStatus {
   acknowledged: boolean;
   policy: PolicyReference;
   acknowledgement: PolicyAcknowledgement | null;
+  presentation: PolicyPresentationReference;
+  presentation_acknowledged: boolean;
+  presentation_acknowledgement: PolicyPresentationAcknowledgement | null;
 }
 
 export interface Demand {
@@ -51,6 +84,10 @@ export interface DiscoverySession {
   policy_version: string;
   policy_hash: string;
   acknowledgement_id: string;
+  presentation_locale: string;
+  presentation_version: string;
+  presentation_hash: string;
+  presentation_acknowledgement_id: string;
   status: string;
   resume_status: string | null;
   no_progress_count: number;
@@ -275,6 +312,8 @@ export interface AcceptanceRecord {
   run_id: string;
   policy: PolicyReference;
   policy_acknowledgement_id: string;
+  presentation: PolicyPresentationReference | null;
+  presentation_acknowledgement_id: string | null;
   decision: "accepted" | "change_requested";
   reason: string | null;
   source_snapshot_id: string;
@@ -329,6 +368,9 @@ export interface TaskEvidence {
   acceptance_policy: PolicyReference & {
     acknowledged: boolean;
     acknowledgement_id: string | null;
+    presentation: PolicyPresentationReference;
+    presentation_acknowledged: boolean;
+    presentation_acknowledgement_id: string | null;
   };
   acceptance: AcceptanceRecord | null;
   acceptance_integrity: RecordIntegrity;
@@ -455,7 +497,7 @@ export function createProject(
 
 export function getDiscoveryPolicy(fetcher: FetchLike = fetch) {
   return jsonRequest<SystemLoopPolicy>(
-    "/api/system-loop-policies/system.demand-discovery/versions/1.0.0",
+    "/api/system-loop-policies/system.demand-discovery/versions/1.0.0?locale=zh-CN",
     { method: "GET" },
     fetcher
   );
@@ -477,12 +519,13 @@ export function getPolicyAcknowledgementStatus(
 ) {
   const policy = typeof policyOrFetcher === "function" ? undefined : policyOrFetcher;
   const fetcher = typeof policyOrFetcher === "function" ? policyOrFetcher : explicitFetcher;
-  const query = policy
-    ? `?${new URLSearchParams({
-        policy_id: policy.policy_id,
-        version: policy.version
-      })}`
-    : "";
+  const query = `?${new URLSearchParams({
+    locale: "zh-CN",
+    ...(policy ? {
+      policy_id: policy.policy_id,
+      version: policy.version
+    } : {})
+  })}`;
   return jsonRequest<PolicyAcknowledgementStatus>(
     `/api/projects/${encodeURIComponent(projectId)}/policy-acknowledgements${query}`,
     { method: "GET" },
@@ -508,6 +551,18 @@ export function acknowledgeDiscoveryPolicy(
   fetcher: FetchLike = fetch
 ) {
   return acknowledgePolicy(projectId, policy, fetcher);
+}
+
+export function acknowledgePolicyPresentation(
+  projectId: string,
+  presentation: PolicyPresentationReference,
+  fetcher: FetchLike = fetch
+) {
+  return jsonRequest<PolicyPresentationAcknowledgement>(
+    `/api/projects/${encodeURIComponent(projectId)}/policy-presentation-acknowledgements`,
+    jsonBody(presentation),
+    fetcher
+  );
 }
 
 export function listDemands(projectId: string, fetcher: FetchLike = fetch) {
@@ -639,7 +694,7 @@ export function getTaskEvidence(taskId: string, fetcher: FetchLike = fetch) {
 
 export function getAcceptancePolicy(fetcher: FetchLike = fetch) {
   return jsonRequest<SystemLoopPolicy>(
-    "/api/system-loop-policies/system.acceptance/versions/1.0.0",
+    "/api/system-loop-policies/system.acceptance/versions/1.0.0?locale=zh-CN",
     { method: "GET" },
     fetcher
   );

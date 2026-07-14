@@ -8,7 +8,7 @@ describe("EvidenceInspector", () => {
   it("renders bindings, evidence kinds, reviewer matrices, findings, and changed files", () => {
     render(<EvidenceInspector evidence={evidenceFixture()} />);
 
-    expect(screen.getByText("Bindings current")).toBeInTheDocument();
+    expect(screen.getByText("绑定关系为当前版本")).toBeInTheDocument();
     expect(screen.getByText("cargo test --workspace")).toBeInTheDocument();
     expect(screen.getByText("Browser verification")).toBeInTheDocument();
     expect(screen.getByText("Criterion A")).toBeInTheDocument();
@@ -18,10 +18,10 @@ describe("EvidenceInspector", () => {
   });
 
   it.each([
-    ["valid", "Artifact valid"],
-    ["missing", "Artifact missing"],
-    ["hash_mismatch", "Artifact hash mismatch"],
-    ["invalid_path", "Artifact invalid path"]
+    ["valid", "产物完整有效"],
+    ["missing", "产物缺失"],
+    ["hash_mismatch", "产物哈希不匹配"],
+    ["invalid_path", "产物路径无效"]
   ])("renders %s artifact status with text", (integrity, label) => {
     const evidence = evidenceFixture();
     evidence.artifacts[0] = { ...evidence.artifacts[0], integrity };
@@ -44,7 +44,7 @@ describe("EvidenceInspector", () => {
     });
 
     render(<EvidenceInspector evidence={evidence} />);
-    fireEvent.click(screen.getByRole("button", { name: /Reviewer JSON.*Artifact valid/i }));
+    fireEvent.click(screen.getByRole("button", { name: /产物（reviewer_json）.*产物完整有效/i }));
 
     expect(screen.getByText(/"status": "approved"/)).toBeInTheDocument();
     expect(screen.getAllByText(".ai-dev/evidence/task_1/run_1/reviewer.json")).toHaveLength(2);
@@ -62,7 +62,7 @@ describe("EvidenceInspector", () => {
 
     render(<EvidenceInspector evidence={evidence} />);
 
-    expect(screen.getAllByText("Invalid artifact path").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("无效的产物路径").length).toBeGreaterThan(0);
     expect(screen.queryByText(/Users\/ligz/)).not.toBeInTheDocument();
   });
 
@@ -78,7 +78,7 @@ describe("EvidenceInspector", () => {
     render(<EvidenceInspector evidence={evidence} />);
 
     expect(screen.queryByText("must never be exposed")).not.toBeInTheDocument();
-    expect(screen.getAllByText("Invalid artifact path").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("无效的产物路径").length).toBeGreaterThan(0);
   });
 
   it("resets the selected artifact when evidence changes", () => {
@@ -202,7 +202,17 @@ export function evidenceFixture(): TaskEvidence {
       version: "1.0.0",
       content_hash: "acceptance-hash",
       acknowledged: true,
-      acknowledgement_id: "ack_1"
+      acknowledgement_id: "ack_1",
+      presentation: {
+        policy_id: "system.acceptance",
+        policy_version: "1.0.0",
+        policy_hash: "acceptance-hash",
+        locale: "zh-CN",
+        presentation_version: "1.0.0",
+        presentation_hash: "acceptance-presentation-hash"
+      },
+      presentation_acknowledged: true,
+      presentation_acknowledgement_id: "presentation_ack_1"
     },
     acceptance: null,
     acceptance_integrity: { status: "not_available", reason: null, artifact: null },

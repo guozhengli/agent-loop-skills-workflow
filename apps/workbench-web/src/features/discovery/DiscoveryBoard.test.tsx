@@ -24,7 +24,7 @@ describe("DiscoveryBoard", () => {
       />
     );
 
-    expect(screen.getByText("Freeze").closest(".stage")).toHaveClass("current");
-    expect(screen.getByText("Discovery").closest(".stage")).toHaveClass("done");
+    expect(screen.getByText("冻结").closest(".stage")).toHaveClass("current");
+    expect(screen.getByText("需求发现").closest(".stage")).toHaveClass("done");
   });
 });

@@ -6,8 +6,10 @@ import {
   getTaskEvidence,
   startTaskRun,
   type RunSummary,
-  type TaskEvidence
+  type TaskEvidence,
+  WorkbenchApiError
 } from "../../api/client";
+import { localizedRequestError } from "../../localization/zh-CN";
 import { TERMINAL_RUN_EVENTS, type RunStreamEvent } from "./runEventStream";
 import { useRunEventStream } from "./useRunEventStream";
 
@@ -223,7 +225,7 @@ async function loadConsistentSnapshot(
     snapshot = { run, evidence };
     if (snapshotIsConsistent(snapshot)) return snapshot;
   }
-  throw new Error("Run and evidence snapshots did not converge");
+  throw new Error("运行状态与证据快照未能收敛，请稍后重试。");
 }
 
 function snapshotIsConsistent(snapshot: TaskExecutionSnapshot) {
@@ -245,7 +247,10 @@ function isCurrentSelection(
 }
 
 function errorMessage(reason: unknown) {
-  return reason instanceof Error ? reason.message : "Task execution request failed";
+  if (reason instanceof WorkbenchApiError) return localizedRequestError(reason.status);
+  return reason instanceof Error && /[\u3400-\u9fff]/.test(reason.message)
+    ? reason.message
+    : "任务执行请求失败";
 }
 
 function isStaleRequest(reason: unknown) {

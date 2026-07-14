@@ -26,7 +26,24 @@ const policy: SystemLoopPolicy = {
   version: "1.0.0",
   content_hash: "policy-hash",
   contract_path: "docs/contracts/DEMAND_DISCOVERY_LOOP_CONTRACT_V1.json",
-  allow_project_execution: false
+  allow_project_execution: false,
+  presentation: {
+    reference: {
+      policy_id: "system.demand-discovery",
+      policy_version: "1.0.0",
+      policy_hash: "policy-hash",
+      locale: "zh-CN",
+      presentation_version: "1.0.0",
+      presentation_hash: "presentation-hash"
+    },
+    sections: {
+      title: "需求发现循环合同",
+      goal: "把模糊需求整理为经过用户确认、可验证且不可变的执行依据。",
+      authority: ["仅允许规划读取和规划写入", "禁止项目执行"],
+      confirmations: ["确认策略", "确认范围", "确认设计"],
+      forbidden_operations: ["不得修改产品文件", "不得代替用户确认"]
+    }
+  }
 };
 
 const project: Project = {
@@ -98,6 +115,10 @@ function createSnapshot(): DiscoveryWorkbenchSnapshot {
       policy_version: policy.version,
       policy_hash: policy.content_hash,
       acknowledgement_id: "policy_ack_1",
+      presentation_locale: "zh-CN",
+      presentation_version: "1.0.0",
+      presentation_hash: "presentation-hash",
+      presentation_acknowledgement_id: "presentation_ack_1",
       status: "created",
       resume_status: null,
       no_progress_count: 0
@@ -188,12 +209,20 @@ function createApi(overrides: Partial<WorkbenchApi> = {}): WorkbenchApi {
     getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
       acknowledged: false,
       policy,
-      acknowledgement: null
+      acknowledgement: null,
+      presentation: policy.presentation.reference,
+      presentation_acknowledged: false,
+      presentation_acknowledgement: null
     }),
     acknowledgeDiscoveryPolicy: vi.fn().mockResolvedValue({
       id: "policy_ack_1",
       project_id: project.id,
       policy
+    }),
+    acknowledgePolicyPresentation: vi.fn().mockResolvedValue({
+      id: "presentation_ack_1",
+      project_id: project.id,
+      presentation: policy.presentation.reference
     }),
     listDemands: vi.fn().mockResolvedValue([]),
     createDemand: vi.fn().mockResolvedValue(demand),
@@ -220,6 +249,23 @@ function createApi(overrides: Partial<WorkbenchApi> = {}): WorkbenchApi {
     getRun: vi.fn().mockResolvedValue(runSummary("passed")),
     cancelRun: vi.fn().mockResolvedValue(runSummary("cancelled")),
     getTaskEvidence: vi.fn().mockResolvedValue(pendingEvidence()),
+    getAcceptancePolicy: vi.fn().mockResolvedValue({
+      policy_id: "system.acceptance",
+      version: "1.0.0",
+      content_hash: "acceptance-hash",
+      contract_path: "docs/contracts/ACCEPTANCE_LOOP_CONTRACT_V1.json",
+      allow_project_execution: false,
+      presentation: {
+        reference: evidenceFixture().acceptance_policy.presentation,
+        sections: {
+          title: "验收循环合同",
+          goal: "展示完整且经过独立检查的证据，并记录用户明确的接受或请求变更决定。",
+          authority: ["仅允许规划读取和规划写入", "禁止项目执行"],
+          confirmations: ["查看完整证据", "由用户明确选择接受或请求变更"],
+          forbidden_operations: ["不得修改产品文件", "不得启动任务"]
+        }
+      }
+    }),
     acknowledgePolicy: vi.fn().mockResolvedValue({
       id: "acceptance_ack_1",
       project_id: project.id,
@@ -269,14 +315,14 @@ describe("AppShell", () => {
     const api = createApi();
     render(<AppShell api={api} />);
 
-    expect(await screen.findByRole("heading", { name: "Register local project" })).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Project name"), {
+    expect(await screen.findByRole("heading", { name: "登记本地项目" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("项目名称"), {
       target: { value: "Agent Loop Workbench" }
     });
-    fireEvent.change(screen.getByLabelText("Project root"), {
+    fireEvent.change(screen.getByLabelText("项目根目录"), {
       target: { value: "/workspace/agent-loop" }
     });
-    fireEvent.click(screen.getByRole("button", { name: "Register project" }));
+    fireEvent.click(screen.getByRole("button", { name: "登记项目" }));
 
     await waitFor(() => {
       expect(api.createProject).toHaveBeenCalledWith({
@@ -284,7 +330,7 @@ describe("AppShell", () => {
         root_path: "/workspace/agent-loop"
       });
     });
-    expect(await screen.findByRole("heading", { name: "Confirm Demand Discovery policy" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "确认需求发现策略" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /run/i })).not.toBeInTheDocument();
   });
 
@@ -292,9 +338,10 @@ describe("AppShell", () => {
     const api = createApi({ listProjects: vi.fn().mockResolvedValue([project]) });
     render(<AppShell api={api} />);
 
-    expect(await screen.findByRole("heading", { name: "Confirm Demand Discovery policy" })).toBeInTheDocument();
-    expect(screen.queryByLabelText("Demand details")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Acknowledge policy" }));
+    expect(await screen.findByRole("heading", { name: "确认需求发现策略" })).toBeInTheDocument();
+    expect(screen.getByText(policy.presentation.sections.goal)).toBeInTheDocument();
+    expect(screen.queryByLabelText("需求详情")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "确认策略并继续" }));
 
     await waitFor(() => {
       expect(api.acknowledgeDiscoveryPolicy).toHaveBeenCalledWith(
@@ -305,42 +352,38 @@ describe("AppShell", () => {
           content_hash: policy.content_hash
         } satisfies PolicyReference
       );
+      expect(api.acknowledgePolicyPresentation).toHaveBeenCalledWith(
+        project.id,
+        policy.presentation.reference
+      );
     });
-    expect(await screen.findByRole("heading", { name: "Describe the demand" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "描述需求" })).toBeInTheDocument();
   });
 
   it("creates a discovery session and renders the fixed engineering board", async () => {
     const api = createApi({
       listProjects: vi.fn().mockResolvedValue([project]),
-      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
-        acknowledged: true,
-        policy,
-        acknowledgement: {
-          id: "policy_ack_1",
-          project_id: project.id,
-          policy
-        }
-      })
+      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue(acknowledgedDiscoveryStatus())
     });
     render(<AppShell api={api} />);
 
-    expect(await screen.findByRole("heading", { name: "Describe the demand" })).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Demand title"), {
+    expect(await screen.findByRole("heading", { name: "描述需求" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("需求标题"), {
       target: { value: demand.title }
     });
-    fireEvent.change(screen.getByLabelText("Demand details"), {
+    fireEvent.change(screen.getByLabelText("需求详情"), {
       target: { value: demand.raw_text }
     });
-    fireEvent.click(screen.getByRole("button", { name: "Start discovery" }));
+    fireEvent.click(screen.getByRole("button", { name: "开始需求发现" }));
 
     expect(await screen.findByRole("heading", { name: demand.title })).toBeInTheDocument();
-    const domains = within(screen.getByRole("complementary", { name: "Discovery domains" }));
-    expect(domains.getByText("Product intent")).toBeInTheDocument();
-    expect(domains.getByText("Risks & assumptions")).toBeInTheDocument();
-    expect(domains.getAllByText("Unresolved")).toHaveLength(11);
-    const inspector = within(screen.getByRole("complementary", { name: "Source and evidence" }));
-    expect(inspector.getByText("Execution locked")).toBeInTheDocument();
-    expect(screen.getByText("No executing demand")).toBeInTheDocument();
+    const domains = within(screen.getByRole("complementary", { name: "需求发现领域" }));
+    expect(domains.getByText("产品意图")).toBeInTheDocument();
+    expect(domains.getByText("风险与假设")).toBeInTheDocument();
+    expect(domains.getAllByText("未解决")).toHaveLength(11);
+    const inspector = within(screen.getByRole("complementary", { name: "事实源与证据" }));
+    expect(inspector.getByText("执行已锁定")).toBeInTheDocument();
+    expect(screen.getByText("当前没有执行中的需求")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /run/i })).not.toBeInTheDocument();
   });
 
@@ -352,23 +395,19 @@ describe("AppShell", () => {
       .mockResolvedValueOnce(createSnapshot().session);
     const api = createApi({
       listProjects: vi.fn().mockResolvedValue([project]),
-      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
-        acknowledged: true,
-        policy,
-        acknowledgement: { id: "policy_ack_1", project_id: project.id, policy }
-      }),
+      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue(acknowledgedDiscoveryStatus()),
       createDemand: vi.fn().mockResolvedValue(draftDemand),
       createDiscoverySession: createSession
     });
     render(<AppShell api={api} />);
 
-    await screen.findByRole("heading", { name: "Describe the demand" });
-    fireEvent.change(screen.getByLabelText("Demand title"), { target: { value: demand.title } });
-    fireEvent.change(screen.getByLabelText("Demand details"), { target: { value: demand.raw_text } });
-    fireEvent.click(screen.getByRole("button", { name: "Start discovery" }));
+    await screen.findByRole("heading", { name: "描述需求" });
+    fireEvent.change(screen.getByLabelText("需求标题"), { target: { value: demand.title } });
+    fireEvent.change(screen.getByLabelText("需求详情"), { target: { value: demand.raw_text } });
+    fireEvent.click(screen.getByRole("button", { name: "开始需求发现" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("temporarily unavailable");
-    fireEvent.click(screen.getByRole("button", { name: "Retry discovery" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("请求失败，请稍后重试");
+    fireEvent.click(screen.getByRole("button", { name: "重试需求发现" }));
 
     expect(await screen.findByRole("heading", { name: demand.title })).toBeInTheDocument();
     expect(api.createDemand).toHaveBeenCalledTimes(1);
@@ -382,11 +421,7 @@ describe("AppShell", () => {
     });
     const api = createApi({
       listProjects: vi.fn().mockResolvedValue([project, secondProject]),
-      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
-        acknowledged: true,
-        policy,
-        acknowledgement: { id: "policy_ack_1", project_id: project.id, policy }
-      }),
+      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue(acknowledgedDiscoveryStatus()),
       listDemands: vi.fn().mockImplementation((projectId: string) =>
         projectId === secondProject.id ? secondDemands : Promise.resolve([demand])
       )
@@ -396,28 +431,24 @@ describe("AppShell", () => {
     expect(await screen.findByRole("heading", { name: demand.title })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${secondProject.name}`) }));
 
-    expect(screen.getByRole("status")).toHaveTextContent("Loading workbench state");
+    expect(screen.getByRole("status")).toHaveTextContent("正在加载工作台状态");
     expect(screen.queryByRole("heading", { name: demand.title })).not.toBeInTheDocument();
     expect(screen.queryByText(demand.raw_text)).not.toBeInTheDocument();
 
     resolveSecondDemands([]);
-    expect(await screen.findByRole("heading", { name: "Describe the demand" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "描述需求" })).toBeInTheDocument();
   });
 
   it("loads the synchronized Source of Truth into the inspector", async () => {
     const api = createApi({
       listProjects: vi.fn().mockResolvedValue([project]),
-      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
-        acknowledged: true,
-        policy,
-        acknowledgement: { id: "policy_ack_1", project_id: project.id, policy }
-      }),
+      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue(acknowledgedDiscoveryStatus()),
       listDemands: vi.fn().mockResolvedValue([demand])
     });
     render(<AppShell api={api} />);
 
     await screen.findByRole("heading", { name: demand.title });
-    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+    fireEvent.click(screen.getByRole("button", { name: "事实源" }));
 
     expect(screen.getByText((_, node) => node?.tagName === "CODE" && Boolean(node.textContent?.includes("Confirmed product scope")))).toBeInTheDocument();
     expect(api.getSourceOfTruth).toHaveBeenCalledWith(demand.id);
@@ -428,17 +459,13 @@ describe("AppShell", () => {
     awaitingFreeze.session.status = "awaiting_freeze_confirmation";
     const api = createApi({
       listProjects: vi.fn().mockResolvedValue([project]),
-      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
-        acknowledged: true,
-        policy,
-        acknowledgement: { id: "policy_ack_1", project_id: project.id, policy }
-      }),
+      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue(acknowledgedDiscoveryStatus()),
       listDemands: vi.fn().mockResolvedValue([demand]),
       getLatestDiscovery: vi.fn().mockResolvedValue(awaitingFreeze)
     });
     render(<AppShell api={api} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Confirm and freeze" }));
+    fireEvent.click(await screen.findByRole("button", { name: "确认并冻结" }));
 
     await waitFor(() => {
       expect(api.confirmDiscoveryCheckpoint).toHaveBeenCalledWith(
@@ -459,11 +486,7 @@ describe("AppShell", () => {
     completed.session.status = "completed";
     const api = createApi({
       listProjects: vi.fn().mockResolvedValue([project]),
-      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
-        acknowledged: true,
-        policy,
-        acknowledgement: { id: "policy_ack_1", project_id: project.id, policy }
-      }),
+      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue(acknowledgedDiscoveryStatus()),
       listDemands: vi.fn().mockResolvedValue([{ ...demand, status: "planned" }]),
       getLatestDiscovery: vi.fn().mockResolvedValue(completed),
       listLoopContracts: vi.fn().mockResolvedValue([createContract()])
@@ -471,8 +494,8 @@ describe("AppShell", () => {
     render(<AppShell api={api} />);
 
     expect(await screen.findByRole("heading", { name: "Implement vertical slice" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Run task" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Confirm task contract" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "运行任务" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "确认任务循环合同" })).toBeEnabled();
   });
 
   it("keeps the sidebar authority state aligned after contract confirmation", async () => {
@@ -485,11 +508,7 @@ describe("AppShell", () => {
     };
     const api = createApi({
       listProjects: vi.fn().mockResolvedValue([project]),
-      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
-        acknowledged: true,
-        policy,
-        acknowledgement: { id: "policy_ack_1", project_id: project.id, policy }
-      }),
+      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue(acknowledgedDiscoveryStatus()),
       listDemands: vi.fn().mockResolvedValue([{ ...demand, status: "planned" }]),
       getLatestDiscovery: vi.fn().mockResolvedValue(completed),
       listLoopContracts: vi.fn().mockResolvedValue([createContract()]),
@@ -497,11 +516,11 @@ describe("AppShell", () => {
     });
     render(<AppShell api={api} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Confirm task contract" }));
+    fireEvent.click(await screen.findByRole("button", { name: "确认任务循环合同" }));
 
-    const sidebar = within(screen.getByRole("complementary", { name: "Projects" }));
-    expect(await sidebar.findByText("Contract confirmed")).toBeInTheDocument();
-    expect(sidebar.getByText("Coordinator is next gate")).toBeInTheDocument();
+    const sidebar = within(screen.getByRole("complementary", { name: "项目与需求" }));
+    expect(await sidebar.findByText("合同已确认")).toBeInTheDocument();
+    expect(sidebar.getByText("下一步由协调器守门")).toBeInTheDocument();
   });
 
   it("ignores a stale demand response after the user selects another demand", async () => {
@@ -512,11 +531,7 @@ describe("AppShell", () => {
     });
     const api = createApi({
       listProjects: vi.fn().mockResolvedValue([project]),
-      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
-        acknowledged: true,
-        policy,
-        acknowledgement: { id: "policy_ack_1", project_id: project.id, policy }
-      }),
+      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue(acknowledgedDiscoveryStatus()),
       listDemands: vi.fn().mockResolvedValue([secondDemand, demand]),
       getLatestDiscovery: vi.fn().mockImplementation((demandId: string) => {
         if (demandId === secondDemand.id) return delayedSecond;
@@ -553,11 +568,11 @@ describe("AppShell", () => {
     });
     render(<AppShell api={api} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Run task" }));
+    fireEvent.click(await screen.findByRole("button", { name: "运行任务" }));
 
     await waitFor(() => expect(api.startTaskRun).toHaveBeenCalledWith("task_1"));
-    expect(await screen.findByText("Codex-backed task loop")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Cancel run" })).toBeInTheDocument();
+    expect(await screen.findByText("Codex 驱动的任务循环")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "取消运行" })).toBeInTheDocument();
     expect(screen.queryByText(/coordinator is not connected/i)).not.toBeInTheDocument();
   });
 
@@ -569,13 +584,13 @@ describe("AppShell", () => {
     });
     render(<AppShell api={api} />);
 
-    expect(await screen.findByText("Run passed")).toBeInTheDocument();
-    const sidebar = within(screen.getByRole("complementary", { name: "Projects" }));
-    expect(await sidebar.findByText("awaiting_acceptance")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Evidence" }));
+    expect(await screen.findByText("已通过")).toBeInTheDocument();
+    const sidebar = within(screen.getByRole("complementary", { name: "项目与需求" }));
+    expect(await sidebar.findByText("等待验收")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "证据" }));
 
-    expect(screen.getByText("Binding integrity")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Accept" })).toBeInTheDocument();
+    expect(screen.getByText("绑定完整性")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "接受" })).toBeInTheDocument();
     expect(mockedUseRunEventStream).toHaveBeenCalledWith("run_1", expect.any(Object));
   });
 
@@ -586,11 +601,11 @@ describe("AppShell", () => {
     const api = executionShellApi({ getTaskEvidence: vi.fn().mockResolvedValue(restored) });
     render(<AppShell api={api} />);
 
-    await screen.findByText("Run passed");
-    fireEvent.click(screen.getByRole("button", { name: "Evidence" }));
+    await screen.findByText("已通过");
+    fireEvent.click(screen.getByRole("button", { name: "证据" }));
 
-    expect(screen.getByRole("region", { name: "Acceptance record" })).toHaveTextContent("accepted");
-    expect(screen.queryByRole("button", { name: "Accept" })).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "验收记录" })).toHaveTextContent("已接受");
+    expect(screen.queryByRole("button", { name: "接受" })).not.toBeInTheDocument();
   });
 
   it("records Request changes without starting another task run", async () => {
@@ -613,13 +628,13 @@ describe("AppShell", () => {
     });
     render(<AppShell api={api} />);
 
-    await screen.findByText("Run passed");
-    fireEvent.click(screen.getByRole("button", { name: "Evidence" }));
-    fireEvent.click(screen.getByRole("button", { name: "Request changes" }));
-    fireEvent.change(screen.getByLabelText("Change request reason"), {
+    await screen.findByText("已通过");
+    fireEvent.click(screen.getByRole("button", { name: "证据" }));
+    fireEvent.click(screen.getByRole("button", { name: "请求变更" }));
+    fireEvent.change(screen.getByLabelText("变更原因"), {
       target: { value: "Tighten the edge case" }
     });
-    fireEvent.click(screen.getByRole("button", { name: "Submit change request" }));
+    fireEvent.click(screen.getByRole("button", { name: "提交变更请求" }));
 
     await waitFor(() => expect(api.recordAcceptance).toHaveBeenCalledWith(
       "run_1",
@@ -628,11 +643,11 @@ describe("AppShell", () => {
     ));
     expect(api.startTaskRun).not.toHaveBeenCalled();
     expect(await screen.findByText("Tighten the edge case")).toBeInTheDocument();
-    expect(document.querySelector(".topbar-authority")).toHaveTextContent("Change requested");
-    const sidebar = within(screen.getByRole("complementary", { name: "Projects" }));
-    expect(sidebar.getByText("change_requested")).toBeInTheDocument();
-    expect(sidebar.getByText("Execution locked")).toBeInTheDocument();
-    expect(sidebar.getByText("New confirmed task loop required")).toBeInTheDocument();
+    expect(document.querySelector(".topbar-authority")).toHaveTextContent("已请求变更");
+    const sidebar = within(screen.getByRole("complementary", { name: "项目与需求" }));
+    expect(sidebar.getByText("已请求变更")).toBeInTheDocument();
+    expect(sidebar.getByText("执行已锁定")).toBeInTheDocument();
+    expect(sidebar.getByText("需要新的已确认任务循环")).toBeInTheDocument();
   });
 
   it("unbinds the active run stream when another demand is selected", async () => {
@@ -659,7 +674,7 @@ describe("AppShell", () => {
     });
     render(<AppShell api={api} />);
 
-    await screen.findByText("Run passed");
+    await screen.findByText("已通过");
     fireEvent.click(screen.getByRole("button", { name: /Second demand/ }));
 
     await waitFor(() => expect(api.getTaskEvidence).toHaveBeenCalledWith("task_2"));
@@ -667,26 +682,37 @@ describe("AppShell", () => {
       const lastCall = mockedUseRunEventStream.mock.calls.at(-1);
       expect(lastCall?.[0]).toBeNull();
     });
-    expect(screen.queryByText("Run passed")).not.toBeInTheDocument();
+    expect(screen.queryByText("已通过")).not.toBeInTheDocument();
   });
 
   it("keeps the run workspace before inspector content in mobile DOM order", async () => {
     const api = executionShellApi();
     render(<AppShell api={api} />);
 
-    const runWorkspace = (await screen.findByText("Run passed")).closest(".workspace");
-    const inspector = screen.getByRole("complementary", { name: "Source and evidence" });
+    const runWorkspace = (await screen.findByText("已通过")).closest(".workspace");
+    const inspector = screen.getByRole("complementary", { name: "事实源与证据" });
     expect(runWorkspace).not.toBeNull();
     expect(runWorkspace!.compareDocumentPosition(inspector) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
 
 function acknowledgedDiscoveryPolicy() {
-  return vi.fn().mockResolvedValue({
+  return vi.fn().mockResolvedValue(acknowledgedDiscoveryStatus());
+}
+
+function acknowledgedDiscoveryStatus() {
+  return {
     acknowledged: true,
     policy,
-    acknowledgement: { id: "policy_ack_1", project_id: project.id, policy }
-  });
+    acknowledgement: { id: "policy_ack_1", project_id: project.id, policy },
+    presentation: policy.presentation.reference,
+    presentation_acknowledged: true,
+    presentation_acknowledgement: {
+      id: "presentation_ack_1",
+      project_id: project.id,
+      presentation: policy.presentation.reference
+    }
+  };
 }
 
 function completedSnapshot() {
@@ -761,6 +787,15 @@ function acceptanceRecord(
     run_id: "run_1",
     policy: { policy_id: "system.acceptance", version: "1.0.0", content_hash: "acceptance-hash" },
     policy_acknowledgement_id: "acceptance_ack_1",
+    presentation: {
+      policy_id: "system.acceptance",
+      policy_version: "1.0.0",
+      policy_hash: "acceptance-hash",
+      locale: "zh-CN",
+      presentation_version: "1.0.0",
+      presentation_hash: "acceptance-presentation-hash"
+    },
+    presentation_acknowledgement_id: "acceptance_presentation_ack_1",
     decision,
     reason,
     source_snapshot_id: "snapshot_1",

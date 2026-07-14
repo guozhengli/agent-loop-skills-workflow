@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   acknowledgeDiscoveryPolicy,
   acknowledgePolicy,
+  acknowledgePolicyPresentation,
   cancelRun,
   confirmDiscoveryCheckpoint,
   confirmLoopContract,
@@ -10,6 +11,7 @@ import {
   createDiscoverySession,
   createProject,
   freezeSourceOfTruth,
+  getAcceptancePolicy,
   getDiscoveryPolicy,
   getLatestDiscovery,
   getPolicyAcknowledgementStatus,
@@ -41,6 +43,7 @@ import { PolicyGate } from "../features/policy/PolicyGate";
 import { ProjectRegistration } from "../features/projects/ProjectRegistration";
 import { RunWorkspace } from "../features/runs/RunWorkspace";
 import { useTaskExecution, type TaskExecutionApi } from "../features/runs/useTaskExecution";
+import { localizedRequestError, zhCN } from "../localization/zh-CN";
 import { InspectorPanel } from "./InspectorPanel";
 import { ProjectSidebar, type ExecutionAuthorityView } from "./ProjectSidebar";
 
@@ -50,6 +53,7 @@ export interface WorkbenchApi extends TaskExecutionApi, AcceptanceActions {
   getDiscoveryPolicy: typeof getDiscoveryPolicy;
   getPolicyAcknowledgementStatus: typeof getPolicyAcknowledgementStatus;
   acknowledgeDiscoveryPolicy: typeof acknowledgeDiscoveryPolicy;
+  acknowledgePolicyPresentation: typeof acknowledgePolicyPresentation;
   listDemands: typeof listDemands;
   createDemand: typeof createDemand;
   createDiscoverySession: typeof createDiscoverySession;
@@ -68,6 +72,7 @@ const defaultApi: WorkbenchApi = {
   getDiscoveryPolicy,
   getPolicyAcknowledgementStatus,
   acknowledgeDiscoveryPolicy,
+  acknowledgePolicyPresentation,
   listDemands,
   createDemand,
   createDiscoverySession,
@@ -81,6 +86,7 @@ const defaultApi: WorkbenchApi = {
   getRun,
   cancelRun,
   getTaskEvidence,
+  getAcceptancePolicy,
   acknowledgePolicy,
   recordAcceptance,
   recordKnowledgeFeedback
@@ -244,14 +250,21 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
     setSubmitting(true);
     setError(null);
     try {
-      const acknowledgement = await api.acknowledgeDiscoveryPolicy(
+      const acknowledgement = policyStatus?.acknowledgement ?? await api.acknowledgeDiscoveryPolicy(
         selectedProject.id,
         policyReference(policy)
+      );
+      const presentationAcknowledgement = policyStatus?.presentation_acknowledgement ?? await api.acknowledgePolicyPresentation(
+        selectedProject.id,
+        policy.presentation.reference
       );
       setPolicyStatus({
         acknowledged: true,
         policy: acknowledgement.policy,
-        acknowledgement
+        acknowledgement,
+        presentation: presentationAcknowledgement.presentation,
+        presentation_acknowledged: true,
+        presentation_acknowledgement: presentationAcknowledgement
       });
     } catch (reason) {
       setError(errorMessage(reason));
@@ -261,7 +274,7 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
   }
 
   async function handleCreateDemand(input: { title: string; raw_text: string }) {
-    if (!selectedProject || !policyStatus?.acknowledged) return;
+    if (!selectedProject || !policyStatus?.acknowledged || !policyStatus.presentation_acknowledged) return;
     setSubmitting(true);
     setError(null);
     try {
@@ -337,7 +350,7 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
     try {
       if (!snapshot.confirmations.source_of_truth_freeze_confirmation) {
         if (!sourceOfTruth || sourceOfTruth.mode !== "draft") {
-          throw new Error("The reviewed Source of Truth draft is not available.");
+          throw new Error("当前没有可供确认的事实源草稿。");
         }
         await api.confirmDiscoveryCheckpoint(
           snapshot.session.id,
@@ -409,7 +422,7 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
     if (showProjectRegistration || !selectedProject) {
       return <ProjectRegistration submitting={submitting} onSubmit={handleRegisterProject} />;
     }
-    if (!policy || !policyStatus?.acknowledged) {
+    if (!policy || !policyStatus?.acknowledged || !policyStatus.presentation_acknowledged) {
       return (
         <PolicyGate
           policy={policy}
@@ -481,12 +494,12 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
       <header className="topbar">
         <div className="topbar-brand">
           <span className="brand-mark">AL</span>
-          <strong>AI Loop Workbench</strong>
+          <strong>{zhCN.appName}</strong>
         </div>
         <div className="topbar-context">
-          <span>{selectedProject?.name ?? "Local workspace"}</span>
+          <span>{selectedProject?.name ?? zhCN.localWorkspace}</span>
           <span className="breadcrumb-separator">/</span>
-          <strong>{snapshot?.demand.title ?? selectedDemand?.title ?? "Demand Discovery"}</strong>
+          <strong>{snapshot?.demand.title ?? selectedDemand?.title ?? zhCN.demandDiscovery}</strong>
         </div>
         <div className={`topbar-authority ${executionAuthority.state}`}>
           {executionAuthority.state === "accepted"
@@ -510,7 +523,7 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
           onCreateProject={() => setShowProjectRegistration(true)}
           executionAuthority={executionAuthority}
         />
-        <main className="workspace" aria-label="Active demand workspace">
+        <main className="workspace" aria-label="当前需求工作区">
           {error && (
             <div className="error-banner" role="alert">
               <AlertTriangle size={16} aria-hidden="true" />
@@ -548,9 +561,9 @@ function authorityView(
   ) {
     return {
       state: "change_requested",
-      topbarLabel: "Change requested",
-      sidebarLabel: "Execution locked",
-      detail: "New confirmed task loop required"
+      topbarLabel: "已请求变更",
+      sidebarLabel: "执行已锁定",
+      detail: "需要新的已确认任务循环"
     };
   }
   if (
@@ -559,24 +572,24 @@ function authorityView(
   ) {
     return {
       state: "accepted",
-      topbarLabel: "Task accepted",
-      sidebarLabel: "Task accepted",
-      detail: "Task loop closed"
+      topbarLabel: "任务已接受",
+      sidebarLabel: "任务已接受",
+      detail: "任务循环已闭环"
     };
   }
   if (contracts.some((contract) => contract.execution_authorized)) {
     return {
       state: "authorized",
-      topbarLabel: "Contract confirmed",
-      sidebarLabel: "Contract confirmed",
-      detail: "Coordinator is next gate"
+      topbarLabel: "合同已确认",
+      sidebarLabel: "合同已确认",
+      detail: "下一步由协调器守门"
     };
   }
   return {
     state: "locked",
-    topbarLabel: "Planning only",
-    sidebarLabel: "Execution locked",
-    detail: "Confirmed Task Contract required"
+    topbarLabel: "仅限规划",
+    sidebarLabel: "执行已锁定",
+    detail: "需要已确认的任务循环合同"
   };
 }
 
@@ -584,7 +597,7 @@ function LoadingWorkspace() {
   return (
     <div className="workspace-loading" role="status">
       <LoaderCircle size={20} className="spin" aria-hidden="true" />
-      Loading workbench state
+      正在加载工作台状态
     </div>
   );
 }
@@ -599,13 +612,9 @@ function policyReference(policy: SystemLoopPolicy): PolicyReference {
 
 function errorMessage(reason: unknown) {
   if (reason instanceof WorkbenchApiError) {
-    if (reason.status === 401) {
-      return "Write token missing. Reopen the Workbench URL printed by the backend.";
-    }
-    if (reason.status === 403) {
-      return "This browser origin is not authorized for Workbench writes.";
-    }
-    return reason.message;
+    return localizedRequestError(reason.status);
   }
-  return reason instanceof Error ? reason.message : "The Workbench request failed.";
+  return reason instanceof Error && /[\u3400-\u9fff]/.test(reason.message)
+    ? reason.message
+    : zhCN.requestFailed();
 }

@@ -1,7 +1,14 @@
 import { LoaderCircle, ThumbsDown, ThumbsUp } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import type { KnowledgeCandidate, KnowledgeFeedback, KnowledgeFeedbackResult } from "../../api/client";
+import {
+  WorkbenchApiError,
+  type KnowledgeCandidate,
+  type KnowledgeFeedback,
+  type KnowledgeFeedbackResult
+} from "../../api/client";
+import { statusLabel } from "../../localization/statusLabels";
+import { localizedRequestError } from "../../localization/zh-CN";
 
 export function KnowledgeCandidateCard({ candidate, feedback, onFeedback }: {
   candidate: KnowledgeCandidate;
@@ -23,19 +30,19 @@ export function KnowledgeCandidateCard({ candidate, feedback, onFeedback }: {
     setError(null);
   }, [candidate.id, feedback]);
   return (
-    <section className={`knowledge-candidate-card ${candidate.status}`} aria-label="Knowledge candidate">
-      <header><strong>{candidate.title}</strong><span>{status}</span></header>
+    <section className={`knowledge-candidate-card ${candidate.status}`} aria-label="知识候选">
+      <header><strong>{candidate.title}</strong><span>{statusLabel(status)}</span></header>
       <p>{candidate.body}</p>
       {recorded ? (
         <div className="knowledge-feedback-record">
           {recorded.value === 1 ? <ThumbsUp size={14} /> : <ThumbsDown size={14} />}
-          <strong>{recorded.value === 1 ? "Useful" : "Not useful"}</strong>
+          <strong>{recorded.value === 1 ? "有帮助" : "无帮助"}</strong>
         </div>
       ) : (
         <div className="knowledge-feedback-actions">
-          {submitting && <LoaderCircle size={14} className="spin" aria-label="Recording feedback" />}
-          <button type="button" title="Mark knowledge useful" aria-label="Mark knowledge useful" disabled={submitting} onClick={() => void submit(1)}><ThumbsUp size={14} /></button>
-          <button type="button" title="Mark knowledge not useful" aria-label="Mark knowledge not useful" disabled={submitting} onClick={() => void submit(-1)}><ThumbsDown size={14} /></button>
+          {submitting && <LoaderCircle size={14} className="spin" aria-label="正在记录反馈" />}
+          <button type="button" title="标记为有帮助" aria-label="标记为有帮助" disabled={submitting} onClick={() => void submit(1)}><ThumbsUp size={14} /></button>
+          <button type="button" title="标记为无帮助" aria-label="标记为无帮助" disabled={submitting} onClick={() => void submit(-1)}><ThumbsDown size={14} /></button>
         </div>
       )}
       {error && <p role="alert">{error}</p>}
@@ -57,7 +64,9 @@ export function KnowledgeCandidateCard({ candidate, feedback, onFeedback }: {
       }
     } catch (cause) {
       if (candidateRef.current === candidateId && requestRef.current === operation) {
-        setError(cause instanceof Error ? cause.message : "Knowledge feedback failed");
+        setError(cause instanceof WorkbenchApiError
+          ? localizedRequestError(cause.status)
+          : "知识反馈提交失败");
       }
     } finally {
       if (requestRef.current === operation) requestRef.current = null;
