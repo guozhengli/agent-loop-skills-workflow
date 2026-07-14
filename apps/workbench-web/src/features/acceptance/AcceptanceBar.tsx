@@ -5,8 +5,14 @@ import {
   acknowledgePolicy,
   acknowledgePolicyPresentation,
   getAcceptancePolicy,
+  getChangeIntakeForAcceptance,
+  getChangeIntakePolicy,
+  getPolicyAcknowledgementStatus,
   getTaskEvidence,
   recordAcceptance,
+  startChangeIntake,
+  type ChangeIntakeWorkbenchView,
+  type PolicyAcknowledgementStatus,
   type SystemLoopPolicy,
   type TaskEvidence,
   WorkbenchApiError
@@ -18,6 +24,10 @@ import { AcceptanceRecordView } from "./AcceptanceRecordView";
 export interface AcceptanceActions {
   getTaskEvidence: typeof getTaskEvidence;
   getAcceptancePolicy: typeof getAcceptancePolicy;
+  getChangeIntakePolicy: typeof getChangeIntakePolicy;
+  getPolicyAcknowledgementStatus: typeof getPolicyAcknowledgementStatus;
+  getChangeIntakeForAcceptance: typeof getChangeIntakeForAcceptance;
+  startChangeIntake: typeof startChangeIntake;
   acknowledgePolicy: typeof acknowledgePolicy;
   acknowledgePolicyPresentation: typeof acknowledgePolicyPresentation;
   recordAcceptance: typeof recordAcceptance;
@@ -26,16 +36,21 @@ export interface AcceptanceActions {
 const defaultActions: AcceptanceActions = {
   getTaskEvidence,
   getAcceptancePolicy,
+  getChangeIntakePolicy,
+  getPolicyAcknowledgementStatus,
+  getChangeIntakeForAcceptance,
+  startChangeIntake,
   acknowledgePolicy,
   acknowledgePolicyPresentation,
   recordAcceptance
 };
 
-export function AcceptanceBar({ projectId, evidence, actions = defaultActions, onEvidenceChange }: {
+export function AcceptanceBar({ projectId, evidence, actions = defaultActions, onEvidenceChange, onOpenChangeIntake }: {
   projectId: string;
   evidence: TaskEvidence;
   actions?: AcceptanceActions;
   onEvidenceChange: (evidence: TaskEvidence) => void;
+  onOpenChangeIntake?: (view: ChangeIntakeWorkbenchView) => void;
 }) {
   const [composerOpen, setComposerOpen] = useState(false);
   const [reason, setReason] = useState("");
@@ -44,6 +59,12 @@ export function AcceptanceBar({ projectId, evidence, actions = defaultActions, o
   const [acceptancePolicy, setAcceptancePolicy] = useState<SystemLoopPolicy | null>(null);
   const [policyLoading, setPolicyLoading] = useState(false);
   const [policyError, setPolicyError] = useState<string | null>(null);
+  const [changeIntakePolicy, setChangeIntakePolicy] = useState<SystemLoopPolicy | null>(null);
+  const [changeIntakeStatus, setChangeIntakeStatus] = useState<PolicyAcknowledgementStatus | null>(null);
+  const [existingIntake, setExistingIntake] = useState<ChangeIntakeWorkbenchView | null>(null);
+  const [changeIntakeLoading, setChangeIntakeLoading] = useState(false);
+  const [changeIntakeSubmitting, setChangeIntakeSubmitting] = useState(false);
+  const [changeIntakeError, setChangeIntakeError] = useState<string | null>(null);
   const viewKey = `${projectId}:${evidence.task.id}`;
   const gateRequired = !evidence.acceptance_policy.acknowledged ||
     !evidence.acceptance_policy.presentation_acknowledged;
@@ -54,9 +75,11 @@ export function AcceptanceBar({ projectId, evidence, actions = defaultActions, o
     : null;
   const viewRef = useRef({ key: viewKey, generation: 0 });
   const requestRef = useRef<symbol | null>(null);
+  const changeIntakeRequestRef = useRef<symbol | null>(null);
   if (viewRef.current.key !== viewKey) {
     viewRef.current = { key: viewKey, generation: viewRef.current.generation + 1 };
     requestRef.current = null;
+    changeIntakeRequestRef.current = null;
   }
   useEffect(() => {
     setComposerOpen(false);
@@ -90,6 +113,37 @@ export function AcceptanceBar({ projectId, evidence, actions = defaultActions, o
 
     return () => { active = false; };
   }, [actions, gateRequired, policyBindingKey, viewKey]);
+  useEffect(() => {
+    let active = true;
+    setChangeIntakePolicy(null);
+    setChangeIntakeStatus(null);
+    setExistingIntake(null);
+    setChangeIntakeError(null);
+    if (evidence.acceptance?.decision !== "change_requested") {
+      setChangeIntakeLoading(false);
+      return () => { active = false; };
+    }
+
+    setChangeIntakeLoading(true);
+    actions.getChangeIntakePolicy()
+      .then(async (loadedPolicy) => {
+        const [status, intake] = await Promise.all([
+          actions.getPolicyAcknowledgementStatus(projectId, loadedPolicy),
+          actions.getChangeIntakeForAcceptance(evidence.acceptance!.id)
+        ]);
+        if (!changeIntakePolicyMatchesStatus(loadedPolicy, status)) {
+          throw new Error("变更受理策略展示版本与项目确认状态不一致，已锁定入口。");
+        }
+        if (!active) return;
+        setChangeIntakePolicy(loadedPolicy);
+        setChangeIntakeStatus(status);
+        setExistingIntake(intake);
+      })
+      .catch((cause) => active && setChangeIntakeError(changeIntakeErrorMessage(cause)))
+      .finally(() => active && setChangeIntakeLoading(false));
+
+    return () => { active = false; };
+  }, [actions, evidence.acceptance?.id, evidence.acceptance?.decision, projectId, viewKey]);
   const run = evidence.run;
   const complete = Boolean(
     run?.status === "passed" &&
@@ -108,7 +162,47 @@ export function AcceptanceBar({ projectId, evidence, actions = defaultActions, o
       </section>
     );
   }
-  if (evidence.acceptance) return <AcceptanceRecordView record={evidence.acceptance} />;
+  if (evidence.acceptance) {
+    return (
+      <div className="acceptance-record-stack">
+        <AcceptanceRecordView record={evidence.acceptance} />
+        {evidence.acceptance.decision === "change_requested" && (
+          <section className="change-intake-entry" aria-label="变更受理入口">
+            {changeIntakeLoading && <p role="status"><LoaderCircle size={14} className="spin" />正在检查变更受理状态</p>}
+            {changeIntakeError && <p role="alert">{changeIntakeError}</p>}
+            {!changeIntakeLoading && !changeIntakeError && existingIntake && (
+              <button type="button" disabled={changeIntakeSubmitting} onClick={() => onOpenChangeIntake?.(existingIntake)}>
+                <RotateCcw size={14} />继续变更受理
+              </button>
+            )}
+            {!changeIntakeLoading && !changeIntakeError && !existingIntake && changeIntakePolicy && changeIntakeStatus && (
+              changeIntakeStatus.acknowledged && changeIntakeStatus.presentation_acknowledged
+                ? (
+                  <button type="button" disabled={changeIntakeSubmitting} onClick={() => void beginChangeIntake()}>
+                    {changeIntakeSubmitting ? <LoaderCircle size={14} className="spin" /> : <RotateCcw size={14} />}
+                    启动变更受理
+                  </button>
+                )
+                : (
+                  <AcceptancePolicyGate
+                    policy={changeIntakePolicyReference(changeIntakePolicy, changeIntakeStatus)}
+                    presentation={changeIntakePolicy.presentation}
+                    loading={false}
+                    error={null}
+                    submitting={changeIntakeSubmitting}
+                    title="确认变更受理策略"
+                    loadingCopy="正在加载变更受理策略内容。"
+                    unavailableCopy="变更受理策略内容不可用。"
+                    actionLabel="确认变更受理策略"
+                    onAcknowledge={() => void acknowledgeChangeIntakePolicy()}
+                  />
+                )
+            )}
+          </section>
+        )}
+      </div>
+    );
+  }
   if (gateRequired) {
     return (
       <AcceptancePolicyGate
@@ -216,6 +310,60 @@ export function AcceptanceBar({ projectId, evidence, actions = defaultActions, o
       if (isCurrentView(viewRef.current, selection)) setSubmitting(false);
     }
   }
+
+  async function acknowledgeChangeIntakePolicy() {
+    if (changeIntakeRequestRef.current || !changeIntakePolicy || !changeIntakeStatus) return;
+    const operation = Symbol("change-intake-acknowledgement");
+    const selection = { ...viewRef.current };
+    changeIntakeRequestRef.current = operation;
+    setChangeIntakeSubmitting(true);
+    setChangeIntakeError(null);
+    try {
+      const acknowledgement = changeIntakeStatus.acknowledged
+        ? changeIntakeStatus.acknowledgement
+        : await actions.acknowledgePolicy(projectId, {
+            policy_id: changeIntakePolicy.policy_id,
+            version: changeIntakePolicy.version,
+            content_hash: changeIntakePolicy.content_hash
+          });
+      const presentationAcknowledgement = changeIntakeStatus.presentation_acknowledged
+        ? changeIntakeStatus.presentation_acknowledgement
+        : await actions.acknowledgePolicyPresentation(projectId, changeIntakePolicy.presentation.reference);
+      if (!isCurrentView(viewRef.current, selection)) return;
+      setChangeIntakeStatus({
+        ...changeIntakeStatus,
+        acknowledged: true,
+        acknowledgement,
+        presentation_acknowledged: true,
+        presentation_acknowledgement: presentationAcknowledgement
+      });
+    } catch (cause) {
+      if (isCurrentView(viewRef.current, selection)) setChangeIntakeError(changeIntakeErrorMessage(cause));
+    } finally {
+      if (changeIntakeRequestRef.current === operation) changeIntakeRequestRef.current = null;
+      if (isCurrentView(viewRef.current, selection)) setChangeIntakeSubmitting(false);
+    }
+  }
+
+  async function beginChangeIntake() {
+    if (changeIntakeRequestRef.current || evidence.acceptance?.decision !== "change_requested") return;
+    const operation = Symbol("change-intake-start");
+    const selection = { ...viewRef.current };
+    changeIntakeRequestRef.current = operation;
+    setChangeIntakeSubmitting(true);
+    setChangeIntakeError(null);
+    try {
+      const intake = await actions.startChangeIntake(evidence.acceptance.id);
+      if (!isCurrentView(viewRef.current, selection)) return;
+      setExistingIntake(intake);
+      onOpenChangeIntake?.(intake);
+    } catch (cause) {
+      if (isCurrentView(viewRef.current, selection)) setChangeIntakeError(changeIntakeErrorMessage(cause));
+    } finally {
+      if (changeIntakeRequestRef.current === operation) changeIntakeRequestRef.current = null;
+      if (isCurrentView(viewRef.current, selection)) setChangeIntakeSubmitting(false);
+    }
+  }
 }
 
 function isCurrentView(
@@ -286,4 +434,43 @@ function acceptancePolicyMatches(
     presentation.locale === expectedPresentation.locale &&
     presentation.presentation_version === expectedPresentation.presentation_version &&
     presentation.presentation_hash === expectedPresentation.presentation_hash;
+}
+
+function changeIntakePolicyMatchesStatus(
+  loaded: SystemLoopPolicy,
+  status: PolicyAcknowledgementStatus
+) {
+  const presentation = loaded.presentation.reference;
+  return loaded.policy_id === status.policy.policy_id &&
+    loaded.version === status.policy.version &&
+    loaded.content_hash === status.policy.content_hash &&
+    presentation.policy_id === status.presentation.policy_id &&
+    presentation.policy_version === status.presentation.policy_version &&
+    presentation.policy_hash === status.presentation.policy_hash &&
+    presentation.locale === status.presentation.locale &&
+    presentation.presentation_version === status.presentation.presentation_version &&
+    presentation.presentation_hash === status.presentation.presentation_hash;
+}
+
+function changeIntakePolicyReference(
+  policy: SystemLoopPolicy,
+  status: PolicyAcknowledgementStatus
+): TaskEvidence["acceptance_policy"] {
+  return {
+    policy_id: policy.policy_id,
+    version: policy.version,
+    content_hash: policy.content_hash,
+    acknowledged: status.acknowledged,
+    acknowledgement_id: status.acknowledgement?.id ?? null,
+    presentation: policy.presentation.reference,
+    presentation_acknowledged: status.presentation_acknowledged,
+    presentation_acknowledgement_id: status.presentation_acknowledgement?.id ?? null
+  };
+}
+
+function changeIntakeErrorMessage(cause: unknown) {
+  if (cause instanceof WorkbenchApiError && containsChinese(cause.message)) return cause.message;
+  return cause instanceof Error && containsChinese(cause.message)
+    ? cause.message
+    : "变更受理请求失败";
 }

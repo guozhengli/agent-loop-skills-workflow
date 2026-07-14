@@ -1,6 +1,6 @@
 import { Check, FileText, FolderKanban, LockKeyhole, Plus } from "lucide-react";
-import type { Demand, Project } from "../api/client";
-import { demandStatusLabel } from "../localization/statusLabels";
+import type { ChangeIntakeStatus, Demand, Project } from "../api/client";
+import { changeIntakeStatusLabel, demandStatusLabel } from "../localization/statusLabels";
 
 interface Props {
   projects: Project[];
@@ -11,10 +11,11 @@ interface Props {
   onSelectDemand: (demandId: string) => void;
   onCreateProject: () => void;
   executionAuthority: ExecutionAuthorityView;
+  activeChangeIntakeStatus?: ChangeIntakeStatus | null;
 }
 
 export interface ExecutionAuthorityView {
-  state: "locked" | "authorized" | "accepted" | "change_requested";
+  state: "locked" | "authorized" | "accepted" | "change_requested" | "change_intake";
   topbarLabel: string;
   sidebarLabel: string;
   detail: string;
@@ -28,7 +29,8 @@ export function ProjectSidebar({
   onSelectProject,
   onSelectDemand,
   onCreateProject,
-  executionAuthority
+  executionAuthority,
+  activeChangeIntakeStatus = null
 }: Props) {
   const executingDemand = demands.find((demand) => demand.status === "executing") ?? null;
 
@@ -76,7 +78,9 @@ export function ProjectSidebar({
                   <FileText size={14} aria-hidden="true" />
                   <span className="row-copy">
                     <strong>{demand.title}</strong>
-                    <small>{demandStatusLabel(demand.status)}</small>
+                    <small>{demand.id === selectedDemandId && activeChangeIntakeStatus
+                      ? `变更受理 · ${changeIntakeStatusLabel(activeChangeIntakeStatus)}`
+                      : demandStatusLabel(demand.status)}</small>
                   </span>
                 </button>
               ))

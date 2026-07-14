@@ -363,6 +363,34 @@ button {
   color: var(--color-text);
 }
 
+.change-intake-load-error {
+  display: grid;
+  width: min(440px, calc(100% - 36px));
+  margin: 72px auto;
+  justify-items: start;
+  gap: 9px;
+  padding: 18px;
+  border: 1px solid #583033;
+  border-radius: 7px;
+  background: var(--color-red-bg);
+  color: var(--color-red);
+}
+
+.change-intake-load-error p {
+  margin: 0;
+  color: var(--color-muted);
+}
+
+.change-intake-load-error button {
+  min-height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--color-border);
+  border-radius: 5px;
+  background: var(--color-surface-strong);
+  color: var(--color-text);
+  cursor: pointer;
+}
+
 .change-intake-stage-strip {
   overflow-x: auto;
   border-bottom: 1px solid var(--color-border-soft);
@@ -1427,6 +1455,44 @@ button {
   gap: 4px;
   padding: 5px;
   border-bottom: 1px solid var(--color-border-soft);
+}
+
+.inspector-tabs:has(button:nth-child(3):last-child) {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.acceptance-record-stack {
+  display: grid;
+  gap: 10px;
+}
+
+.change-intake-entry > p,
+.change-intake-entry > button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.change-intake-entry > p {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 11px;
+}
+
+.change-intake-entry > p[role="alert"] {
+  color: var(--color-red);
+}
+
+.change-intake-entry > button {
+  justify-content: center;
+  width: 100%;
+  min-height: 34px;
+  border: 1px solid #68562f;
+  border-radius: 5px;
+  background: var(--color-amber-bg);
+  color: var(--color-amber);
+  font-weight: 700;
+  cursor: pointer;
 }
 
 .inspector-tabs button {

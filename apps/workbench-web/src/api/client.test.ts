@@ -15,6 +15,7 @@ import {
   fetchRunEventStream,
   getAcceptancePolicy,
   getChangeIntake,
+  getChangeIntakeForAcceptance,
   getChangeIntakePolicy,
   getLatestDiscovery,
   getPolicyAcknowledgementStatus,
@@ -412,6 +413,7 @@ describe("fetchHealth", () => {
     };
 
     await startChangeIntake("acceptance_1", fetchMock);
+    await getChangeIntakeForAcceptance("acceptance_1", fetchMock);
     await getChangeIntake("intake_1", fetchMock);
     await recordChangeIntakeInteraction("intake_1", "change_reason", "实现存在偏差", fetchMock);
     await analyzeChangeIntake("intake_1", fetchMock);
@@ -432,6 +434,7 @@ describe("fetchHealth", () => {
 
     expect(fetchMock.mock.calls.map(([uri]) => uri)).toEqual([
       "/api/acceptance-records/acceptance_1/change-intakes",
+      "/api/acceptance-records/acceptance_1/change-intakes",
       "/api/change-intakes/intake_1",
       "/api/change-intakes/intake_1/interactions",
       "/api/change-intakes/intake_1/analyze",
@@ -444,17 +447,17 @@ describe("fetchHealth", () => {
       "/api/change-intakes/intake_1/cancel"
     ]);
     expect(fetchMock.mock.calls.map(([, init]) => init.method)).toEqual([
-      "POST", "GET", "POST", "POST", "POST", "POST", "POST", "POST", "POST", "POST", "POST"
+      "POST", "GET", "GET", "POST", "POST", "POST", "POST", "POST", "POST", "POST", "POST", "POST"
     ]);
     for (const [uri, init] of fetchMock.mock.calls.filter(([, init]) => init.method === "POST")) {
       expect(uri).not.toContain("session-token");
       expect(new Headers(init.headers).get("X-Workbench-Token")).toBe("session-token");
     }
-    expect(JSON.parse(fetchMock.mock.calls[2][1].body)).toEqual({
+    expect(JSON.parse(fetchMock.mock.calls[3][1].body)).toEqual({
       field: "change_reason",
       answer: "实现存在偏差"
     });
-    expect(JSON.parse(fetchMock.mock.calls[5][1].body)).toEqual({
+    expect(JSON.parse(fetchMock.mock.calls[6][1].body)).toEqual({
       proposal_id: "proposal_1",
       proposal_hash: "proposal-hash",
       selected_route: "implementation_correction",

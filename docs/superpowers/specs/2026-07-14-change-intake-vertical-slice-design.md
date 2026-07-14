@@ -818,6 +818,7 @@ POST /api/projects/:project_id/policy-acknowledgements
 POST /api/projects/:project_id/policy-presentation-acknowledgements
 
 POST /api/acceptance-records/:acceptance_id/change-intakes
+GET  /api/acceptance-records/:acceptance_id/change-intakes
 GET  /api/change-intakes/:intake_id
 POST /api/change-intakes/:intake_id/interactions
 POST /api/change-intakes/:intake_id/analyze
@@ -842,6 +843,13 @@ POST /api/change-intakes/:intake_id/cancel
 - 验证 demand 没有 active run；
 - 创建 Session 和 `draft.md`；
 - 不自动调用 Codex。
+
+`GET .../acceptance-records/:acceptance_id/change-intakes`：
+
+- 返回该 Acceptance 当前可继续的 Change Intake Workbench aggregate；
+- cancelled / policy_violation 历史 Session 不作为可继续会话返回，使用户可以显式重新启动并保留 `restarts_session_id`；
+- 不创建 Session、不修改状态，也不执行任何项目命令；
+- 没有可继续会话时返回稳定的 `change_intake_not_found`。
 
 `POST .../analyze`：
 

@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AcceptanceRecord,
+  ChangeIntakeWorkbenchView,
   Demand,
   DiscoveryWorkbenchSnapshot,
   LoopContractReview,
@@ -206,14 +207,19 @@ function createApi(overrides: Partial<WorkbenchApi> = {}): WorkbenchApi {
     listProjects: vi.fn().mockResolvedValue([]),
     createProject: vi.fn().mockResolvedValue(project),
     getDiscoveryPolicy: vi.fn().mockResolvedValue(policy),
-    getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
-      acknowledged: false,
-      policy,
-      acknowledgement: null,
-      presentation: policy.presentation.reference,
-      presentation_acknowledged: false,
-      presentation_acknowledgement: null
-    }),
+    getPolicyAcknowledgementStatus: vi.fn().mockImplementation((
+      _projectId: string,
+      requestedPolicy?: Pick<PolicyReference, "policy_id" | "version">
+    ) => Promise.resolve(requestedPolicy?.policy_id === "system.change-intake"
+      ? acknowledgedChangeIntakeStatus()
+      : {
+          acknowledged: false,
+          policy,
+          acknowledgement: null,
+          presentation: policy.presentation.reference,
+          presentation_acknowledged: false,
+          presentation_acknowledgement: null
+        })),
     acknowledgeDiscoveryPolicy: vi.fn().mockResolvedValue({
       id: "policy_ack_1",
       project_id: project.id,
@@ -266,6 +272,18 @@ function createApi(overrides: Partial<WorkbenchApi> = {}): WorkbenchApi {
         }
       }
     }),
+    getChangeIntakePolicy: vi.fn().mockResolvedValue(changeIntakePolicy()),
+    getChangeIntakeForAcceptance: vi.fn().mockResolvedValue(null),
+    startChangeIntake: vi.fn().mockResolvedValue(changeIntakeView()),
+    getChangeIntake: vi.fn().mockResolvedValue(changeIntakeView()),
+    recordChangeIntakeInteraction: vi.fn().mockResolvedValue(changeIntakeView()),
+    analyzeChangeIntake: vi.fn().mockResolvedValue(changeIntakeView()),
+    confirmChangeIntakeRoute: vi.fn().mockResolvedValue(changeIntakeView()),
+    materializeChangeIntake: vi.fn().mockResolvedValue(changeIntakeView()),
+    retryChangeIntakeMaterialization: vi.fn().mockResolvedValue(changeIntakeView()),
+    pauseChangeIntake: vi.fn().mockResolvedValue(changeIntakeView()),
+    resumeChangeIntake: vi.fn().mockResolvedValue(changeIntakeView()),
+    cancelChangeIntake: vi.fn().mockResolvedValue(changeIntakeView()),
     acknowledgePolicy: vi.fn().mockResolvedValue({
       id: "acceptance_ack_1",
       project_id: project.id,
@@ -650,6 +668,93 @@ describe("AppShell", () => {
     expect(sidebar.getByText("需要新的已确认任务循环")).toBeInTheDocument();
   });
 
+  it("opens Change Intake inside the original three-column shell", async () => {
+    const restored = changeRequestedEvidence();
+    const intake = changeIntakeView();
+    const api = executionShellApi({
+      getTaskEvidence: vi.fn().mockResolvedValue(restored),
+      getChangeIntakeForAcceptance: vi.fn().mockResolvedValue(intake),
+      getChangeIntake: vi.fn().mockResolvedValue(intake)
+    });
+    const { container } = render(<AppShell api={api} />);
+
+    await screen.findByText("已通过");
+    fireEvent.click(screen.getByRole("button", { name: "证据" }));
+    fireEvent.click(await screen.findByRole("button", { name: "继续变更受理" }));
+
+    expect(await screen.findByRole("heading", { name: "先确定该改什么，再决定如何继续" })).toBeInTheDocument();
+    expect(container.querySelectorAll(".topbar")).toHaveLength(1);
+    expect(container.querySelectorAll(".project-sidebar")).toHaveLength(1);
+    expect(container.querySelectorAll(".inspector-panel")).toHaveLength(1);
+    const inspector = within(screen.getByRole("complementary", { name: "事实源与证据" }));
+    expect(inspector.getByRole("button", { name: "准备度" })).toBeInTheDocument();
+    expect(inspector.getByRole("button", { name: "前后差异" })).toBeInTheDocument();
+    expect(inspector.getByRole("button", { name: "审计" })).toBeInTheDocument();
+    expect(inspector.queryByRole("button", { name: "事实源" })).not.toBeInTheDocument();
+    expect(document.querySelector(".topbar-authority")).toHaveTextContent("变更受理中");
+    expect(inspector.getByText("变更受理期间禁止启动任务运行")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "返回验收" }));
+    expect(await screen.findByText("已通过")).toBeInTheDocument();
+    expect(inspector.getByRole("button", { name: "事实源" })).toBeInTheDocument();
+    expect(inspector.queryByRole("button", { name: "前后差异" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(demand.title) }));
+    await screen.findByText("已通过");
+    fireEvent.click(screen.getByRole("button", { name: "证据" }));
+    fireEvent.click(await screen.findByRole("button", { name: "继续变更受理" }));
+    expect(await screen.findByRole("button", { name: "分析变更路线" })).toBeEnabled();
+  });
+
+  it("discards a pending Change Intake command after another demand is selected", async () => {
+    const restored = changeRequestedEvidence();
+    const intake = changeIntakeView();
+    const secondDemand = { ...demand, id: "demand_2", title: "第二个需求", status: "planned" };
+    const secondSnapshot = {
+      ...completedSnapshot(),
+      demand: secondDemand,
+      session: { ...completedSnapshot().session, demand_id: secondDemand.id }
+    };
+    let resolveAnalysis: (view: ChangeIntakeWorkbenchView) => void = () => undefined;
+    const delayedAnalysis = new Promise<ChangeIntakeWorkbenchView>((resolve) => {
+      resolveAnalysis = resolve;
+    });
+    const api = executionShellApi({
+      listDemands: vi.fn().mockResolvedValue([secondDemand, { ...demand, status: "change_requested" }]),
+      getLatestDiscovery: vi.fn().mockImplementation((id: string) =>
+        Promise.resolve(id === secondDemand.id ? secondSnapshot : completedSnapshot())
+      ),
+      listLoopContracts: vi.fn().mockImplementation((id: string) =>
+        Promise.resolve(id === secondDemand.id
+          ? [{ ...confirmedContract(), id: "contract_2", task_id: "task_2" }]
+          : [confirmedContract()])
+      ),
+      getTaskEvidence: vi.fn().mockImplementation((taskId: string) =>
+        Promise.resolve(taskId === "task_1" ? restored : pendingEvidence("task_2"))
+      ),
+      getChangeIntakeForAcceptance: vi.fn().mockResolvedValue(intake),
+      getChangeIntake: vi.fn().mockResolvedValue(intake),
+      analyzeChangeIntake: vi.fn().mockReturnValue(delayedAnalysis)
+    });
+    render(<AppShell api={api} />);
+
+    await screen.findByText("已通过");
+    fireEvent.click(screen.getByRole("button", { name: "证据" }));
+    fireEvent.click(await screen.findByRole("button", { name: "继续变更受理" }));
+    fireEvent.click(await screen.findByRole("button", { name: "分析变更路线" }));
+    fireEvent.click(screen.getByRole("button", { name: /第二个需求/ }));
+    resolveAnalysis({
+      ...intake,
+      session: { ...intake.session, status: "awaiting_route_confirmation", stage: "user_confirmation" }
+    });
+
+    expect(await screen.findByRole("heading", { name: "Implement vertical slice" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "先确定该改什么，再决定如何继续" })).not.toBeInTheDocument();
+    const inspector = within(screen.getByRole("complementary", { name: "事实源与证据" }));
+    expect(inspector.getByRole("button", { name: "事实源" })).toBeInTheDocument();
+    expect(inspector.queryByRole("button", { name: "前后差异" })).not.toBeInTheDocument();
+  });
+
   it("unbinds the active run stream when another demand is selected", async () => {
     const secondDemand = { ...demand, id: "demand_2", title: "Second demand", status: "planned" };
     const secondSnapshot = {
@@ -697,7 +802,12 @@ describe("AppShell", () => {
 });
 
 function acknowledgedDiscoveryPolicy() {
-  return vi.fn().mockResolvedValue(acknowledgedDiscoveryStatus());
+  return vi.fn().mockImplementation((
+    _projectId: string,
+    requestedPolicy?: Pick<PolicyReference, "policy_id" | "version">
+  ) => Promise.resolve(requestedPolicy?.policy_id === "system.change-intake"
+    ? acknowledgedChangeIntakeStatus()
+    : acknowledgedDiscoveryStatus()));
 }
 
 function acknowledgedDiscoveryStatus() {
@@ -711,6 +821,22 @@ function acknowledgedDiscoveryStatus() {
       id: "presentation_ack_1",
       project_id: project.id,
       presentation: policy.presentation.reference
+    }
+  };
+}
+
+function acknowledgedChangeIntakeStatus() {
+  const changePolicy = changeIntakePolicy();
+  return {
+    acknowledged: true,
+    policy: changePolicy,
+    acknowledgement: { id: "change_ack_1", project_id: project.id, policy: changePolicy },
+    presentation: changePolicy.presentation.reference,
+    presentation_acknowledged: true,
+    presentation_acknowledgement: {
+      id: "change_presentation_ack_1",
+      project_id: project.id,
+      presentation: changePolicy.presentation.reference
     }
   };
 }
@@ -810,5 +936,90 @@ function acceptanceRecord(
     record_path: ".ai-dev/acceptance/demand_1/acceptance_1.md",
     record_hash: "record-hash",
     created_at: "2026-07-13 10:02:00"
+  };
+}
+
+function changeRequestedEvidence() {
+  const evidence = evidenceFixture();
+  evidence.task.status = "change_requested";
+  evidence.demand.status = "change_requested";
+  evidence.acceptance = acceptanceRecord("change_requested", "需要恢复已确认的三栏工作台");
+  return evidence;
+}
+
+function changeIntakeView(): ChangeIntakeWorkbenchView {
+  const answers = [
+    ["change_reason", "为什么需要变更", "实现偏离已确认行为。"],
+    ["needed_timing", "何时需要处理", "当前迭代。"],
+    ["expected_scope", "变化涉及什么范围", "仅当前实现。"],
+    ["expected_outcome", "期望结果是什么", "恢复已确认行为。"],
+    ["success_criteria", "成功标准是什么", "原验收标准通过。"],
+    ["preserved_items", "哪些内容不能改变", "需求、架构和权限边界。"]
+  ] as const;
+  return {
+    session: {
+      id: "intake_1",
+      project_id: project.id,
+      demand_id: demand.id,
+      acceptance_id: "acceptance_1",
+      run_id: "run_1",
+      task_id: "task_1",
+      loop_contract_id: "contract_1",
+      source_snapshot_id: "snapshot_1",
+      restarts_session_id: null,
+      policy: { policy_id: "system.change-intake", version: "1.0.0", content_hash: "change-policy-hash" },
+      policy_acknowledgement_id: "change_ack_1",
+      presentation: changeIntakePolicy().presentation.reference,
+      presentation_acknowledgement_id: "change_presentation_ack_1",
+      status: "clarifying",
+      resume_status: null,
+      stage: "clarify_intent",
+      context_hash: "context-hash",
+      clarification: {},
+      current_proposal_id: null,
+      selected_route: null,
+      current_delivery_disposition: null,
+      blocked_reason: null,
+      state_revision: 1,
+      draft_path: ".ai-dev/change-intake/demand_1/intake_1/draft.md",
+      created_at: "2026-07-14 09:00:00",
+      updated_at: "2026-07-14 09:00:00",
+      completed_at: null
+    },
+    questions: answers.map(([field, label, answer]) => ({ field, label, answered: true, answer })),
+    interactions: [],
+    current_proposal: null,
+    confirmation: null,
+    materialization_intent: null,
+    record: null,
+    integrity: { context_current: true, record_current: false },
+    execution_allowed: false
+  };
+}
+
+function changeIntakePolicy(): SystemLoopPolicy {
+  return {
+    policy_id: "system.change-intake",
+    version: "1.0.0",
+    content_hash: "change-policy-hash",
+    contract_path: "docs/contracts/CHANGE_INTAKE_LOOP_CONTRACT_V1.json",
+    allow_project_execution: false,
+    presentation: {
+      reference: {
+        policy_id: "system.change-intake",
+        policy_version: "1.0.0",
+        policy_hash: "change-policy-hash",
+        locale: "zh-CN",
+        presentation_version: "1.0.0",
+        presentation_hash: "change-presentation-hash"
+      },
+      sections: {
+        title: "变更受理循环合同",
+        goal: "先澄清变更意图，再由用户确认后续路线。",
+        authority: ["只允许写入受控规划对象"],
+        confirmations: ["用户明确确认变更路线"],
+        forbidden_operations: ["不得修改产品文件", "不得启动任务"]
+      }
+    }
   };
 }

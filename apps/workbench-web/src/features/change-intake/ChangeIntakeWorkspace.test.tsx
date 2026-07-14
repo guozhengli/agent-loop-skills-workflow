@@ -204,6 +204,7 @@ function actions(overrides: Partial<ChangeIntakeWorkspaceActions> = {}): ChangeI
     onPause: vi.fn(),
     onResume: vi.fn(),
     onCancel: vi.fn(),
+    onBack: vi.fn(),
     ...overrides
   };
 }

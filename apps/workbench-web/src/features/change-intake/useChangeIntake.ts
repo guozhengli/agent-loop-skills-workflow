@@ -37,11 +37,17 @@ export function useChangeIntake(
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const selection = useRef<DemandRequestSelection>({ demandId, generation: 0 });
+  const selectionKey = useRef(`${demandId ?? ""}:${intakeId ?? ""}`);
   const viewRef = useRef<ChangeIntakeWorkbenchView | null>(null);
+  const nextSelectionKey = `${demandId ?? ""}:${intakeId ?? ""}`;
+  if (selectionKey.current !== nextSelectionKey) {
+    selectionKey.current = nextSelectionKey;
+    selection.current = { demandId, generation: selection.current.generation + 1 };
+  }
   useEffect(() => { viewRef.current = view; }, [view]);
   useEffect(() => {
-    selection.current = { demandId, generation: selection.current.generation + 1 };
     setView(null);
+    setPendingAction(null);
     setError(null);
     if (!demandId || !intakeId) return;
     const requested = { ...selection.current };

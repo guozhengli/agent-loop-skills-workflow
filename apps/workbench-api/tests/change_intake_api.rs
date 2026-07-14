@@ -67,6 +67,37 @@ async fn start_get_and_clarification_endpoints_return_a_recoverable_aggregate() 
 }
 
 #[tokio::test]
+async fn acceptance_entry_reports_no_session_then_recovers_the_existing_intake() {
+    let fixture = AcceptanceFixture::new(true);
+    let acceptance_id = request_changes(&fixture).await;
+    acknowledge_change_intake(&fixture, &acceptance_id);
+
+    let missing = fixture
+        .get_uri(&format!(
+            "/api/acceptance-records/{acceptance_id}/change-intakes"
+        ))
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    assert_eq!(missing.body["code"], "change_intake_not_found");
+
+    let started = fixture
+        .post_uri(
+            &format!("/api/acceptance-records/{acceptance_id}/change-intakes"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::CREATED, "{}", started.body);
+
+    let recovered = fixture
+        .get_uri(&format!(
+            "/api/acceptance-records/{acceptance_id}/change-intakes"
+        ))
+        .await;
+    assert_eq!(recovered.status, StatusCode::OK, "{}", recovered.body);
+    assert_eq!(recovered.body, started.body);
+}
+
+#[tokio::test]
 async fn change_intake_api_returns_stable_machine_error_codes() {
     let missing = AcceptanceFixture::new(true);
     let response = missing

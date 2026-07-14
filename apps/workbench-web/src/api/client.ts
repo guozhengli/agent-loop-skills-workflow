@@ -1009,6 +1009,22 @@ export function startChangeIntake(acceptanceId: string, fetcher: FetchLike = fet
   );
 }
 
+export async function getChangeIntakeForAcceptance(
+  acceptanceId: string,
+  fetcher: FetchLike = fetch
+) {
+  try {
+    return await jsonRequest<ChangeIntakeWorkbenchView>(
+      `/api/acceptance-records/${encodeURIComponent(acceptanceId)}/change-intakes`,
+      { method: "GET" },
+      fetcher
+    );
+  } catch (error) {
+    if (error instanceof WorkbenchApiError && error.status === 404) return null;
+    throw error;
+  }
+}
+
 export function getChangeIntake(intakeId: string, fetcher: FetchLike = fetch) {
   return jsonRequest<ChangeIntakeWorkbenchView>(
     `/api/change-intakes/${encodeURIComponent(intakeId)}`,

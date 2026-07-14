@@ -159,6 +159,70 @@ describe("AcceptanceBar", () => {
     expect(screen.queryByRole("button", { name: "接受" })).not.toBeInTheDocument();
   });
 
+  it("uses the backend Change Intake presentation before exposing the start action", async () => {
+    const evidence = evidenceFixture();
+    evidence.acceptance = acceptanceRecord("change_requested", "需要恢复已确认行为");
+    const changePolicy = changeIntakeSystemPolicy();
+    const actions = acceptanceActions({
+      getChangeIntakePolicy: vi.fn().mockResolvedValue(changePolicy),
+      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
+        acknowledged: false,
+        policy: changePolicy,
+        acknowledgement: null,
+        presentation: changePolicy.presentation.reference,
+        presentation_acknowledged: false,
+        presentation_acknowledgement: null
+      }),
+      getChangeIntakeForAcceptance: vi.fn().mockResolvedValue(null)
+    });
+
+    render(<AcceptanceBar projectId="project_1" evidence={evidence} actions={actions} onEvidenceChange={vi.fn()} />);
+
+    expect(await screen.findByText(changePolicy.presentation.sections.goal)).toBeInTheDocument();
+    expect(screen.getByText("只允许写入受控规划对象")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "启动变更受理" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "确认变更受理策略" }));
+    await waitFor(() => expect(actions.acknowledgePolicy).toHaveBeenCalledWith(
+      "project_1",
+      {
+        policy_id: changePolicy.policy_id,
+        version: changePolicy.version,
+        content_hash: changePolicy.content_hash
+      }
+    ));
+    expect(actions.acknowledgePolicyPresentation).toHaveBeenCalledWith(
+      "project_1",
+      changePolicy.presentation.reference
+    );
+    expect(await screen.findByRole("button", { name: "启动变更受理" })).toBeEnabled();
+  });
+
+  it("continues an existing Change Intake without creating another session", async () => {
+    const evidence = evidenceFixture();
+    evidence.acceptance = acceptanceRecord("change_requested", "需要恢复已确认行为");
+    const existing = changeIntakeView();
+    const onOpenChangeIntake = vi.fn();
+    const actions = acceptanceActions({
+      getChangeIntakePolicy: vi.fn().mockResolvedValue(changeIntakeSystemPolicy()),
+      getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue(acknowledgedChangeIntakeStatus()),
+      getChangeIntakeForAcceptance: vi.fn().mockResolvedValue(existing)
+    });
+
+    render(
+      <AcceptanceBar
+        projectId="project_1"
+        evidence={evidence}
+        actions={actions}
+        onEvidenceChange={vi.fn()}
+        onOpenChangeIntake={onOpenChangeIntake}
+      />
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "继续变更受理" }));
+    expect(onOpenChangeIntake).toHaveBeenCalledWith(existing);
+    expect(actions.startChangeIntake).not.toHaveBeenCalled();
+  });
+
   it("marks an acceptance record with invalid projection integrity as blocked", () => {
     const evidence = evidenceFixture();
     evidence.acceptance = acceptanceRecord("accepted");
@@ -313,11 +377,101 @@ function acceptanceActions(overrides: Partial<AcceptanceActions> = {}): Acceptan
   return {
     getTaskEvidence: vi.fn().mockResolvedValue(evidenceFixture()),
     getAcceptancePolicy: vi.fn().mockResolvedValue(acceptanceSystemPolicy()),
+    getChangeIntakePolicy: vi.fn().mockResolvedValue(changeIntakeSystemPolicy()),
+    getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue(acknowledgedChangeIntakeStatus()),
+    getChangeIntakeForAcceptance: vi.fn().mockResolvedValue(null),
+    startChangeIntake: vi.fn().mockResolvedValue(changeIntakeView()),
     acknowledgePolicy: vi.fn().mockResolvedValue({ id: "ack_1" }),
     acknowledgePolicyPresentation: vi.fn().mockResolvedValue({ id: "presentation_ack_1" }),
     recordAcceptance: vi.fn().mockResolvedValue(acceptanceRecord("accepted")),
     ...overrides
   } as AcceptanceActions;
+}
+
+function changeIntakeSystemPolicy(): SystemLoopPolicy {
+  return {
+    policy_id: "system.change-intake",
+    version: "1.0.0",
+    content_hash: "change-policy-hash",
+    contract_path: "docs/contracts/CHANGE_INTAKE_LOOP_CONTRACT_V1.json",
+    allow_project_execution: false,
+    presentation: {
+      reference: {
+        policy_id: "system.change-intake",
+        policy_version: "1.0.0",
+        policy_hash: "change-policy-hash",
+        locale: "zh-CN",
+        presentation_version: "1.0.0",
+        presentation_hash: "change-presentation-hash"
+      },
+      sections: {
+        title: "变更受理循环合同",
+        goal: "先澄清变更意图，再由用户确认后续路线。",
+        authority: ["只允许写入受控规划对象"],
+        confirmations: ["用户明确确认变更路线"],
+        forbidden_operations: ["不得修改产品文件", "不得启动任务"]
+      }
+    }
+  };
+}
+
+function acknowledgedChangeIntakeStatus() {
+  const policy = changeIntakeSystemPolicy();
+  return {
+    acknowledged: true,
+    policy,
+    acknowledgement: { id: "change_ack_1", project_id: "project_1", policy },
+    presentation: policy.presentation.reference,
+    presentation_acknowledged: true,
+    presentation_acknowledgement: {
+      id: "change_presentation_ack_1",
+      project_id: "project_1",
+      presentation: policy.presentation.reference
+    }
+  };
+}
+
+function changeIntakeView() {
+  const policy = changeIntakeSystemPolicy();
+  return {
+    session: {
+      id: "intake_1",
+      project_id: "project_1",
+      demand_id: "demand_1",
+      acceptance_id: "acceptance_1",
+      run_id: "run_1",
+      task_id: "task_1",
+      loop_contract_id: "contract_1",
+      source_snapshot_id: "snapshot_1",
+      restarts_session_id: null,
+      policy,
+      policy_acknowledgement_id: "change_ack_1",
+      presentation: policy.presentation.reference,
+      presentation_acknowledgement_id: "change_presentation_ack_1",
+      status: "clarifying" as const,
+      resume_status: null,
+      stage: "clarify_intent" as const,
+      context_hash: "context-hash",
+      clarification: {},
+      current_proposal_id: null,
+      selected_route: null,
+      current_delivery_disposition: null,
+      blocked_reason: null,
+      state_revision: 1,
+      draft_path: ".ai-dev/change-intake/demand_1/intake_1/draft.md",
+      created_at: "2026-07-14 09:00:00",
+      updated_at: "2026-07-14 09:00:00",
+      completed_at: null
+    },
+    questions: [],
+    interactions: [],
+    current_proposal: null,
+    confirmation: null,
+    materialization_intent: null,
+    record: null,
+    integrity: { context_current: true, record_current: false },
+    execution_allowed: false as const
+  };
 }
 
 function acceptanceSystemPolicy(): SystemLoopPolicy {

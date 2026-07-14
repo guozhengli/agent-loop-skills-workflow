@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, LoaderCircle, Pause, Play, RotateCcw, Square } from "lucide-react";
+import { AlertTriangle, ArrowLeft, LoaderCircle, Pause, Play, RotateCcw, Square } from "lucide-react";
 
 import type {
   ChangeIntakeClarificationField,
@@ -25,6 +25,7 @@ export interface ChangeIntakeWorkspaceActions {
   onPause: () => void;
   onResume: () => void;
   onCancel: () => void;
+  onBack: () => void;
 }
 
 interface Props {
@@ -54,6 +55,9 @@ export function ChangeIntakeWorkspace({ view, actions, pendingAction, error }: P
           <p>旧验收、运行和证据保持不可变；只有用户确认的路线才能生成后续对象。</p>
         </div>
         <div className="change-intake-header-actions">
+          <button type="button" className="icon-button" aria-label="返回验收" title="返回验收" onClick={actions.onBack}>
+            <ArrowLeft size={14} aria-hidden="true" />
+          </button>
           <strong>{changeIntakeStatusLabel(view.session.status)}</strong>
           {view.session.status === "paused" ? (
             <button type="button" className="icon-button" aria-label="继续变更受理" onClick={actions.onResume}>

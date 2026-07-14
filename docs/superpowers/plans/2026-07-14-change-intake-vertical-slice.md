@@ -679,6 +679,7 @@ Cover every endpoint:
 
 ```text
 POST /api/acceptance-records/:acceptance_id/change-intakes
+GET  /api/acceptance-records/:acceptance_id/change-intakes
 GET  /api/change-intakes/:intake_id
 POST /api/change-intakes/:intake_id/interactions
 POST /api/change-intakes/:intake_id/analyze

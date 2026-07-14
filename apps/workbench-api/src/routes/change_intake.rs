@@ -20,7 +20,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route(
             "/api/acceptance-records/:acceptance_id/change-intakes",
-            post(start),
+            get(get_for_acceptance).post(start),
         )
         .route("/api/change-intakes/:intake_id", get(get_intake))
         .route(
@@ -273,6 +273,16 @@ async fn start(
         .workbench(&session.id)
         .map_err(map_change_intake_error)?;
     Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn get_for_acceptance(
+    State(state): State<AppState>,
+    Path(acceptance_id): Path<String>,
+) -> Result<Json<ChangeIntakeWorkbenchView>, AppError> {
+    ChangeIntakeService::new(state.db)
+        .workbench_for_acceptance(&AcceptanceId::new(acceptance_id))
+        .map(Json)
+        .map_err(map_change_intake_error)
 }
 
 async fn get_intake(

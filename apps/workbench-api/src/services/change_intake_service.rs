@@ -196,6 +196,17 @@ impl ChangeIntakeService {
         Ok(ChangeIntakeRepository::new(self.db.clone()).find_session(session_id)?)
     }
 
+    pub fn workbench_for_acceptance(
+        &self,
+        acceptance_id: &AcceptanceId,
+    ) -> Result<ChangeIntakeWorkbenchView, ChangeIntakeServiceError> {
+        let session = ChangeIntakeRepository::new(self.db.clone())
+            .find_by_acceptance(acceptance_id)?
+            .filter(|session| !matches!(session.status.as_str(), "cancelled" | "policy_violation"))
+            .ok_or(ChangeIntakeServiceError::NotFound)?;
+        self.workbench(&session.id)
+    }
+
     pub fn workbench(
         &self,
         session_id: &ChangeIntakeSessionId,

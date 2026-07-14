@@ -7,10 +7,12 @@ import type {
   SourceOfTruthView,
   SystemLoopPolicy,
   TaskEvidence,
-  KnowledgeFeedbackResult
+  KnowledgeFeedbackResult,
+  ChangeIntakeWorkbenchView
 } from "../api/client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AcceptanceBar, type AcceptanceActions } from "../features/acceptance/AcceptanceBar";
+import { ChangeIntakeInspector } from "../features/change-intake/ChangeIntakeInspector";
 import { EvidenceInspector } from "../features/evidence/EvidenceInspector";
 import { KnowledgeCandidateCard } from "../features/knowledge/KnowledgeCandidateCard";
 import { SourceOfTruthPanel } from "../features/source-of-truth/SourceOfTruthPanel";
@@ -33,6 +35,9 @@ interface Props {
     value: -1 | 1,
     note?: string
   ) => Promise<KnowledgeFeedbackResult>;
+  changeIntakeActive: boolean;
+  changeIntakeView: ChangeIntakeWorkbenchView | null;
+  onOpenChangeIntake: (view: ChangeIntakeWorkbenchView) => void;
 }
 
 export function InspectorPanel({
@@ -45,20 +50,41 @@ export function InspectorPanel({
   evidence,
   executionAuthority,
   acceptanceActions,
+  changeIntakeActive,
+  changeIntakeView,
+  onOpenChangeIntake,
   onEvidenceChange,
   onKnowledgeFeedback
 }: Props) {
   const [activeTab, setActiveTab] = useState<"readiness" | "source" | "contract" | "evidence">("readiness");
+  const [changeTab, setChangeTab] = useState<"readiness" | "diff" | "audit">("readiness");
+  useEffect(() => {
+    if (changeIntakeActive) setChangeTab("readiness");
+  }, [changeIntakeActive]);
   const passedGates = snapshot?.readiness_gates.filter((gate) => gate.passed).length ?? 0;
   return (
     <aside className="inspector-panel" aria-label="事实源与证据">
       <div className="inspector-tabs" aria-label="检查器视图">
-        <button className={activeTab === "readiness" ? "active" : ""} type="button" onClick={() => setActiveTab("readiness")}>就绪度</button>
-        <button className={activeTab === "source" ? "active" : ""} type="button" onClick={() => setActiveTab("source")}>事实源</button>
-        <button className={activeTab === "contract" ? "active" : ""} type="button" onClick={() => setActiveTab("contract")}>合同</button>
-        <button className={activeTab === "evidence" ? "active" : ""} type="button" onClick={() => setActiveTab("evidence")}>证据</button>
+        {changeIntakeActive ? (
+          <>
+            <button className={changeTab === "readiness" ? "active" : ""} type="button" onClick={() => setChangeTab("readiness")}>准备度</button>
+            <button className={changeTab === "diff" ? "active" : ""} type="button" onClick={() => setChangeTab("diff")}>前后差异</button>
+            <button className={changeTab === "audit" ? "active" : ""} type="button" onClick={() => setChangeTab("audit")}>审计</button>
+          </>
+        ) : (
+          <>
+            <button className={activeTab === "readiness" ? "active" : ""} type="button" onClick={() => setActiveTab("readiness")}>就绪度</button>
+            <button className={activeTab === "source" ? "active" : ""} type="button" onClick={() => setActiveTab("source")}>事实源</button>
+            <button className={activeTab === "contract" ? "active" : ""} type="button" onClick={() => setActiveTab("contract")}>合同</button>
+            <button className={activeTab === "evidence" ? "active" : ""} type="button" onClick={() => setActiveTab("evidence")}>证据</button>
+          </>
+        )}
       </div>
       <div className="inspector-content">
+        {changeIntakeActive && changeIntakeView && (
+          <ChangeIntakeInspector view={changeIntakeView} section={changeTab} />
+        )}
+        {!changeIntakeActive && <>
         {activeTab === "evidence" && (
           evidence && project
             ? (
@@ -69,6 +95,7 @@ export function InspectorPanel({
                   evidence={evidence}
                   actions={acceptanceActions}
                   onEvidenceChange={onEvidenceChange}
+                  onOpenChangeIntake={onOpenChangeIntake}
                 />
                 {evidence.knowledge_candidate && (
                   <KnowledgeCandidateCard
@@ -157,6 +184,7 @@ export function InspectorPanel({
         </div>
           </>
         )}
+        </>}
       </div>
     </aside>
   );

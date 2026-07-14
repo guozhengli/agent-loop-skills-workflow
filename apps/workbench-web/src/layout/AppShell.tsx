@@ -4,7 +4,10 @@ import {
   acknowledgeDiscoveryPolicy,
   acknowledgePolicy,
   acknowledgePolicyPresentation,
+  analyzeChangeIntake,
+  cancelChangeIntake,
   cancelRun,
+  confirmChangeIntakeRoute,
   confirmDiscoveryCheckpoint,
   confirmLoopContract,
   createDemand,
@@ -12,6 +15,9 @@ import {
   createProject,
   freezeSourceOfTruth,
   getAcceptancePolicy,
+  getChangeIntake,
+  getChangeIntakeForAcceptance,
+  getChangeIntakePolicy,
   getDiscoveryPolicy,
   getLatestDiscovery,
   getPolicyAcknowledgementStatus,
@@ -21,8 +27,14 @@ import {
   listDemands,
   listLoopContracts,
   listProjects,
+  materializeChangeIntake,
+  pauseChangeIntake,
+  recordChangeIntakeInteraction,
   recordAcceptance,
   recordKnowledgeFeedback,
+  resumeChangeIntake,
+  retryChangeIntakeMaterialization,
+  startChangeIntake,
   startTaskRun,
   type Demand,
   type DiscoveryWorkbenchSnapshot,
@@ -36,6 +48,8 @@ import {
   WorkbenchApiError
 } from "../api/client";
 import { type AcceptanceActions } from "../features/acceptance/AcceptanceBar";
+import { ChangeIntakeWorkspace } from "../features/change-intake/ChangeIntakeWorkspace";
+import { type ChangeIntakeApi, useChangeIntake } from "../features/change-intake/useChangeIntake";
 import { DemandComposer } from "../features/demands/DemandComposer";
 import { LoopContractReview as LoopContractReviewPage } from "../features/contracts/LoopContractReview";
 import { DiscoveryBoard } from "../features/discovery/DiscoveryBoard";
@@ -47,7 +61,7 @@ import { localizedRequestError, zhCN } from "../localization/zh-CN";
 import { InspectorPanel } from "./InspectorPanel";
 import { ProjectSidebar, type ExecutionAuthorityView } from "./ProjectSidebar";
 
-export interface WorkbenchApi extends TaskExecutionApi, AcceptanceActions {
+export interface WorkbenchApi extends TaskExecutionApi, AcceptanceActions, ChangeIntakeApi {
   listProjects: typeof listProjects;
   createProject: typeof createProject;
   getDiscoveryPolicy: typeof getDiscoveryPolicy;
@@ -87,10 +101,27 @@ const defaultApi: WorkbenchApi = {
   cancelRun,
   getTaskEvidence,
   getAcceptancePolicy,
+  getChangeIntakePolicy,
+  getChangeIntakeForAcceptance,
+  startChangeIntake,
+  getChangeIntake,
+  recordChangeIntakeInteraction,
+  analyzeChangeIntake,
+  confirmChangeIntakeRoute,
+  materializeChangeIntake,
+  retryChangeIntakeMaterialization,
+  pauseChangeIntake,
+  resumeChangeIntake,
+  cancelChangeIntake,
   acknowledgePolicy,
   recordAcceptance,
   recordKnowledgeFeedback
 };
+
+type WorkspaceMode =
+  | { kind: "demand" }
+  | { kind: "run"; taskId: string }
+  | { kind: "change_intake"; intakeId: string };
 
 export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
   const [projects, setProjects] = useState<Project[]>([]);
@@ -104,6 +135,7 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
   const [contracts, setContracts] = useState<LoopContractReview[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [pendingRunTaskId, setPendingRunTaskId] = useState<string | null>(null);
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>({ kind: "demand" });
   const [pendingDiscoveryDemand, setPendingDiscoveryDemand] = useState<Demand | null>(null);
   const [showProjectRegistration, setShowProjectRegistration] = useState(false);
   const [booting, setBooting] = useState(true);
@@ -129,7 +161,16 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
     : authorizedTaskId;
   const activeContract = contracts.find((contract) => contract.task_id === activeTaskId) ?? null;
   const execution = useTaskExecution(activeTaskId, api);
-  const executionAuthority = authorityView(contracts, execution.evidence);
+  const changeIntake = useChangeIntake(
+    selectedDemandId,
+    workspaceMode.kind === "change_intake" ? workspaceMode.intakeId : null,
+    api
+  );
+  const executionAuthority = authorityView(
+    contracts,
+    execution.evidence,
+    workspaceMode.kind === "change_intake"
+  );
 
   useEffect(() => {
     const evidence = execution.evidence;
@@ -177,6 +218,7 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
       setSelectedTaskId(null);
       setPendingRunTaskId(null);
       setPendingDiscoveryDemand(null);
+      setWorkspaceMode({ kind: "demand" });
       return;
     }
 
@@ -192,6 +234,7 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
     setSelectedTaskId(null);
     setPendingRunTaskId(null);
     setPendingDiscoveryDemand(null);
+    setWorkspaceMode({ kind: "demand" });
     Promise.all([
       api.getPolicyAcknowledgementStatus(selectedProjectId),
       api.listDemands(selectedProjectId)
@@ -304,6 +347,7 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
   }
 
   async function handleSelectDemand(demandId: string) {
+    setWorkspaceMode({ kind: "demand" });
     setSelectedDemandId(demandId);
     selectedDemandRef.current = demandId;
     const demand = demands.find((item) => item.id === demandId) ?? null;
@@ -387,6 +431,7 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
 
   function handleRunTask(taskId: string) {
     setError(null);
+    setWorkspaceMode({ kind: "run", taskId });
     setSelectedTaskId(taskId);
     if (activeTaskId === taskId && !execution.loading) {
       void execution.start();
@@ -400,6 +445,13 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
     setPendingRunTaskId(null);
     void execution.start();
   }, [activeTaskId, execution.loading, execution.start, pendingRunTaskId]);
+
+  useEffect(() => {
+    if (!activeContract || !execution.run) return;
+    setWorkspaceMode((current) => current.kind === "demand"
+      ? { kind: "run", taskId: activeContract.task_id }
+      : current);
+  }, [activeContract, execution.run]);
 
   async function handleKnowledgeFeedback(candidateId: string, value: -1 | 1, note?: string) {
     const result = await api.recordKnowledgeFeedback(candidateId, value, note);
@@ -431,7 +483,36 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
         />
       );
     }
-    if (activeContract && execution.run) {
+    if (workspaceMode.kind === "change_intake") {
+      if (changeIntake.view) {
+        return (
+          <ChangeIntakeWorkspace
+            view={changeIntake.view}
+            actions={{
+              ...changeIntake.actions,
+              onBack: () => setWorkspaceMode(activeTaskId
+                ? { kind: "run", taskId: activeTaskId }
+                : { kind: "demand" })
+            }}
+            pendingAction={changeIntake.pendingAction}
+            error={changeIntake.error}
+          />
+        );
+      }
+      return changeIntake.error
+        ? (
+          <section className="change-intake-load-error" role="alert">
+            <AlertTriangle size={18} aria-hidden="true" />
+            <strong>无法恢复变更受理</strong>
+            <p>{changeIntake.error}</p>
+            <button type="button" onClick={() => setWorkspaceMode(activeTaskId
+              ? { kind: "run", taskId: activeTaskId }
+              : { kind: "demand" })}>返回验收</button>
+          </section>
+        )
+        : <LoadingWorkspace />;
+    }
+    if (workspaceMode.kind === "run" && activeContract && execution.run) {
       return (
         <RunWorkspace
           contract={activeContract}
@@ -516,12 +597,16 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
           demands={demands}
           selectedDemandId={selectedDemandId}
           onSelectProject={(projectId) => {
+            setWorkspaceMode({ kind: "demand" });
             setShowProjectRegistration(false);
             setSelectedProjectId(projectId);
           }}
           onSelectDemand={handleSelectDemand}
           onCreateProject={() => setShowProjectRegistration(true)}
           executionAuthority={executionAuthority}
+          activeChangeIntakeStatus={workspaceMode.kind === "change_intake"
+            ? changeIntake.view?.session.status ?? null
+            : null}
         />
         <main className="workspace" aria-label="当前需求工作区">
           {error && (
@@ -542,6 +627,12 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
           evidence={execution.evidence}
           executionAuthority={executionAuthority}
           acceptanceActions={api}
+          changeIntakeActive={workspaceMode.kind === "change_intake"}
+          changeIntakeView={changeIntake.view}
+          onOpenChangeIntake={(view) => setWorkspaceMode({
+            kind: "change_intake",
+            intakeId: view.session.id
+          })}
           onEvidenceChange={handleEvidenceChange}
           onKnowledgeFeedback={handleKnowledgeFeedback}
         />
@@ -552,8 +643,17 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
 
 function authorityView(
   contracts: LoopContractReview[],
-  evidence: TaskEvidence | null
+  evidence: TaskEvidence | null,
+  changeIntakeActive: boolean
 ): ExecutionAuthorityView {
+  if (changeIntakeActive) {
+    return {
+      state: "change_intake",
+      topbarLabel: "变更受理中",
+      sidebarLabel: "执行已锁定",
+      detail: "变更受理期间禁止启动任务运行"
+    };
+  }
   if (
     evidence?.acceptance?.decision === "change_requested" ||
     evidence?.task.status === "change_requested" ||
