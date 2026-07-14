@@ -202,3 +202,24 @@ fn runtime_rejects_missing_authorization_relevant_rules() {
         );
     }
 }
+
+#[test]
+fn runtime_rejects_unknown_policy_and_failure_threshold_fields() {
+    let packaged: Value = serde_json::from_str(include_str!(
+        "../../../docs/contracts/CHANGE_INTAKE_LOOP_CONTRACT_V1.json"
+    ))
+    .unwrap();
+
+    let mut unknown_policy_field = packaged.clone();
+    unknown_policy_field["required_stage"] = serde_json::json!([]);
+    assert!(
+        parse_and_validate_rules(&serde_json::to_string(&unknown_policy_field).unwrap()).is_err()
+    );
+
+    let mut unknown_threshold_field = packaged;
+    unknown_threshold_field["failure_thresholds"]["max_adviser_attempts"] = serde_json::json!(3);
+    assert!(
+        parse_and_validate_rules(&serde_json::to_string(&unknown_threshold_field).unwrap())
+            .is_err()
+    );
+}

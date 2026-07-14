@@ -153,12 +153,20 @@ pub fn bundled_rules() -> Result<ChangeIntakeRules, PolicyLoadError> {
 }
 
 pub fn parse_and_validate_rules(json: &str) -> Result<ChangeIntakeRules, PolicyLoadError> {
-    let rules: ChangeIntakeRules = serde_json::from_str(json)?;
+    let mut value: Value = serde_json::from_str(json)?;
+    let object = value
+        .as_object_mut()
+        .ok_or(PolicyLoadError::RuntimeMismatch)?;
+    for metadata_field in ["policy_id", "version", "loop_type", "human_contract_hash"] {
+        object.remove(metadata_field);
+    }
+    let rules: ChangeIntakeRules = serde_json::from_value(value)?;
     rules.validate_against_runtime()?;
     Ok(rules)
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChangeIntakeRules {
     pub authority: Vec<String>,
     pub allow_project_execution: bool,
@@ -180,6 +188,7 @@ pub struct ChangeIntakeRules {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FailureThresholds {
     pub max_advisor_attempts: i64,
     pub max_consecutive_no_progress_interactions: i64,
