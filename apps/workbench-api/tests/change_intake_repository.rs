@@ -98,6 +98,11 @@ fn session_interaction_proposal_and_confirmation_form_an_immutable_chain() {
     let proposed = repository.insert_proposal(&proposal, 0).unwrap();
     assert_eq!(proposed.current_proposal_id.as_ref(), Some(&proposal.id));
     assert_eq!(proposed.state_revision, 1);
+    assert_eq!(
+        proposed.status,
+        ChangeIntakeStatus::AwaitingRouteConfirmation
+    );
+    assert_eq!(proposed.stage, ChangeIntakeStage::UserConfirmation);
     let stale_proposal = workbench_api::domain::change_intake::ChangeIntakeProposal {
         id: workbench_api::domain::ids::ChangeIntakeProposalId::new("proposal_stale"),
         sequence: 2,
@@ -107,15 +112,7 @@ fn session_interaction_proposal_and_confirmation_form_an_immutable_chain() {
         repository.insert_proposal(&stale_proposal, 0),
         Err(DbError::ChangeIntakeConflict)
     ));
-    let awaiting_confirmation = repository
-        .transition_status(
-            &session.id,
-            ChangeIntakeStatus::Created,
-            proposed.state_revision,
-            ChangeIntakeStatus::AwaitingRouteConfirmation,
-            ChangeIntakeStage::UserConfirmation,
-        )
-        .unwrap();
+    let awaiting_confirmation = proposed;
     let confirmation = NewChangeIntakeConfirmation {
         id: ChangeIntakeConfirmationId::new("confirmation_1"),
         session_id: session.id.clone(),
@@ -457,20 +454,7 @@ fn seed_confirmation(
         .unwrap()
         .unwrap()
         .state_revision;
-    repository.insert_proposal(&proposal, revision).unwrap();
-    let awaiting_confirmation = repository
-        .transition_status(
-            session_id,
-            repository.find_session(session_id).unwrap().unwrap().status,
-            repository
-                .find_session(session_id)
-                .unwrap()
-                .unwrap()
-                .state_revision,
-            ChangeIntakeStatus::AwaitingRouteConfirmation,
-            ChangeIntakeStage::UserConfirmation,
-        )
-        .unwrap();
+    let awaiting_confirmation = repository.insert_proposal(&proposal, revision).unwrap();
     repository
         .confirm_route(
             &NewChangeIntakeConfirmation {

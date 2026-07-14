@@ -4,6 +4,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 
+use crate::agent::change_intake_advisor::ChangeIntakeAdvisorError;
 use crate::app::AppState;
 use crate::domain::ids::{AcceptanceId, ChangeIntakeSessionId};
 use crate::error::AppError;
@@ -22,6 +23,42 @@ pub fn router() -> Router<AppState> {
             "/api/change-intakes/:intake_id/interactions",
             post(record_interaction),
         )
+        .route("/api/change-intakes/:intake_id/analyze", post(analyze))
+        .route(
+            "/api/change-intakes/:intake_id/manual-proposals",
+            post(submit_manual_proposal),
+        )
+}
+
+async fn analyze(
+    State(state): State<AppState>,
+    Path(intake_id): Path<String>,
+) -> Result<Json<ChangeIntakeWorkbenchView>, AppError> {
+    let service = ChangeIntakeService::new(state.db.clone());
+    let intake_id = ChangeIntakeSessionId::new(intake_id);
+    service
+        .analyze(&intake_id, state.change_intake_advisor.as_ref())
+        .map_err(map_change_intake_error)?;
+    service
+        .workbench(&intake_id)
+        .map(Json)
+        .map_err(map_change_intake_error)
+}
+
+async fn submit_manual_proposal(
+    State(state): State<AppState>,
+    Path(intake_id): Path<String>,
+    Json(output): Json<crate::agent::change_intake_advisor::ChangeIntakeAdvisorOutput>,
+) -> Result<Json<ChangeIntakeWorkbenchView>, AppError> {
+    let service = ChangeIntakeService::new(state.db);
+    let intake_id = ChangeIntakeSessionId::new(intake_id);
+    service
+        .submit_manual_proposal(&intake_id, output)
+        .map_err(map_change_intake_error)?;
+    service
+        .workbench(&intake_id)
+        .map(Json)
+        .map_err(map_change_intake_error)
 }
 
 async fn start(
@@ -125,8 +162,34 @@ pub(crate) fn map_change_intake_error(error: ChangeIntakeServiceError) -> AppErr
             StatusCode::CONFLICT,
             "change_intake_clarification_not_allowed",
         ),
+        ChangeIntakeServiceError::ClarificationIncomplete => (
+            StatusCode::CONFLICT,
+            "change_intake_clarification_incomplete",
+        ),
+        ChangeIntakeServiceError::AnalysisNotAllowed => {
+            (StatusCode::CONFLICT, "change_intake_analysis_not_allowed")
+        }
+        ChangeIntakeServiceError::ProposalNotAllowed => (
+            StatusCode::CONFLICT,
+            "change_intake_manual_proposal_not_allowed",
+        ),
+        ChangeIntakeServiceError::InvalidProposal => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "change_intake_proposal_invalid",
+        ),
+        ChangeIntakeServiceError::Advisor(ChangeIntakeAdvisorError::PolicyViolation(_)) => {
+            (StatusCode::FORBIDDEN, "change_intake_policy_violation")
+        }
+        ChangeIntakeServiceError::Advisor(ChangeIntakeAdvisorError::InvalidOutput(_)) => {
+            (StatusCode::CONFLICT, "change_intake_advisor_invalid_output")
+        }
+        ChangeIntakeServiceError::Advisor(_) => {
+            (StatusCode::CONFLICT, "change_intake_advisor_failed")
+        }
         ChangeIntakeServiceError::MissingPresentation
         | ChangeIntakeServiceError::Evidence(_)
+        | ChangeIntakeServiceError::SourceOfTruth(_)
+        | ChangeIntakeServiceError::Serialization(_)
         | ChangeIntakeServiceError::Database(_)
         | ChangeIntakeServiceError::Policy(_)
         | ChangeIntakeServiceError::Presentation(_) => (

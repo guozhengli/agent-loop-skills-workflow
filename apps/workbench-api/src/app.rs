@@ -8,6 +8,10 @@ use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
+use crate::agent::change_intake_advisor::ChangeIntakeAdvisor;
+use crate::agent::codex_change_intake::{
+    CodexCliChangeIntakeAdvisor, CodexCliChangeIntakeAdvisorConfig,
+};
 use crate::db::repositories::{SystemLoopPolicyRepository, SystemPolicyPresentationRepository};
 use crate::db::Database;
 use crate::error::AppError;
@@ -24,6 +28,7 @@ pub struct AppState {
     pub db: Database,
     pub runtime: TaskExecutionRuntime,
     pub recovery_report: RuntimeRecoveryReport,
+    pub change_intake_advisor: Arc<dyn ChangeIntakeAdvisor>,
     write_token: String,
     web_origin: HeaderValue,
 }
@@ -53,6 +58,41 @@ impl AppState {
         web_origin: HeaderValue,
         factory: Arc<dyn TaskRuntimeFactory>,
     ) -> Result<Self, AppStateError> {
+        let advisor = Arc::new(CodexCliChangeIntakeAdvisor::new(
+            CodexCliChangeIntakeAdvisorConfig::default(),
+        ));
+        Self::with_runtime_factory_and_change_intake_advisor(
+            db,
+            write_token,
+            web_origin,
+            factory,
+            advisor,
+        )
+    }
+
+    pub fn with_change_intake_advisor(
+        db: Database,
+        write_token: String,
+        web_origin: HeaderValue,
+        advisor: Arc<dyn ChangeIntakeAdvisor>,
+    ) -> Result<Self, AppStateError> {
+        let factory = Arc::new(ProductionTaskRuntimeFactory::new(db.clone()));
+        Self::with_runtime_factory_and_change_intake_advisor(
+            db,
+            write_token,
+            web_origin,
+            factory,
+            advisor,
+        )
+    }
+
+    fn with_runtime_factory_and_change_intake_advisor(
+        db: Database,
+        write_token: String,
+        web_origin: HeaderValue,
+        factory: Arc<dyn TaskRuntimeFactory>,
+        change_intake_advisor: Arc<dyn ChangeIntakeAdvisor>,
+    ) -> Result<Self, AppStateError> {
         let policies = SystemLoopPolicyRepository::new(db.clone());
         for policy in bundled_policies()? {
             policies.upsert(&policy)?;
@@ -64,6 +104,7 @@ impl AppState {
         let runtime = TaskExecutionRuntime::new(db.clone(), factory);
         Ok(Self {
             runtime,
+            change_intake_advisor,
             recovery_report: RuntimeRecoveryReport::default(),
             db,
             write_token,

@@ -175,6 +175,24 @@ impl ChangeIntakeRepository {
         })
     }
 
+    pub fn find_current_proposal(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+    ) -> Result<Option<ChangeIntakeProposal>, DbError> {
+        self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT p.* FROM change_intake_proposals p
+                     JOIN change_intake_sessions s ON s.current_proposal_id = p.id
+                     WHERE s.id = ?1 AND p.session_id = s.id",
+                    [session_id.as_str()],
+                    map_proposal,
+                )
+                .optional()
+                .map_err(DbError::from)
+        })
+    }
+
     pub fn insert_proposal(
         &self,
         proposal: &ChangeIntakeProposal,
@@ -209,7 +227,8 @@ impl ChangeIntakeRepository {
             )?;
             let changed = transaction.execute(
                 "UPDATE change_intake_sessions
-                 SET current_proposal_id = ?1, state_revision = state_revision + 1,
+                 SET current_proposal_id = ?1, status = 'awaiting_route_confirmation',
+                     stage = 'user_confirmation', state_revision = state_revision + 1,
                      updated_at = CURRENT_TIMESTAMP
                  WHERE id = ?2 AND context_hash = ?3 AND state_revision = ?4",
                 params![
@@ -655,6 +674,30 @@ fn map_interaction(row: &Row<'_>) -> rusqlite::Result<ChangeIntakeInteraction> {
         interaction_type: row.get("interaction_type")?,
         body: parse_json(row.get::<_, String>("body_json")?)?,
         made_progress: row.get::<_, i64>("made_progress")? == 1,
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn map_proposal(row: &Row<'_>) -> rusqlite::Result<ChangeIntakeProposal> {
+    Ok(ChangeIntakeProposal {
+        id: ChangeIntakeProposalId::new(row.get::<_, String>("id")?),
+        session_id: ChangeIntakeSessionId::new(row.get::<_, String>("session_id")?),
+        sequence: row.get("sequence")?,
+        advisor_kind: row.get("advisor_kind")?,
+        context_hash: row.get("context_hash")?,
+        recommended_route: parse_route(row.get::<_, String>("recommended_route")?)?,
+        summary: row.get("summary")?,
+        rationale: row.get("rationale")?,
+        impact: serde_json::from_str(&row.get::<_, String>("impact_json")?).map_err(json_error)?,
+        preserved_items: serde_json::from_str(&row.get::<_, String>("preserved_items_json")?)
+            .map_err(json_error)?,
+        changed_items: serde_json::from_str(&row.get::<_, String>("changed_items_json")?)
+            .map_err(json_error)?,
+        route_blueprints: serde_json::from_str(&row.get::<_, String>("route_blueprints_json")?)
+            .map_err(json_error)?,
+        missing_questions: serde_json::from_str(&row.get::<_, String>("missing_questions_json")?)
+            .map_err(json_error)?,
+        proposal_hash: row.get("proposal_hash")?,
         created_at: row.get("created_at")?,
     })
 }

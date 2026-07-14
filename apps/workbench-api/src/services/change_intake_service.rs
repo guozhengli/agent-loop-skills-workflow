@@ -6,27 +6,38 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use crate::agent::change_intake_advisor::{
+    ChangeIntakeAdvisor, ChangeIntakeAdvisorError, ChangeIntakeAdvisorInput,
+    ChangeIntakeAdvisorOutput, ChangeIntakeAdvisorTask, ChangeIntakeClarification,
+    ChangeRequestContext,
+};
+use crate::agent::task_context::SourceOfTruthDocument;
 use crate::ai_dev_fs::acceptance::{render as render_acceptance, sha256, AcceptanceProjection};
 use crate::ai_dev_fs::change_intake::{
     write_draft, ChangeIntakeClarificationProjection, ChangeIntakeDraftProjection,
 };
 use crate::ai_dev_fs::file_transaction::{capture, restore};
-use crate::db::repositories::ChangeIntakeRepository;
+use crate::db::repositories::{
+    AcceptanceReadRepository, ChangeIntakeRepository, LoopContractRepository,
+};
 use crate::db::{Database, DbError};
 use crate::domain::acceptance::{AcceptanceDecision, AcceptanceRecord};
 use crate::domain::change_intake::{
     ChangeIntakeConfirmation, ChangeIntakeInteraction, ChangeIntakeProposal, ChangeIntakeRecord,
-    ChangeIntakeSession, ChangeIntakeStage, ChangeIntakeStatus, MaterializationIntent,
-    NewChangeIntakeSession,
+    ChangeIntakeSession, ChangeIntakeStage, ChangeIntakeStatus, ImpactClassification,
+    MaterializationIntent, NewChangeIntakeSession,
 };
 use crate::domain::ids::{
-    AcceptanceId, ChangeIntakeInteractionId, ChangeIntakeSessionId, PolicyAcknowledgementId,
-    PolicyPresentationAcknowledgementId,
+    AcceptanceId, ChangeIntakeInteractionId, ChangeIntakeProposalId, ChangeIntakeSessionId,
+    PolicyAcknowledgementId, PolicyPresentationAcknowledgementId,
 };
+use crate::domain::loop_contract::TaskLoopContractTerms;
 use crate::domain::policy::PolicyPresentationReference;
 use crate::policies::change_intake;
 use crate::policies::presentation::bundled_presentation;
 use crate::services::evidence_service::{EvidenceService, EvidenceServiceError, TaskEvidence};
+use crate::services::source_of_truth_service::{SourceOfTruthError, SourceOfTruthService};
+use crate::verification::runner::VerificationCommand;
 
 const ACTIVE_INTAKE_STATUSES: &str =
     "'created','clarifying','assessing','awaiting_route_confirmation','materializing',\
@@ -183,12 +194,13 @@ impl ChangeIntakeService {
             .find_session(session_id)?
             .ok_or(ChangeIntakeServiceError::NotFound)?;
         let interactions = repository.list_interactions(session_id)?;
+        let current_proposal = repository.find_current_proposal(session_id)?;
         let questions = clarification_questions(&session.clarification);
         Ok(ChangeIntakeWorkbenchView {
             session,
             questions,
             interactions,
-            current_proposal: None,
+            current_proposal,
             confirmation: None,
             materialization_intent: None,
             record: None,
@@ -274,6 +286,233 @@ impl ChangeIntakeService {
 
         self.find(session_id)?
             .ok_or(ChangeIntakeServiceError::NotFound)
+    }
+
+    pub fn analyze(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        advisor: &dyn ChangeIntakeAdvisor,
+    ) -> Result<ChangeIntakeSession, ChangeIntakeServiceError> {
+        let (input, expected_revision) = self.prepare_analysis(session_id)?;
+        let output = match advisor.analyze(input.clone()) {
+            Ok(output) => output,
+            Err(error) => {
+                self.block_after_advisor_failure(session_id, expected_revision + 1, &error)?;
+                return Err(ChangeIntakeServiceError::Advisor(error));
+            }
+        };
+        match self.persist_proposal(
+            session_id,
+            expected_revision + 1,
+            "codex_cli",
+            input,
+            output,
+        ) {
+            Ok(session) => Ok(session),
+            Err(error @ ChangeIntakeServiceError::InvalidProposal)
+            | Err(
+                error @ ChangeIntakeServiceError::Advisor(ChangeIntakeAdvisorError::InvalidOutput(
+                    _,
+                )),
+            ) => {
+                let advisor_error = ChangeIntakeAdvisorError::InvalidOutput(error.to_string());
+                self.block_after_advisor_failure(
+                    session_id,
+                    expected_revision + 1,
+                    &advisor_error,
+                )?;
+                Err(ChangeIntakeServiceError::Advisor(advisor_error))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn submit_manual_proposal(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        output: ChangeIntakeAdvisorOutput,
+    ) -> Result<ChangeIntakeSession, ChangeIntakeServiceError> {
+        let session = self
+            .find(session_id)?
+            .ok_or(ChangeIntakeServiceError::NotFound)?;
+        if !matches!(
+            session.status,
+            ChangeIntakeStatus::Blocked
+                | ChangeIntakeStatus::Clarifying
+                | ChangeIntakeStatus::AwaitingRouteConfirmation
+        ) {
+            return Err(ChangeIntakeServiceError::ProposalNotAllowed);
+        }
+        let input = self.load_advisor_input(session_id)?;
+        self.persist_proposal(session_id, session.state_revision, "user", input, output)
+    }
+
+    fn prepare_analysis(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+    ) -> Result<(ChangeIntakeAdvisorInput, i64), ChangeIntakeServiceError> {
+        let session = self
+            .find(session_id)?
+            .ok_or(ChangeIntakeServiceError::NotFound)?;
+        if !matches!(
+            session.status,
+            ChangeIntakeStatus::Created
+                | ChangeIntakeStatus::Clarifying
+                | ChangeIntakeStatus::Blocked
+        ) {
+            return Err(ChangeIntakeServiceError::AnalysisNotAllowed);
+        }
+        ensure_clarification_complete(&session.clarification)?;
+        let input = self.load_advisor_input(session_id)?;
+        let updated = ChangeIntakeRepository::new(self.db.clone()).transition_status(
+            session_id,
+            session.status,
+            session.state_revision,
+            ChangeIntakeStatus::Assessing,
+            ChangeIntakeStage::AssessImpact,
+        )?;
+        Ok((input, updated.state_revision - 1))
+    }
+
+    fn persist_proposal(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        expected_revision: i64,
+        advisor_kind: &str,
+        input: ChangeIntakeAdvisorInput,
+        output: ChangeIntakeAdvisorOutput,
+    ) -> Result<ChangeIntakeSession, ChangeIntakeServiceError> {
+        let current_input = self.load_advisor_input(session_id)?;
+        if current_input.context_hash != input.context_hash {
+            return Err(ChangeIntakeServiceError::StaleBinding);
+        }
+        output.validate_for(&current_input)?;
+        validate_proposal_semantics(&output)?;
+        let proposal_value = serde_json::to_value(&output)?;
+        let proposal_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&proposal_value)?));
+        let sequence = self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT COALESCE(MAX(sequence), 0) + 1
+                     FROM change_intake_proposals WHERE session_id = ?1",
+                    [session_id.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(DbError::from)
+        })?;
+        let proposal = ChangeIntakeProposal {
+            id: ChangeIntakeProposalId::generate(),
+            session_id: session_id.clone(),
+            sequence,
+            advisor_kind: advisor_kind.to_string(),
+            context_hash: output.context_hash,
+            recommended_route: output.recommended_route,
+            summary: output.summary,
+            rationale: output.rationale,
+            impact: output.impact,
+            preserved_items: output.preserved_items,
+            changed_items: output.changed_items,
+            route_blueprints: output.route_blueprints,
+            missing_questions: output.missing_questions,
+            proposal_hash,
+            created_at: current_timestamp(&self.db)?,
+        };
+        Ok(ChangeIntakeRepository::new(self.db.clone())
+            .insert_proposal(&proposal, expected_revision)?)
+    }
+
+    fn block_after_advisor_failure(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        expected_revision: i64,
+        error: &ChangeIntakeAdvisorError,
+    ) -> Result<(), ChangeIntakeServiceError> {
+        let (status, stage) = match error {
+            ChangeIntakeAdvisorError::PolicyViolation(_) => (
+                ChangeIntakeStatus::PolicyViolation,
+                ChangeIntakeStage::AssessImpact,
+            ),
+            _ => (ChangeIntakeStatus::Blocked, ChangeIntakeStage::AssessImpact),
+        };
+        let _ = ChangeIntakeRepository::new(self.db.clone()).transition_status(
+            session_id,
+            ChangeIntakeStatus::Assessing,
+            expected_revision,
+            status,
+            stage,
+        )?;
+        Ok(())
+    }
+
+    fn load_advisor_input(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+    ) -> Result<ChangeIntakeAdvisorInput, ChangeIntakeServiceError> {
+        let repository = ChangeIntakeRepository::new(self.db.clone());
+        let session = repository
+            .find_session(session_id)?
+            .ok_or(ChangeIntakeServiceError::NotFound)?;
+        let acceptance = AcceptanceReadRepository::new(self.db.clone())
+            .find_for_run(&session.run_id)?
+            .filter(|record| record.id == session.acceptance_id)
+            .ok_or(ChangeIntakeServiceError::NotFound)?;
+        let contract = LoopContractRepository::new(self.db.clone())
+            .review(&session.loop_contract_id)?
+            .ok_or(ChangeIntakeServiceError::StaleBinding)?;
+        let context = self.db.with_connection(|connection| {
+            load_analysis_context(connection, &session, acceptance, contract)
+        })?;
+        let current_hash = context_hash(
+            &context.persisted,
+            &context.acceptance,
+            &context.evidence_summaries,
+            &context.session.policy,
+            &context.session.policy_acknowledgement_id,
+            &context.session.presentation,
+            &context.session.presentation_acknowledgement_id,
+        )?;
+        if current_hash != context.session.context_hash {
+            return Err(ChangeIntakeServiceError::StaleBinding);
+        }
+        let source = SourceOfTruthService::new(self.db.clone()).view(&context.session.demand_id)?;
+        if source.content_hash != context.acceptance.source_snapshot_hash {
+            return Err(ChangeIntakeServiceError::StaleBinding);
+        }
+        let source_of_truth = source
+            .files
+            .into_iter()
+            .map(|file| SourceOfTruthDocument {
+                name: file.name,
+                content: file.content,
+            })
+            .collect();
+        Ok(ChangeIntakeAdvisorInput {
+            session_id: context.session.id.as_str().to_string(),
+            context_hash: current_hash,
+            policy: context.session.policy,
+            source_of_truth,
+            task: ChangeIntakeAdvisorTask {
+                task_id: context.session.task_id.as_str().to_string(),
+                title: context.task_title,
+                body: context.task_body,
+                source_snapshot_id: context.session.source_snapshot_id.as_str().to_string(),
+                source_snapshot_hash: context.acceptance.source_snapshot_hash,
+                task_context_hash: context.acceptance.task_context_hash,
+            },
+            loop_contract: context.contract,
+            acceptance_change_request: ChangeRequestContext {
+                acceptance_id: context.acceptance.id.as_str().to_string(),
+                reason: context.acceptance.reason.unwrap_or_default(),
+            },
+            change_summary: context.change_summary,
+            reviewer_summary: context.reviewer_summary,
+            evidence_summaries: context
+                .evidence_summaries
+                .into_iter()
+                .map(|value| value.to_string())
+                .collect(),
+            clarification: clarification_input(&context.session.clarification)?,
+        })
     }
 
     fn ensure_no_active_run(
@@ -375,6 +614,176 @@ fn clarification_questions(value: &serde_json::Value) -> Vec<ChangeIntakeQuestio
         }
     })
     .collect()
+}
+
+fn ensure_clarification_complete(
+    value: &serde_json::Value,
+) -> Result<(), ChangeIntakeServiceError> {
+    if clarification_questions(value)
+        .iter()
+        .all(|question| question.answered)
+    {
+        Ok(())
+    } else {
+        Err(ChangeIntakeServiceError::ClarificationIncomplete)
+    }
+}
+
+fn clarification_input(
+    value: &serde_json::Value,
+) -> Result<ChangeIntakeClarification, ChangeIntakeServiceError> {
+    ensure_clarification_complete(value)?;
+    let get = |field: &str| {
+        value
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or(ChangeIntakeServiceError::ClarificationIncomplete)
+    };
+    Ok(ChangeIntakeClarification {
+        change_reason: get("change_reason")?,
+        needed_timing: get("needed_timing")?,
+        expected_scope: get("expected_scope")?,
+        expected_outcome: get("expected_outcome")?,
+        success_criteria: get("success_criteria")?,
+        preserved_items: get("preserved_items")?,
+    })
+}
+
+fn validate_proposal_semantics(
+    output: &ChangeIntakeAdvisorOutput,
+) -> Result<(), ChangeIntakeServiceError> {
+    let assessments = [
+        &output.impact.requirements,
+        &output.impact.architecture,
+        &output.impact.ui,
+        &output.impact.testing,
+        &output.impact.permissions,
+        &output.impact.decision_boundary,
+    ];
+    let has_implementation_gap = assessments
+        .iter()
+        .any(|assessment| assessment.classification == ImpactClassification::ImplementationGap);
+    let has_material_change = assessments
+        .iter()
+        .any(|assessment| assessment.classification == ImpactClassification::MaterialChange);
+    let implementation_available = output.route_blueprints.implementation_correction.available;
+    if implementation_available {
+        let bounded_permissions = matches!(
+            output.impact.permissions.classification,
+            ImpactClassification::Preserved | ImpactClassification::NotApplicableWithReason
+        );
+        let bounded_decision_boundary = matches!(
+            output.impact.decision_boundary.classification,
+            ImpactClassification::Preserved | ImpactClassification::NotApplicableWithReason
+        );
+        if !has_implementation_gap
+            || has_material_change
+            || !bounded_permissions
+            || !bounded_decision_boundary
+        {
+            return Err(ChangeIntakeServiceError::InvalidProposal);
+        }
+    }
+    if output.route_blueprints.current_demand_change.available && !has_material_change {
+        return Err(ChangeIntakeServiceError::InvalidProposal);
+    }
+    for blueprint in [
+        output
+            .route_blueprints
+            .implementation_correction
+            .blueprint
+            .as_ref(),
+        output
+            .route_blueprints
+            .backlog
+            .requires_correction_blueprint
+            .as_ref(),
+        output
+            .route_blueprints
+            .new_demand
+            .requires_correction_blueprint
+            .as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if blueprint
+            .replacement_task
+            .verification_commands
+            .iter()
+            .any(|command| !VerificationCommand::is_registered(command))
+        {
+            return Err(ChangeIntakeServiceError::InvalidProposal);
+        }
+    }
+    Ok(())
+}
+
+fn current_timestamp(db: &Database) -> Result<String, DbError> {
+    db.with_connection(|connection| {
+        connection
+            .query_row("SELECT CURRENT_TIMESTAMP", [], |row| row.get(0))
+            .map_err(DbError::from)
+    })
+}
+
+struct AnalysisContext {
+    session: ChangeIntakeSession,
+    acceptance: AcceptanceRecord,
+    persisted: PersistedStartContext,
+    task_title: String,
+    task_body: String,
+    contract: TaskLoopContractTerms,
+    change_summary: String,
+    reviewer_summary: String,
+    evidence_summaries: Vec<serde_json::Value>,
+}
+
+fn load_analysis_context(
+    connection: &rusqlite::Connection,
+    session: &ChangeIntakeSession,
+    acceptance: AcceptanceRecord,
+    contract: crate::domain::loop_contract::LoopContractReview,
+) -> Result<AnalysisContext, DbError> {
+    let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Deferred)?;
+    let persisted =
+        load_persisted_context(&transaction, &session.acceptance_id)?.ok_or(DbError::NotFound)?;
+    validate_persisted_context(&transaction, &persisted, &acceptance)?;
+    let evidence_summaries = load_evidence_summaries(&transaction, session.run_id.as_str())?;
+    let (task_title, task_body, change_summary, reviewer_summary) = transaction.query_row(
+        "SELECT t.title, t.body,
+                COALESCE(ir.change_summary, ''), COALESCE(rr.summary, '')
+         FROM internal_tasks t
+         JOIN runs r ON r.task_id = t.id
+         JOIN run_iterations i ON i.run_id = r.id
+         JOIN iteration_results ir ON ir.iteration_id = i.id
+         JOIN reviewer_results rr ON rr.iteration_id = i.id
+         WHERE r.id = ?1
+         ORDER BY i.sequence DESC LIMIT 1",
+        [session.run_id.as_str()],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        },
+    )?;
+    let context = AnalysisContext {
+        session: session.clone(),
+        acceptance,
+        persisted,
+        task_title,
+        task_body,
+        contract: contract.terms,
+        change_summary: sanitize_summary(&change_summary),
+        reviewer_summary: sanitize_summary(&reviewer_summary),
+        evidence_summaries,
+    };
+    transaction.commit()?;
+    Ok(context)
 }
 
 #[derive(Debug)]
@@ -1151,6 +1560,20 @@ pub enum ChangeIntakeServiceError {
     InvalidClarification,
     #[error("this Change Intake state does not accept clarification")]
     ClarificationNotAllowed,
+    #[error("all six Change Intake clarification answers are required before analysis")]
+    ClarificationIncomplete,
+    #[error("this Change Intake state does not allow analysis")]
+    AnalysisNotAllowed,
+    #[error("this Change Intake state does not allow a manual proposal")]
+    ProposalNotAllowed,
+    #[error("the Change Intake proposal violates the selected route constraints")]
+    InvalidProposal,
+    #[error(transparent)]
+    Advisor(#[from] ChangeIntakeAdvisorError),
+    #[error(transparent)]
+    SourceOfTruth(#[from] SourceOfTruthError),
+    #[error(transparent)]
+    Serialization(#[from] serde_json::Error),
     #[error(transparent)]
     Evidence(#[from] EvidenceServiceError),
     #[error(transparent)]

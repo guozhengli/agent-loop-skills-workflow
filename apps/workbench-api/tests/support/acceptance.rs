@@ -8,6 +8,7 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 use workbench_api::agent::adapter::{ActionClass, ActionRequest, AgentProposal, IterationResult};
+use workbench_api::agent::change_intake_advisor::ChangeIntakeAdvisor;
 use workbench_api::agent::fake::{
     FakeIteration, ScriptedFakeAdapter, ScriptedReviewer, ScriptedVerificationRunner,
 };
@@ -52,6 +53,18 @@ impl AcceptanceFixture {
         )
     }
 
+    pub(crate) fn new_with_change_intake_advisor(
+        acknowledge_acceptance: bool,
+        advisor: std::sync::Arc<dyn ChangeIntakeAdvisor>,
+    ) -> Self {
+        Self::new_with_gates_and_advisor(
+            acknowledge_acceptance,
+            acknowledge_acceptance,
+            "the change satisfies the confirmed contract",
+            Some(advisor),
+        )
+    }
+
     pub(crate) fn new_with_reviewer_summary(
         acknowledge_acceptance: bool,
         reviewer_summary: &str,
@@ -67,6 +80,20 @@ impl AcceptanceFixture {
         acknowledge_acceptance_policy: bool,
         acknowledge_acceptance_presentation: bool,
         reviewer_summary: &str,
+    ) -> Self {
+        Self::new_with_gates_and_advisor(
+            acknowledge_acceptance_policy,
+            acknowledge_acceptance_presentation,
+            reviewer_summary,
+            None,
+        )
+    }
+
+    fn new_with_gates_and_advisor(
+        acknowledge_acceptance_policy: bool,
+        acknowledge_acceptance_presentation: bool,
+        reviewer_summary: &str,
+        advisor: Option<std::sync::Arc<dyn ChangeIntakeAdvisor>>,
     ) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let project_root = temp.path().join("project");
@@ -165,7 +192,16 @@ impl AcceptanceFixture {
                 )
                 .unwrap();
         }
-        let state = AppState::new(db, TOKEN.to_string(), ORIGIN.parse().unwrap()).unwrap();
+        let state = match advisor {
+            Some(advisor) => AppState::with_change_intake_advisor(
+                db,
+                TOKEN.to_string(),
+                ORIGIN.parse().unwrap(),
+                advisor,
+            )
+            .unwrap(),
+            None => AppState::new(db, TOKEN.to_string(), ORIGIN.parse().unwrap()).unwrap(),
+        };
         Self {
             _temp: temp,
             database_path,
