@@ -804,10 +804,19 @@ fn validate_intent_against_authoritative(
     {
         return Err(ChangeIntakeMaterializerError::Conflict);
     }
-    if let Some(installed) = intent.installed_hashes.as_ref() {
-        if installed != &projection_hashes(&persisted_projection(intent)?) {
-            return Err(ChangeIntakeMaterializerError::Conflict);
+    let hashes_are_valid = match intent.status {
+        MaterializationIntentStatus::Prepared => intent.installed_hashes.is_none(),
+        MaterializationIntentStatus::FilesInstalled | MaterializationIntentStatus::Committed => {
+            intent.installed_hashes.as_ref()
+                == Some(&projection_hashes(&persisted_projection(intent)?))
         }
+        MaterializationIntentStatus::Failed => match intent.installed_hashes.as_ref() {
+            Some(installed) => installed == &projection_hashes(&persisted_projection(intent)?),
+            None => true,
+        },
+    };
+    if !hashes_are_valid {
+        return Err(ChangeIntakeMaterializerError::Conflict);
     }
     Ok(())
 }

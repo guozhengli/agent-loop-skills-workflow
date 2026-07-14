@@ -310,6 +310,62 @@ async fn committed_file_corruption_creates_a_durable_session_blocker() {
 }
 
 #[tokio::test]
+async fn committed_intent_without_installed_hashes_creates_an_idempotent_integrity_blocker() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    let session_id = ChangeIntakeSessionId::new(&intake_id);
+    let materializer = ChangeIntakeMaterializer::new(fixture.database());
+    materializer.materialize(&session_id).unwrap();
+    let repository = ChangeIntakeRepository::new(fixture.database());
+    let intent = repository
+        .find_materialization_intent_for_session(&session_id)
+        .unwrap()
+        .unwrap();
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_materialization_intents
+             SET installed_hashes_json = NULL
+             WHERE id = ?1",
+            [intent.id.as_str()],
+        )
+        .unwrap();
+
+    let first_report = materializer.reconcile_startup().unwrap();
+
+    assert_eq!(first_report.failed, 1);
+    assert_eq!(first_report.integrity_issues, 1);
+    let first_session = repository.find_session(&session_id).unwrap().unwrap();
+    assert_eq!(first_session.status, ChangeIntakeStatus::Completed);
+    assert!(first_session
+        .blocked_reason
+        .as_deref()
+        .is_some_and(contains_chinese));
+    let first_revision = first_session.state_revision;
+    let first_view = workbench_api::services::change_intake_service::ChangeIntakeService::new(
+        fixture.database(),
+    )
+    .workbench(&session_id)
+    .unwrap();
+    assert!(!first_view.integrity.record_current);
+
+    let second_report = materializer.reconcile_startup().unwrap();
+
+    assert_eq!(second_report.failed, 1);
+    assert_eq!(second_report.integrity_issues, 1);
+    let second_session = repository.find_session(&session_id).unwrap().unwrap();
+    assert_eq!(second_session.status, ChangeIntakeStatus::Completed);
+    assert_eq!(second_session.state_revision, first_revision);
+    assert_eq!(second_session.blocked_reason, first_session.blocked_reason);
+    let second_view = workbench_api::services::change_intake_service::ChangeIntakeService::new(
+        fixture.database(),
+    )
+    .workbench(&session_id)
+    .unwrap();
+    assert!(!second_view.integrity.record_current);
+}
+
+#[tokio::test]
 async fn committed_record_row_corruption_creates_a_durable_session_blocker() {
     let fixture = fixture();
     let intake_id = confirmed_intake(&fixture).await;
