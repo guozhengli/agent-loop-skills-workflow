@@ -130,6 +130,56 @@ const confirmations: Record<string, string> = {
   delivery_plan_confirmation: "交付计划确认"
 };
 
+const changeIntakeStatuses: Record<string, string> = {
+  created: "已创建",
+  clarifying: "变更澄清中",
+  assessing: "影响评估中",
+  awaiting_route_confirmation: "等待路线确认",
+  materializing: "正在生成变更结果",
+  materialization_failed: "变更结果生成失败",
+  completed: "已完成",
+  blocked: "已阻塞",
+  paused: "已暂停",
+  cancelled: "已取消",
+  policy_violation: "策略违规"
+};
+
+const changeIntakeStages: Record<string, string> = {
+  load_context: "加载上下文",
+  clarify_intent: "澄清变更意图",
+  assess_impact: "评估影响",
+  recommend_route: "推荐路线",
+  user_confirmation: "用户确认",
+  materialize: "生成变更结果",
+  finalize_record: "固化记录"
+};
+
+const changeRoutes: Record<string, string> = {
+  implementation_correction: "修正当前实现",
+  current_demand_change: "变更当前需求",
+  backlog: "加入待办",
+  new_demand: "创建新需求"
+};
+
+const changeDeliveryDispositions: Record<string, string> = {
+  requires_correction: "需要修正当前交付",
+  close_unaccepted: "关闭当前未接受交付"
+};
+
+const materializationStatuses: Record<string, string> = {
+  prepared: "已准备",
+  files_installed: "文件已安装",
+  committed: "已提交",
+  failed: "已失败"
+};
+
+const changeImpactClassifications: Record<string, string> = {
+  preserved: "保持不变",
+  implementation_gap: "实现偏差",
+  material_change: "实质变更",
+  not_applicable_with_reason: "有理由不适用"
+};
+
 export const demandStatusLabel = (value: string) => labelFrom(demandStatuses, value);
 export const discoveryStatusLabel = (value: string) => labelFrom(discoveryStatuses, value);
 export const contractStatusLabel = (value: string) => labelFrom(contractStatuses, value);
@@ -141,3 +191,12 @@ export const statusLabel = (value: string) => labelFrom(genericStatuses, value);
 export const discoveryDomainLabel = (value: string) => labelFrom(discoveryDomains, value);
 export const readinessGateLabel = (value: string) => labelFrom(readinessGates, value);
 export const confirmationLabel = (value: string) => labelFrom(confirmations, value);
+export const changeIntakeStatusLabel = (value: string) => labelFrom(changeIntakeStatuses, value);
+export const changeIntakeStageLabel = (value: string) => labelFrom(changeIntakeStages, value);
+export const changeRouteLabel = (value: string) => labelFrom(changeRoutes, value);
+export const changeDeliveryDispositionLabel = (value: string) =>
+  labelFrom(changeDeliveryDispositions, value);
+export const materializationStatusLabel = (value: string) =>
+  labelFrom(materializationStatuses, value);
+export const changeImpactClassificationLabel = (value: string) =>
+  labelFrom(changeImpactClassifications, value);

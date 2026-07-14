@@ -1022,7 +1022,7 @@ git commit -m "test: prove change intake replacement loop"
 - Modify: `apps/workbench-web/src/api/client.ts`
 - Modify: `apps/workbench-web/src/api/client.test.ts`
 
-- [ ] **Step 1: Write failing localization and API tests**
+- [x] **Step 1: Write failing localization and API tests**
 
 Cover:
 
@@ -1033,22 +1033,22 @@ Cover:
 - command requests send token header and never place it in URL;
 - stale demand switch responses are discardable by caller.
 
-- [ ] **Step 2: Run tests and verify RED**
+- [x] **Step 2: Run tests and verify RED**
 
 ```bash
 cd apps/workbench-web
 npm test -- src/api/client.test.ts
 ```
 
-- [ ] **Step 3: Extend the existing Chinese labels and status maps**
+- [x] **Step 3: Extend the existing Chinese labels and status maps**
 
 Keep code/paths/IDs/hashes unmodified. Do not add a general i18n dependency.
 
-- [ ] **Step 4: Add Change Intake DTOs and client methods**
+- [x] **Step 4: Add Change Intake DTOs and client methods**
 
 Include session, questions, interactions, impact matrix, all route blueprints, confirmation subject, materialization state, record and integrity fields.
 
-- [ ] **Step 5: Run tests/typecheck and commit**
+- [x] **Step 5: Run tests/typecheck and commit**
 
 ```bash
 cd apps/workbench-web

@@ -1,3 +1,5 @@
+import { localizedWorkbenchError } from "../localization/zh-CN";
+
 export interface HealthResponse {
   status: "ok";
   service: "workbench-api";
@@ -384,12 +386,291 @@ export interface KnowledgeFeedbackResult {
   feedback: KnowledgeFeedback;
 }
 
+export type ChangeIntakeStatus =
+  | "created"
+  | "clarifying"
+  | "assessing"
+  | "awaiting_route_confirmation"
+  | "materializing"
+  | "materialization_failed"
+  | "completed"
+  | "blocked"
+  | "paused"
+  | "cancelled"
+  | "policy_violation";
+
+export type ChangeIntakeStage =
+  | "load_context"
+  | "clarify_intent"
+  | "assess_impact"
+  | "recommend_route"
+  | "user_confirmation"
+  | "materialize"
+  | "finalize_record";
+
+export type ChangeRoute =
+  | "implementation_correction"
+  | "current_demand_change"
+  | "backlog"
+  | "new_demand";
+
+export type CurrentDeliveryDisposition = "requires_correction" | "close_unaccepted";
+export type ChangeImpactClassification =
+  | "preserved"
+  | "implementation_gap"
+  | "material_change"
+  | "not_applicable_with_reason";
+
+export type ChangeIntakeClarificationField =
+  | "change_reason"
+  | "needed_timing"
+  | "expected_scope"
+  | "expected_outcome"
+  | "success_criteria"
+  | "preserved_items";
+
+export interface ChangeImpactAssessment {
+  classification: ChangeImpactClassification;
+  reason: string;
+}
+
+export interface ChangeImpact {
+  requirements: ChangeImpactAssessment;
+  architecture: ChangeImpactAssessment;
+  ui: ChangeImpactAssessment;
+  testing: ChangeImpactAssessment;
+  permissions: ChangeImpactAssessment;
+  decision_boundary: ChangeImpactAssessment;
+}
+
+export interface ReplacementStoryBlueprint {
+  title: string;
+  body: string;
+  acceptance_criteria: string[];
+}
+
+export interface ReplacementTaskBlueprint {
+  title: string;
+  body: string;
+  goal: string;
+  verification_commands: string[];
+}
+
+export interface ContractScopeBlueprint {
+  allowed_actions: string[];
+  forbidden_actions: string[];
+  human_decision_points: string[];
+}
+
+export interface ImplementationCorrectionBlueprint {
+  replacement_story: ReplacementStoryBlueprint;
+  replacement_task: ReplacementTaskBlueprint;
+  contract_scope: ContractScopeBlueprint;
+}
+
+export interface DiscoveryDomainPlanEntry {
+  mode: "inherit" | "reopen";
+  source_status: "confirmed" | "not_applicable_with_reason";
+  inherit_reason: string | null;
+  draft_delta: string | null;
+}
+
+export interface DiscoveryDomainPlanSet {
+  product_intent: DiscoveryDomainPlanEntry;
+  scope: DiscoveryDomainPlanEntry;
+  user_flows: DiscoveryDomainPlanEntry;
+  functional_requirements: DiscoveryDomainPlanEntry;
+  architecture: DiscoveryDomainPlanEntry;
+  ui_ux: DiscoveryDomainPlanEntry;
+  testing: DiscoveryDomainPlanEntry;
+  security_permissions: DiscoveryDomainPlanEntry;
+  execution_boundary: DiscoveryDomainPlanEntry;
+  delivery_plan: DiscoveryDomainPlanEntry;
+  risks_assumptions: DiscoveryDomainPlanEntry;
+}
+
+export interface DeferredRouteBlueprint {
+  available: boolean;
+  unavailable_reason: string | null;
+  draft_demand: { title: string; raw_text: string } | null;
+  requires_correction_blueprint: ImplementationCorrectionBlueprint | null;
+}
+
+export interface ChangeIntakeRouteBlueprints {
+  implementation_correction: {
+    available: boolean;
+    unavailable_reason: string | null;
+    blueprint: ImplementationCorrectionBlueprint | null;
+  };
+  current_demand_change: {
+    available: boolean;
+    unavailable_reason: string | null;
+    domain_plan: DiscoveryDomainPlanSet | null;
+  };
+  backlog: DeferredRouteBlueprint;
+  new_demand: DeferredRouteBlueprint;
+}
+
+export interface ChangeIntakeAdvisorOutput {
+  context_hash: string;
+  summary: string;
+  recommended_route: ChangeRoute;
+  rationale: string;
+  impact: ChangeImpact;
+  preserved_items: string[];
+  changed_items: string[];
+  route_blueprints: ChangeIntakeRouteBlueprints;
+  missing_questions: string[];
+}
+
+export interface ChangeIntakeSession {
+  id: string;
+  project_id: string;
+  demand_id: string;
+  acceptance_id: string;
+  run_id: string;
+  task_id: string;
+  loop_contract_id: string;
+  source_snapshot_id: string;
+  restarts_session_id: string | null;
+  policy: PolicyReference;
+  policy_acknowledgement_id: string;
+  presentation: PolicyPresentationReference;
+  presentation_acknowledgement_id: string;
+  status: ChangeIntakeStatus;
+  resume_status: ChangeIntakeStatus | null;
+  stage: ChangeIntakeStage;
+  context_hash: string;
+  clarification: Record<string, unknown>;
+  current_proposal_id: string | null;
+  selected_route: ChangeRoute | null;
+  current_delivery_disposition: CurrentDeliveryDisposition | null;
+  blocked_reason: string | null;
+  state_revision: number;
+  draft_path: string;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface ChangeIntakeQuestion {
+  field: ChangeIntakeClarificationField;
+  label: string;
+  answered: boolean;
+  answer: string | null;
+}
+
+export interface ChangeIntakeInteraction {
+  id: string;
+  session_id: string;
+  sequence: number;
+  interaction_type: string;
+  body: Record<string, unknown>;
+  made_progress: boolean;
+  created_at: string;
+}
+
+export interface ChangeIntakeProposal extends ChangeIntakeAdvisorOutput {
+  id: string;
+  session_id: string;
+  sequence: number;
+  advisor_kind: "codex_cli" | "user" | string;
+  proposal_hash: string;
+  created_at: string;
+}
+
+export interface ChangeIntakeConfirmation {
+  id: string;
+  session_id: string;
+  proposal_id: string;
+  proposal_hash: string;
+  recommended_route: ChangeRoute;
+  selected_route: ChangeRoute;
+  override_reason: string | null;
+  current_delivery_disposition: CurrentDeliveryDisposition | null;
+  selected_blueprint: Record<string, unknown>;
+  subject_hash: string;
+  confirmed_at: string;
+}
+
+export interface ChangeIntakeMaterializationIntent {
+  id: string;
+  session_id: string;
+  confirmation_id: string;
+  subject_hash: string;
+  route: ChangeRoute;
+  expected_state: Record<string, unknown>;
+  output_ids: Record<string, unknown>;
+  projection: Record<string, unknown>;
+  owned_paths: string[];
+  installed_hashes: Record<string, unknown> | null;
+  status: "prepared" | "files_installed" | "committed" | "failed";
+  owner_token: string | null;
+  lease_expires_at: string | null;
+  state_revision: number;
+  failure_reason: string | null;
+  attempt_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChangeIntakeRecord {
+  id: string;
+  session_id: string;
+  project_id: string;
+  demand_id: string;
+  acceptance_id: string;
+  confirmation_id: string;
+  selected_route: ChangeRoute;
+  current_delivery_disposition: CurrentDeliveryDisposition | null;
+  proposal_hash: string;
+  context_hash: string;
+  output_refs: Record<string, unknown>;
+  presentation: PolicyPresentationReference;
+  presentation_acknowledgement_id: string;
+  record_path: string;
+  record_hash: string;
+  created_at: string;
+}
+
+export interface ChangeIntakeWorkbenchView {
+  session: ChangeIntakeSession;
+  questions: ChangeIntakeQuestion[];
+  interactions: ChangeIntakeInteraction[];
+  current_proposal: ChangeIntakeProposal | null;
+  confirmation: ChangeIntakeConfirmation | null;
+  materialization_intent: ChangeIntakeMaterializationIntent | null;
+  record: ChangeIntakeRecord | null;
+  integrity: {
+    context_current: boolean;
+    record_current: boolean;
+  };
+  execution_allowed: false;
+}
+
+export interface ConfirmChangeIntakeRouteRequest {
+  proposal_id: string;
+  proposal_hash: string;
+  selected_route: ChangeRoute;
+  override_reason: string | null;
+  current_delivery_disposition: CurrentDeliveryDisposition | null;
+  expected_revision: number;
+}
+
+export interface DemandRequestSelection {
+  demandId: string | null;
+  generation: number;
+}
+
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 export class WorkbenchApiError extends Error {
   constructor(
     public readonly status: number,
-    message: string
+    message: string,
+    public readonly code?: string,
+    public readonly diagnostic?: string,
+    public readonly details?: unknown
   ) {
     super(message);
   }
@@ -442,16 +723,28 @@ export function authenticatedWorkbenchFetch(
 }
 
 async function responseError(response: Response) {
-  let message = `Workbench request failed: ${response.status}`;
+  let code: string | undefined;
+  let diagnostic: string | undefined;
+  let details: unknown;
   try {
-    const payload = (await response.json()) as { error?: string };
-    if (payload.error) {
-      message = payload.error;
-    }
+    const payload = (await response.json()) as {
+      code?: string;
+      error?: string;
+      details?: unknown;
+    };
+    code = payload.code;
+    diagnostic = payload.error;
+    details = payload.details;
   } catch {
-    // Keep the status-based fallback for non-JSON failures.
+    // Use the status-based localized fallback for non-JSON failures.
   }
-  return new WorkbenchApiError(response.status, message);
+  return new WorkbenchApiError(
+    response.status,
+    localizedWorkbenchError(code, response.status),
+    code,
+    diagnostic,
+    details
+  );
 }
 
 async function jsonRequest<T>(
@@ -698,6 +991,129 @@ export function getAcceptancePolicy(fetcher: FetchLike = fetch) {
     { method: "GET" },
     fetcher
   );
+}
+
+export function getChangeIntakePolicy(fetcher: FetchLike = fetch) {
+  return jsonRequest<SystemLoopPolicy>(
+    "/api/system-loop-policies/system.change-intake/versions/1.0.0?locale=zh-CN",
+    { method: "GET" },
+    fetcher
+  );
+}
+
+export function startChangeIntake(acceptanceId: string, fetcher: FetchLike = fetch) {
+  return jsonRequest<ChangeIntakeWorkbenchView>(
+    `/api/acceptance-records/${encodeURIComponent(acceptanceId)}/change-intakes`,
+    jsonBody({}),
+    fetcher
+  );
+}
+
+export function getChangeIntake(intakeId: string, fetcher: FetchLike = fetch) {
+  return jsonRequest<ChangeIntakeWorkbenchView>(
+    `/api/change-intakes/${encodeURIComponent(intakeId)}`,
+    { method: "GET" },
+    fetcher
+  );
+}
+
+export function recordChangeIntakeInteraction(
+  intakeId: string,
+  field: ChangeIntakeClarificationField,
+  answer: string,
+  fetcher: FetchLike = fetch
+) {
+  return changeIntakeCommand(intakeId, "interactions", { field, answer }, fetcher);
+}
+
+export function analyzeChangeIntake(intakeId: string, fetcher: FetchLike = fetch) {
+  return changeIntakeCommand(intakeId, "analyze", {}, fetcher);
+}
+
+export function submitManualChangeIntakeProposal(
+  intakeId: string,
+  proposal: ChangeIntakeAdvisorOutput,
+  fetcher: FetchLike = fetch
+) {
+  return changeIntakeCommand(intakeId, "manual-proposals", proposal, fetcher);
+}
+
+export function confirmChangeIntakeRoute(
+  intakeId: string,
+  request: ConfirmChangeIntakeRouteRequest,
+  fetcher: FetchLike = fetch
+) {
+  return changeIntakeCommand(intakeId, "confirm-route", request, fetcher);
+}
+
+export function materializeChangeIntake(intakeId: string, fetcher: FetchLike = fetch) {
+  return changeIntakeCommand(intakeId, "materialize", {}, fetcher);
+}
+
+export function retryChangeIntakeMaterialization(
+  intakeId: string,
+  fetcher: FetchLike = fetch
+) {
+  return changeIntakeCommand(intakeId, "retry-materialization", {}, fetcher);
+}
+
+export function pauseChangeIntake(
+  intakeId: string,
+  expectedRevision: number,
+  fetcher: FetchLike = fetch
+) {
+  return changeIntakeCommand(
+    intakeId,
+    "pause",
+    { expected_revision: expectedRevision },
+    fetcher
+  );
+}
+
+export function resumeChangeIntake(
+  intakeId: string,
+  expectedRevision: number,
+  fetcher: FetchLike = fetch
+) {
+  return changeIntakeCommand(
+    intakeId,
+    "resume",
+    { expected_revision: expectedRevision },
+    fetcher
+  );
+}
+
+export function cancelChangeIntake(
+  intakeId: string,
+  expectedRevision: number,
+  fetcher: FetchLike = fetch
+) {
+  return changeIntakeCommand(
+    intakeId,
+    "cancel",
+    { expected_revision: expectedRevision },
+    fetcher
+  );
+}
+
+function changeIntakeCommand(
+  intakeId: string,
+  command: string,
+  body: unknown,
+  fetcher: FetchLike
+) {
+  return jsonRequest<ChangeIntakeWorkbenchView>(
+    `/api/change-intakes/${encodeURIComponent(intakeId)}/${command}`,
+    jsonBody(body),
+    fetcher
+  );
+}
+
+export function isCurrentDemandRequest(
+  requested: DemandRequestSelection,
+  current: DemandRequestSelection
+) {
+  return requested.demandId === current.demandId && requested.generation === current.generation;
 }
 
 export function recordAcceptance(
