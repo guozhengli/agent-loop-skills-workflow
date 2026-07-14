@@ -285,6 +285,10 @@ impl AcceptanceFixture {
         Database::open(&self.database_path).unwrap()
     }
 
+    pub(crate) fn database_path(&self) -> std::path::PathBuf {
+        self.database_path.clone()
+    }
+
     pub(crate) fn task_id(&self) -> &str {
         &self.task_id
     }

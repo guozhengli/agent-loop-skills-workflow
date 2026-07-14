@@ -193,6 +193,186 @@ impl ChangeIntakeRepository {
         })
     }
 
+    pub fn find_confirmation_for_session(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+    ) -> Result<Option<ChangeIntakeConfirmation>, DbError> {
+        self.db
+            .with_connection(|connection| find_confirmation(connection, session_id))
+    }
+
+    pub fn find_materialization_intent_for_session(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+    ) -> Result<Option<MaterializationIntent>, DbError> {
+        self.db
+            .with_connection(|connection| find_intent_by_session(connection, session_id))
+    }
+
+    pub fn find_record_for_session(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+    ) -> Result<Option<ChangeIntakeRecord>, DbError> {
+        self.db
+            .with_connection(|connection| find_record_by_session(connection, session_id))
+    }
+
+    pub fn transition_advisor_failure(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        expected_revision: i64,
+        status: ChangeIntakeStatus,
+        reason: &str,
+    ) -> Result<ChangeIntakeSession, DbError> {
+        if !matches!(
+            status,
+            ChangeIntakeStatus::Blocked | ChangeIntakeStatus::PolicyViolation
+        ) {
+            return Err(DbError::InvalidStateTransition);
+        }
+        self.db.with_connection(|connection| {
+            let changed = connection.execute(
+                "UPDATE change_intake_sessions
+                 SET status = ?1, stage = 'assess_impact', blocked_reason = ?2,
+                     resume_status = NULL, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?3 AND status = 'assessing' AND state_revision = ?4",
+                params![
+                    status.as_str(),
+                    reason,
+                    session_id.as_str(),
+                    expected_revision
+                ],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            find_session(connection, session_id)?.ok_or(DbError::NotFound)
+        })
+    }
+
+    pub fn block_invalid_manual_proposal(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        reason: &str,
+    ) -> Result<ChangeIntakeSession, DbError> {
+        self.db.with_connection(|connection| {
+            let changed = connection.execute(
+                "UPDATE change_intake_sessions
+                 SET status = 'blocked', stage = 'assess_impact', blocked_reason = ?1,
+                     resume_status = NULL, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?2 AND status IN
+                   ('clarifying', 'blocked', 'awaiting_route_confirmation')",
+                params![reason, session_id.as_str()],
+            )?;
+            if changed != 1 {
+                return Err(DbError::InvalidStateTransition);
+            }
+            find_session(connection, session_id)?.ok_or(DbError::NotFound)
+        })
+    }
+
+    pub fn pause_session(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        expected_revision: i64,
+    ) -> Result<ChangeIntakeSession, DbError> {
+        self.db.with_connection(|connection| {
+            let changed = connection.execute(
+                "UPDATE change_intake_sessions
+                 SET status = 'paused',
+                     resume_status = CASE WHEN status = 'created' THEN 'clarifying' ELSE status END,
+                     state_revision = state_revision + 1, updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?1 AND state_revision = ?2
+                   AND status IN ('created', 'clarifying', 'assessing',
+                                  'awaiting_route_confirmation', 'blocked')",
+                params![session_id.as_str(), expected_revision],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            find_session(connection, session_id)?.ok_or(DbError::NotFound)
+        })
+    }
+
+    pub fn resume_session(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        expected_revision: i64,
+        current_context_hash: &str,
+    ) -> Result<ChangeIntakeSession, DbError> {
+        self.db.with_connection(|connection| {
+            let current = find_session(connection, session_id)?.ok_or(DbError::NotFound)?;
+            if current.status != ChangeIntakeStatus::Paused
+                || current.state_revision != expected_revision
+            {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let stale = current.context_hash != current_context_hash;
+            let next = if stale {
+                ChangeIntakeStatus::Clarifying
+            } else {
+                current
+                    .resume_status
+                    .ok_or(DbError::InvalidStateTransition)?
+            };
+            let stage = match next {
+                ChangeIntakeStatus::Clarifying => ChangeIntakeStage::ClarifyIntent,
+                ChangeIntakeStatus::Assessing | ChangeIntakeStatus::Blocked => {
+                    ChangeIntakeStage::AssessImpact
+                }
+                ChangeIntakeStatus::AwaitingRouteConfirmation => {
+                    ChangeIntakeStage::UserConfirmation
+                }
+                _ => return Err(DbError::InvalidStateTransition),
+            };
+            let changed = connection.execute(
+                "UPDATE change_intake_sessions
+                 SET status = ?1, stage = ?2, resume_status = NULL,
+                     context_hash = ?3,
+                     current_proposal_id = CASE WHEN ?4 THEN NULL ELSE current_proposal_id END,
+                     state_revision = state_revision + 1, updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?5 AND status = 'paused' AND state_revision = ?6",
+                params![
+                    next.as_str(),
+                    stage.as_str(),
+                    current_context_hash,
+                    stale,
+                    session_id.as_str(),
+                    expected_revision,
+                ],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            find_session(connection, session_id)?.ok_or(DbError::NotFound)
+        })
+    }
+
+    pub fn cancel_session(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        expected_revision: i64,
+    ) -> Result<ChangeIntakeSession, DbError> {
+        self.db.with_connection(|connection| {
+            let changed = connection.execute(
+                "UPDATE change_intake_sessions
+                 SET status = 'cancelled', resume_status = NULL,
+                     state_revision = state_revision + 1, updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?1 AND state_revision = ?2
+                   AND status IN ('created', 'clarifying', 'assessing',
+                                  'awaiting_route_confirmation', 'materialization_failed',
+                                  'blocked', 'paused')",
+                params![session_id.as_str(), expected_revision],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            find_session(connection, session_id)?.ok_or(DbError::NotFound)
+        })
+    }
+
     pub fn insert_proposal(
         &self,
         proposal: &ChangeIntakeProposal,
@@ -228,7 +408,8 @@ impl ChangeIntakeRepository {
             let changed = transaction.execute(
                 "UPDATE change_intake_sessions
                  SET current_proposal_id = ?1, status = 'awaiting_route_confirmation',
-                     stage = 'user_confirmation', state_revision = state_revision + 1,
+                     stage = 'user_confirmation', blocked_reason = NULL, resume_status = NULL,
+                     state_revision = state_revision + 1,
                      updated_at = CURRENT_TIMESTAMP
                  WHERE id = ?2 AND context_hash = ?3 AND state_revision = ?4",
                 params![

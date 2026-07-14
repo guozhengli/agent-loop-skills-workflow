@@ -1,6 +1,6 @@
 mod support;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
 use serde_json::{json, Value};
@@ -105,6 +105,36 @@ async fn invalid_advisor_output_blocks_without_creating_a_default_proposal() {
 }
 
 #[tokio::test]
+async fn unanswered_proposal_questions_keep_the_session_blocked() {
+    let mut output = valid_implementation_output();
+    output["missing_questions"] = json!(["还需要确认是否允许改变主导航。"]);
+    let fixture = fixture_with_output(output);
+    let (_, intake_id) = start_intake(&fixture).await;
+    answer_all(&fixture, &intake_id).await;
+
+    let response = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/analyze"),
+            json!({}),
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::CONFLICT);
+    assert_eq!(
+        response.body["code"],
+        "change_intake_advisor_invalid_output"
+    );
+    assert_eq!(fixture.count("change_intake_proposals"), 0);
+    assert_eq!(
+        fixture
+            .get_uri(&format!("/api/change-intakes/{intake_id}"))
+            .await
+            .body["session"]["status"],
+        "blocked"
+    );
+}
+
+#[tokio::test]
 async fn implementation_correction_cannot_expand_permissions_or_decision_boundary() {
     for field in ["permissions", "decision_boundary"] {
         let mut output = valid_implementation_output();
@@ -126,6 +156,319 @@ async fn implementation_correction_cannot_expand_permissions_or_decision_boundar
             "change_intake_advisor_invalid_output"
         );
         assert_eq!(fixture.count("change_intake_proposals"), 0);
+    }
+}
+
+#[tokio::test]
+async fn route_confirmation_requires_available_current_proposal_and_is_idempotent() {
+    let fixture = fixture_with_output(valid_implementation_output());
+    let (_, intake_id) = start_intake(&fixture).await;
+    answer_all(&fixture, &intake_id).await;
+    let analyzed = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/analyze"),
+            json!({}),
+        )
+        .await;
+    let proposal_id = analyzed.body["current_proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let proposal_hash = analyzed.body["current_proposal"]["proposal_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let revision = analyzed.body["session"]["state_revision"].as_i64().unwrap();
+
+    let unavailable = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/confirm-route"),
+            json!({
+                "proposal_id": proposal_id,
+                "proposal_hash": proposal_hash,
+                "selected_route": "current_demand_change",
+                "override_reason": "用户希望重新打开需求讨论。",
+                "current_delivery_disposition": null,
+                "expected_revision": revision
+            }),
+        )
+        .await;
+    assert_eq!(unavailable.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(unavailable.body["code"], "change_intake_route_unavailable");
+
+    let missing_override = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/confirm-route"),
+            json!({
+                "proposal_id": proposal_id,
+                "proposal_hash": proposal_hash,
+                "selected_route": "backlog",
+                "override_reason": null,
+                "current_delivery_disposition": "close_unaccepted",
+                "expected_revision": revision
+            }),
+        )
+        .await;
+    assert_eq!(missing_override.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        missing_override.body["code"],
+        "change_intake_override_reason_required"
+    );
+
+    let missing_disposition = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/confirm-route"),
+            json!({
+                "proposal_id": proposal_id,
+                "proposal_hash": proposal_hash,
+                "selected_route": "backlog",
+                "override_reason": "该增强不阻断当前交付，应转入待办。",
+                "current_delivery_disposition": null,
+                "expected_revision": revision
+            }),
+        )
+        .await;
+    assert_eq!(missing_disposition.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        missing_disposition.body["code"],
+        "change_intake_delivery_disposition_required"
+    );
+
+    let request = json!({
+        "proposal_id": proposal_id,
+        "proposal_hash": proposal_hash,
+        "selected_route": "implementation_correction",
+        "override_reason": null,
+        "current_delivery_disposition": null,
+        "expected_revision": revision
+    });
+    let confirmed = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/confirm-route"),
+            request.clone(),
+        )
+        .await;
+    assert_eq!(confirmed.status, StatusCode::OK, "{}", confirmed.body);
+    assert_eq!(confirmed.body["session"]["status"], "materializing");
+    assert_eq!(
+        confirmed.body["confirmation"]["selected_route"],
+        "implementation_correction"
+    );
+    assert_eq!(
+        confirmed.body["confirmation"]["subject_hash"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+
+    let replay = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/confirm-route"),
+            request,
+        )
+        .await;
+    assert_eq!(replay.status, StatusCode::OK, "{}", replay.body);
+    assert_eq!(replay.body["confirmation"], confirmed.body["confirmation"]);
+    assert_eq!(fixture.count("change_intake_confirmations"), 1);
+
+    let conflicting = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/confirm-route"),
+            json!({
+                "proposal_id": proposal_id,
+                "proposal_hash": proposal_hash,
+                "selected_route": "backlog",
+                "override_reason": "改变路线。",
+                "current_delivery_disposition": "close_unaccepted",
+                "expected_revision": revision
+            }),
+        )
+        .await;
+    assert_eq!(conflicting.status, StatusCode::CONFLICT);
+    assert_eq!(
+        conflicting.body["code"],
+        "change_intake_confirmation_conflict"
+    );
+}
+
+#[tokio::test]
+async fn route_confirmation_rejects_context_drift_after_proposal_generation() {
+    let fixture = fixture_with_output(valid_implementation_output());
+    let (_, intake_id) = start_intake(&fixture).await;
+    answer_all(&fixture, &intake_id).await;
+    let analyzed = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/analyze"),
+            json!({}),
+        )
+        .await;
+    fixture
+        .connection()
+        .execute(
+            "UPDATE demands SET raw_text = 'proposal 生成后发生漂移' WHERE id = ?1",
+            [&fixture.demand_id],
+        )
+        .unwrap();
+
+    let response = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/confirm-route"),
+            json!({
+                "proposal_id": analyzed.body["current_proposal"]["id"],
+                "proposal_hash": analyzed.body["current_proposal"]["proposal_hash"],
+                "selected_route": "implementation_correction",
+                "override_reason": null,
+                "current_delivery_disposition": null,
+                "expected_revision": analyzed.body["session"]["state_revision"]
+            }),
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::CONFLICT);
+    assert_eq!(response.body["code"], "change_intake_context_stale");
+    assert_eq!(fixture.count("change_intake_confirmations"), 0);
+}
+
+#[tokio::test]
+async fn pause_resume_cancel_use_revision_cas_and_stale_resume_reopens_clarification() {
+    let fixture = fixture_with_output(valid_implementation_output());
+    let (_, intake_id) = start_intake(&fixture).await;
+    answer_all(&fixture, &intake_id).await;
+    let analyzed = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/analyze"),
+            json!({}),
+        )
+        .await;
+    let revision = analyzed.body["session"]["state_revision"].as_i64().unwrap();
+    let original_context = analyzed.body["session"]["context_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let paused = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/pause"),
+            json!({"expected_revision": revision}),
+        )
+        .await;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.body);
+    assert_eq!(paused.body["session"]["status"], "paused");
+    assert_eq!(
+        paused.body["session"]["resume_status"],
+        "awaiting_route_confirmation"
+    );
+
+    let stale_pause = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/pause"),
+            json!({"expected_revision": revision}),
+        )
+        .await;
+    assert_eq!(stale_pause.status, StatusCode::CONFLICT);
+    assert_eq!(stale_pause.body["code"], "change_intake_state_conflict");
+
+    fixture
+        .connection()
+        .execute(
+            "UPDATE demands SET raw_text = '用户暂停期间更新了当前需求说明' WHERE id = ?1",
+            [&fixture.demand_id],
+        )
+        .unwrap();
+    let paused_revision = paused.body["session"]["state_revision"].as_i64().unwrap();
+    let resumed = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/resume"),
+            json!({"expected_revision": paused_revision}),
+        )
+        .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+    assert_eq!(resumed.body["session"]["status"], "clarifying");
+    assert!(resumed.body["session"]["resume_status"].is_null());
+    assert!(resumed.body["current_proposal"].is_null());
+    assert_ne!(
+        resumed.body["session"]["context_hash"],
+        json!(original_context)
+    );
+    assert_eq!(fixture.count("change_intake_proposals"), 1);
+
+    let cancelled = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/cancel"),
+            json!({
+                "expected_revision": resumed.body["session"]["state_revision"]
+            }),
+        )
+        .await;
+    assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.body);
+    assert_eq!(cancelled.body["session"]["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn incomplete_created_session_can_pause_and_resume_to_clarifying() {
+    let fixture = fixture_with_output(valid_implementation_output());
+    let (_, intake_id) = start_intake(&fixture).await;
+    let initial = fixture
+        .get_uri(&format!("/api/change-intakes/{intake_id}"))
+        .await;
+
+    let paused = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/pause"),
+            json!({"expected_revision": initial.body["session"]["state_revision"]}),
+        )
+        .await;
+    assert_eq!(paused.status, StatusCode::OK, "{}", paused.body);
+    assert_eq!(paused.body["session"]["resume_status"], "clarifying");
+
+    let resumed = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/resume"),
+            json!({"expected_revision": paused.body["session"]["state_revision"]}),
+        )
+        .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+    assert_eq!(resumed.body["session"]["status"], "clarifying");
+    assert_eq!(resumed.body["questions"][0]["answered"], false);
+}
+
+#[tokio::test]
+async fn materializing_sessions_reject_pause_and_cancel() {
+    let fixture = fixture_with_output(valid_implementation_output());
+    let (_, intake_id) = start_intake(&fixture).await;
+    answer_all(&fixture, &intake_id).await;
+    let analyzed = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/analyze"),
+            json!({}),
+        )
+        .await;
+    let request = json!({
+        "proposal_id": analyzed.body["current_proposal"]["id"],
+        "proposal_hash": analyzed.body["current_proposal"]["proposal_hash"],
+        "selected_route": "implementation_correction",
+        "override_reason": null,
+        "current_delivery_disposition": null,
+        "expected_revision": analyzed.body["session"]["state_revision"]
+    });
+    let confirmed = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/confirm-route"),
+            request,
+        )
+        .await;
+    let revision = confirmed.body["session"]["state_revision"].clone();
+
+    for action in ["pause", "cancel"] {
+        let response = fixture
+            .post_uri(
+                &format!("/api/change-intakes/{intake_id}/{action}"),
+                json!({"expected_revision": revision}),
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::CONFLICT);
+        assert_eq!(response.body["code"], "change_intake_materializing_locked");
     }
 }
 
@@ -172,6 +515,62 @@ async fn policy_violation_is_terminal_and_context_drift_blocks_analysis() {
     assert_eq!(response.status, StatusCode::CONFLICT);
     assert_eq!(response.body["code"], "change_intake_context_stale");
     assert_eq!(stale.count("change_intake_proposals"), 0);
+}
+
+#[tokio::test]
+async fn context_drift_during_advisor_call_blocks_without_persisting_a_proposal() {
+    let shared_db_path = Arc::new(Mutex::new(None));
+    let advisor = Arc::new(DriftingAdvisor {
+        database_path: shared_db_path.clone(),
+        output: serde_json::from_value(valid_implementation_output()).unwrap(),
+    });
+    let fixture = AcceptanceFixture::new_with_change_intake_advisor(true, advisor);
+    *shared_db_path.lock().unwrap() = Some(fixture.database_path());
+    let (_, intake_id) = start_intake(&fixture).await;
+    answer_all(&fixture, &intake_id).await;
+
+    let response = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/analyze"),
+            json!({}),
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::CONFLICT);
+    assert_eq!(response.body["code"], "change_intake_context_stale");
+    assert_eq!(fixture.count("change_intake_proposals"), 0);
+    let reloaded = fixture
+        .get_uri(&format!("/api/change-intakes/{intake_id}"))
+        .await;
+    assert_eq!(reloaded.body["session"]["status"], "blocked");
+}
+
+#[tokio::test]
+async fn materialization_failed_session_can_be_cancelled() {
+    let fixture = fixture_with_output(valid_implementation_output());
+    let (_, intake_id) = start_intake(&fixture).await;
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_sessions
+             SET status = 'materialization_failed', stage = 'materialize'
+             WHERE id = ?1",
+            [&intake_id],
+        )
+        .unwrap();
+    let current = fixture
+        .get_uri(&format!("/api/change-intakes/{intake_id}"))
+        .await;
+
+    let response = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/cancel"),
+            json!({"expected_revision": current.body["session"]["state_revision"]}),
+        )
+        .await;
+
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    assert_eq!(response.body["session"]["status"], "cancelled");
 }
 
 #[tokio::test]
@@ -246,6 +645,30 @@ impl ChangeIntakeAdvisor for FailingAdvisor {
             }
             _ => ChangeIntakeAdvisorError::Runtime(self.0.to_string()),
         })
+    }
+}
+
+struct DriftingAdvisor {
+    database_path: Arc<Mutex<Option<std::path::PathBuf>>>,
+    output: ChangeIntakeAdvisorOutput,
+}
+
+impl ChangeIntakeAdvisor for DriftingAdvisor {
+    fn analyze(
+        &self,
+        input: ChangeIntakeAdvisorInput,
+    ) -> Result<ChangeIntakeAdvisorOutput, ChangeIntakeAdvisorError> {
+        let database_path = self.database_path.lock().unwrap().as_ref().unwrap().clone();
+        rusqlite::Connection::open(database_path)
+            .unwrap()
+            .execute(
+                "UPDATE demands SET raw_text = 'advisor call changed the context'",
+                [],
+            )
+            .unwrap();
+        let mut output = self.output.clone();
+        output.context_hash = input.context_hash;
+        Ok(output)
     }
 }
 

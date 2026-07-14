@@ -24,12 +24,13 @@ use crate::db::{Database, DbError};
 use crate::domain::acceptance::{AcceptanceDecision, AcceptanceRecord};
 use crate::domain::change_intake::{
     ChangeIntakeConfirmation, ChangeIntakeInteraction, ChangeIntakeProposal, ChangeIntakeRecord,
-    ChangeIntakeSession, ChangeIntakeStage, ChangeIntakeStatus, ImpactClassification,
-    MaterializationIntent, NewChangeIntakeSession,
+    ChangeIntakeSession, ChangeIntakeStage, ChangeIntakeStatus, ChangeRoute,
+    CurrentDeliveryDisposition, ImpactClassification, MaterializationIntent,
+    NewChangeIntakeConfirmation, NewChangeIntakeSession,
 };
 use crate::domain::ids::{
-    AcceptanceId, ChangeIntakeInteractionId, ChangeIntakeProposalId, ChangeIntakeSessionId,
-    PolicyAcknowledgementId, PolicyPresentationAcknowledgementId,
+    AcceptanceId, ChangeIntakeConfirmationId, ChangeIntakeInteractionId, ChangeIntakeProposalId,
+    ChangeIntakeSessionId, PolicyAcknowledgementId, PolicyPresentationAcknowledgementId,
 };
 use crate::domain::loop_contract::TaskLoopContractTerms;
 use crate::domain::policy::PolicyPresentationReference;
@@ -57,6 +58,15 @@ pub enum ClarificationField {
     ExpectedOutcome,
     SuccessCriteria,
     PreservedItems,
+}
+
+pub struct ConfirmRouteCommand {
+    pub proposal_id: ChangeIntakeProposalId,
+    pub proposal_hash: String,
+    pub selected_route: ChangeRoute,
+    pub override_reason: Option<String>,
+    pub disposition: Option<CurrentDeliveryDisposition>,
+    pub expected_revision: i64,
 }
 
 impl ClarificationField {
@@ -195,18 +205,23 @@ impl ChangeIntakeService {
             .ok_or(ChangeIntakeServiceError::NotFound)?;
         let interactions = repository.list_interactions(session_id)?;
         let current_proposal = repository.find_current_proposal(session_id)?;
+        let confirmation = repository.find_confirmation_for_session(session_id)?;
+        let materialization_intent =
+            repository.find_materialization_intent_for_session(session_id)?;
+        let record = repository.find_record_for_session(session_id)?;
+        let context_current = self
+            .recompute_session_context_hash(session_id)
+            .is_ok_and(|hash| hash == session.context_hash);
         let questions = clarification_questions(&session.clarification);
         Ok(ChangeIntakeWorkbenchView {
             session,
             questions,
             interactions,
             current_proposal,
-            confirmation: None,
-            materialization_intent: None,
-            record: None,
-            integrity: ChangeIntakeIntegrityView {
-                context_current: true,
-            },
+            confirmation,
+            materialization_intent,
+            record,
+            integrity: ChangeIntakeIntegrityView { context_current },
             execution_allowed: false,
         })
     }
@@ -323,6 +338,17 @@ impl ChangeIntakeService {
                 )?;
                 Err(ChangeIntakeServiceError::Advisor(advisor_error))
             }
+            Err(error @ ChangeIntakeServiceError::StaleBinding) => {
+                let advisor_error = ChangeIntakeAdvisorError::InvalidOutput(
+                    "advisor context became stale before proposal persistence".to_string(),
+                );
+                self.block_after_advisor_failure(
+                    session_id,
+                    expected_revision + 1,
+                    &advisor_error,
+                )?;
+                Err(error)
+            }
             Err(error) => Err(error),
         }
     }
@@ -344,7 +370,156 @@ impl ChangeIntakeService {
             return Err(ChangeIntakeServiceError::ProposalNotAllowed);
         }
         let input = self.load_advisor_input(session_id)?;
-        self.persist_proposal(session_id, session.state_revision, "user", input, output)
+        match self.persist_proposal(session_id, session.state_revision, "user", input, output) {
+            Ok(session) => Ok(session),
+            Err(error @ ChangeIntakeServiceError::InvalidProposal)
+            | Err(
+                error @ ChangeIntakeServiceError::Advisor(ChangeIntakeAdvisorError::InvalidOutput(
+                    _,
+                )),
+            ) => {
+                let _ = ChangeIntakeRepository::new(self.db.clone())
+                    .block_invalid_manual_proposal(session_id, "人工方案未通过完整性校验")?;
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn confirm_route(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        command: ConfirmRouteCommand,
+    ) -> Result<ChangeIntakeConfirmation, ChangeIntakeServiceError> {
+        let ConfirmRouteCommand {
+            proposal_id,
+            proposal_hash,
+            selected_route,
+            override_reason,
+            disposition,
+            expected_revision,
+        } = command;
+        let repository = ChangeIntakeRepository::new(self.db.clone());
+        let session = repository
+            .find_session(session_id)?
+            .ok_or(ChangeIntakeServiceError::NotFound)?;
+        if let Some(existing) = repository.find_confirmation_for_session(session_id)? {
+            if existing.proposal_id == proposal_id
+                && existing.proposal_hash == proposal_hash
+                && existing.selected_route == selected_route
+                && existing.override_reason == override_reason
+                && existing.current_delivery_disposition == disposition
+            {
+                return Ok(existing);
+            }
+            return Err(ChangeIntakeServiceError::ConfirmationConflict);
+        }
+        if session.status != ChangeIntakeStatus::AwaitingRouteConfirmation
+            || session.state_revision != expected_revision
+        {
+            return Err(ChangeIntakeServiceError::StateConflict);
+        }
+        let current_input = self.load_advisor_input(session_id)?;
+        if current_input.context_hash != session.context_hash {
+            return Err(ChangeIntakeServiceError::StaleBinding);
+        }
+        let proposal = repository
+            .find_current_proposal(session_id)?
+            .filter(|proposal| {
+                proposal.id == proposal_id && proposal.proposal_hash == proposal_hash
+            })
+            .ok_or(ChangeIntakeServiceError::ProposalStale)?;
+        let selected_blueprint = selected_blueprint(&proposal, selected_route)?;
+        let override_reason = override_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty());
+        if selected_route != proposal.recommended_route
+            && !override_reason.is_some_and(contains_chinese)
+        {
+            return Err(ChangeIntakeServiceError::OverrideReasonRequired);
+        }
+        if matches!(
+            selected_route,
+            ChangeRoute::Backlog | ChangeRoute::NewDemand
+        ) {
+            if disposition.is_none() {
+                return Err(ChangeIntakeServiceError::DeliveryDispositionRequired);
+            }
+        } else if disposition.is_some() {
+            return Err(ChangeIntakeServiceError::InvalidProposal);
+        }
+        let subject = json!({
+            "policy": session.policy,
+            "presentation": session.presentation,
+            "context_hash": session.context_hash,
+            "proposal_id": proposal.id.as_str(),
+            "proposal_hash": proposal.proposal_hash,
+            "selected_route": selected_route.as_str(),
+            "override_reason": override_reason,
+            "current_delivery_disposition": disposition.map(|value| value.as_str()),
+            "selected_blueprint": selected_blueprint,
+        });
+        let subject_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&subject)?));
+        Ok(repository.confirm_route(
+            &NewChangeIntakeConfirmation {
+                id: ChangeIntakeConfirmationId::generate(),
+                session_id: session_id.clone(),
+                proposal_id: proposal.id,
+                proposal_hash: proposal.proposal_hash,
+                recommended_route: proposal.recommended_route,
+                selected_route,
+                override_reason: override_reason.map(str::to_string),
+                current_delivery_disposition: disposition,
+                selected_blueprint,
+                subject_hash,
+            },
+            ChangeIntakeStatus::AwaitingRouteConfirmation,
+            expected_revision,
+        )?)
+    }
+
+    pub fn pause(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        expected_revision: i64,
+    ) -> Result<ChangeIntakeSession, ChangeIntakeServiceError> {
+        let session = self
+            .find(session_id)?
+            .ok_or(ChangeIntakeServiceError::NotFound)?;
+        if session.status == ChangeIntakeStatus::Materializing {
+            return Err(ChangeIntakeServiceError::MaterializingLocked);
+        }
+        ChangeIntakeRepository::new(self.db.clone())
+            .pause_session(session_id, expected_revision)
+            .map_err(map_control_error)
+    }
+
+    pub fn resume(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        expected_revision: i64,
+    ) -> Result<ChangeIntakeSession, ChangeIntakeServiceError> {
+        let current_hash = self.recompute_session_context_hash(session_id)?;
+        ChangeIntakeRepository::new(self.db.clone())
+            .resume_session(session_id, expected_revision, &current_hash)
+            .map_err(map_control_error)
+    }
+
+    pub fn cancel(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        expected_revision: i64,
+    ) -> Result<ChangeIntakeSession, ChangeIntakeServiceError> {
+        let session = self
+            .find(session_id)?
+            .ok_or(ChangeIntakeServiceError::NotFound)?;
+        if session.status == ChangeIntakeStatus::Materializing {
+            return Err(ChangeIntakeServiceError::MaterializingLocked);
+        }
+        ChangeIntakeRepository::new(self.db.clone())
+            .cancel_session(session_id, expected_revision)
+            .map_err(map_control_error)
     }
 
     fn prepare_analysis(
@@ -427,19 +602,21 @@ impl ChangeIntakeService {
         expected_revision: i64,
         error: &ChangeIntakeAdvisorError,
     ) -> Result<(), ChangeIntakeServiceError> {
-        let (status, stage) = match error {
+        let (status, reason) = match error {
             ChangeIntakeAdvisorError::PolicyViolation(_) => (
                 ChangeIntakeStatus::PolicyViolation,
-                ChangeIntakeStage::AssessImpact,
+                "顾问尝试执行被禁止的工具、网络、命令或写入操作",
             ),
-            _ => (ChangeIntakeStatus::Blocked, ChangeIntakeStage::AssessImpact),
+            _ => (
+                ChangeIntakeStatus::Blocked,
+                "顾问不可用或返回结果未通过完整性校验",
+            ),
         };
-        let _ = ChangeIntakeRepository::new(self.db.clone()).transition_status(
+        let _ = ChangeIntakeRepository::new(self.db.clone()).transition_advisor_failure(
             session_id,
-            ChangeIntakeStatus::Assessing,
             expected_revision,
             status,
-            stage,
+            reason,
         )?;
         Ok(())
     }
@@ -513,6 +690,41 @@ impl ChangeIntakeService {
                 .collect(),
             clarification: clarification_input(&context.session.clarification)?,
         })
+    }
+
+    fn recompute_session_context_hash(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+    ) -> Result<String, ChangeIntakeServiceError> {
+        let repository = ChangeIntakeRepository::new(self.db.clone());
+        let session = repository
+            .find_session(session_id)?
+            .ok_or(ChangeIntakeServiceError::NotFound)?;
+        let acceptance = AcceptanceReadRepository::new(self.db.clone())
+            .find_for_run(&session.run_id)?
+            .filter(|record| record.id == session.acceptance_id)
+            .ok_or(ChangeIntakeServiceError::NotFound)?;
+        self.db
+            .with_connection(|connection| {
+                let transaction =
+                    Transaction::new_unchecked(connection, TransactionBehavior::Deferred)?;
+                let persisted = load_persisted_context(&transaction, &session.acceptance_id)?
+                    .ok_or(DbError::NotFound)?;
+                validate_persisted_context(&transaction, &persisted, &acceptance)?;
+                let summaries = load_evidence_summaries(&transaction, session.run_id.as_str())?;
+                let hash = context_hash(
+                    &persisted,
+                    &acceptance,
+                    &summaries,
+                    &session.policy,
+                    &session.policy_acknowledgement_id,
+                    &session.presentation,
+                    &session.presentation_acknowledgement_id,
+                )?;
+                transaction.commit()?;
+                Ok(hash)
+            })
+            .map_err(ChangeIntakeServiceError::Database)
     }
 
     fn ensure_no_active_run(
@@ -616,6 +828,70 @@ fn clarification_questions(value: &serde_json::Value) -> Vec<ChangeIntakeQuestio
     .collect()
 }
 
+fn selected_blueprint(
+    proposal: &ChangeIntakeProposal,
+    selected_route: ChangeRoute,
+) -> Result<serde_json::Value, ChangeIntakeServiceError> {
+    match selected_route {
+        ChangeRoute::ImplementationCorrection => proposal
+            .route_blueprints
+            .implementation_correction
+            .available
+            .then_some(
+                &proposal
+                    .route_blueprints
+                    .implementation_correction
+                    .blueprint,
+            )
+            .and_then(Option::as_ref)
+            .map(serde_json::to_value)
+            .transpose()?
+            .ok_or(ChangeIntakeServiceError::RouteUnavailable),
+        ChangeRoute::CurrentDemandChange => proposal
+            .route_blueprints
+            .current_demand_change
+            .available
+            .then_some(&proposal.route_blueprints.current_demand_change.domain_plan)
+            .and_then(Option::as_ref)
+            .map(serde_json::to_value)
+            .transpose()?
+            .ok_or(ChangeIntakeServiceError::RouteUnavailable),
+        ChangeRoute::Backlog => proposal
+            .route_blueprints
+            .backlog
+            .available
+            .then(|| serde_json::to_value(&proposal.route_blueprints.backlog))
+            .transpose()?
+            .ok_or(ChangeIntakeServiceError::RouteUnavailable),
+        ChangeRoute::NewDemand => proposal
+            .route_blueprints
+            .new_demand
+            .available
+            .then(|| serde_json::to_value(&proposal.route_blueprints.new_demand))
+            .transpose()?
+            .ok_or(ChangeIntakeServiceError::RouteUnavailable),
+    }
+}
+
+fn contains_chinese(value: &str) -> bool {
+    value.chars().any(|character| {
+        matches!(
+            character as u32,
+            0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff
+        )
+    })
+}
+
+fn map_control_error(error: DbError) -> ChangeIntakeServiceError {
+    match error {
+        DbError::NotFound => ChangeIntakeServiceError::NotFound,
+        DbError::ChangeIntakeConflict | DbError::InvalidStateTransition => {
+            ChangeIntakeServiceError::StateConflict
+        }
+        other => ChangeIntakeServiceError::Database(other),
+    }
+}
+
 fn ensure_clarification_complete(
     value: &serde_json::Value,
 ) -> Result<(), ChangeIntakeServiceError> {
@@ -653,6 +929,9 @@ fn clarification_input(
 fn validate_proposal_semantics(
     output: &ChangeIntakeAdvisorOutput,
 ) -> Result<(), ChangeIntakeServiceError> {
+    if !output.missing_questions.is_empty() {
+        return Err(ChangeIntakeServiceError::InvalidProposal);
+    }
     let assessments = [
         &output.impact.requirements,
         &output.impact.architecture,
@@ -1568,6 +1847,20 @@ pub enum ChangeIntakeServiceError {
     ProposalNotAllowed,
     #[error("the Change Intake proposal violates the selected route constraints")]
     InvalidProposal,
+    #[error("the selected Change Intake route is unavailable")]
+    RouteUnavailable,
+    #[error("selecting a route different from the recommendation requires a Chinese reason")]
+    OverrideReasonRequired,
+    #[error("Backlog and new-demand routes require a current delivery disposition")]
+    DeliveryDispositionRequired,
+    #[error("the Change Intake proposal binding is stale")]
+    ProposalStale,
+    #[error("a conflicting Change Intake confirmation already exists")]
+    ConfirmationConflict,
+    #[error("the Change Intake state revision conflicts with this request")]
+    StateConflict,
+    #[error("Change Intake cannot be paused or cancelled during materialization")]
+    MaterializingLocked,
     #[error(transparent)]
     Advisor(#[from] ChangeIntakeAdvisorError),
     #[error(transparent)]

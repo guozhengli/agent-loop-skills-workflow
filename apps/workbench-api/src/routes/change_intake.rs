@@ -10,6 +10,7 @@ use crate::domain::ids::{AcceptanceId, ChangeIntakeSessionId};
 use crate::error::AppError;
 use crate::services::change_intake_service::{
     ChangeIntakeService, ChangeIntakeServiceError, ChangeIntakeWorkbenchView, ClarificationField,
+    ConfirmRouteCommand,
 };
 
 pub fn router() -> Router<AppState> {
@@ -28,17 +29,30 @@ pub fn router() -> Router<AppState> {
             "/api/change-intakes/:intake_id/manual-proposals",
             post(submit_manual_proposal),
         )
+        .route(
+            "/api/change-intakes/:intake_id/confirm-route",
+            post(confirm_route),
+        )
+        .route("/api/change-intakes/:intake_id/pause", post(pause))
+        .route("/api/change-intakes/:intake_id/resume", post(resume))
+        .route("/api/change-intakes/:intake_id/cancel", post(cancel))
 }
 
 async fn analyze(
     State(state): State<AppState>,
     Path(intake_id): Path<String>,
 ) -> Result<Json<ChangeIntakeWorkbenchView>, AppError> {
-    let service = ChangeIntakeService::new(state.db.clone());
+    let db = state.db.clone();
     let intake_id = ChangeIntakeSessionId::new(intake_id);
-    service
-        .analyze(&intake_id, state.change_intake_advisor.as_ref())
-        .map_err(map_change_intake_error)?;
+    let analyze_id = intake_id.clone();
+    let advisor = state.change_intake_advisor.clone();
+    tokio::task::spawn_blocking(move || {
+        ChangeIntakeService::new(db).analyze(&analyze_id, advisor.as_ref())
+    })
+    .await
+    .map_err(|_| AppError::Internal)?
+    .map_err(map_change_intake_error)?;
+    let service = ChangeIntakeService::new(state.db);
     service
         .workbench(&intake_id)
         .map(Json)
@@ -55,6 +69,138 @@ async fn submit_manual_proposal(
     service
         .submit_manual_proposal(&intake_id, output)
         .map_err(map_change_intake_error)?;
+    service
+        .workbench(&intake_id)
+        .map(Json)
+        .map_err(map_change_intake_error)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmRouteRequest {
+    proposal_id: String,
+    proposal_hash: String,
+    selected_route: String,
+    override_reason: Option<String>,
+    current_delivery_disposition: Option<String>,
+    expected_revision: i64,
+}
+
+async fn confirm_route(
+    State(state): State<AppState>,
+    Path(intake_id): Path<String>,
+    Json(request): Json<ConfirmRouteRequest>,
+) -> Result<Json<ChangeIntakeWorkbenchView>, AppError> {
+    let selected_route = crate::domain::change_intake::ChangeRoute::parse(&request.selected_route)
+        .map_err(|_| {
+            AppError::coded(
+                StatusCode::BAD_REQUEST,
+                "change_intake_invalid_route",
+                "unsupported Change Intake route",
+            )
+        })?;
+    let disposition = request
+        .current_delivery_disposition
+        .as_deref()
+        .map(crate::domain::change_intake::CurrentDeliveryDisposition::parse)
+        .transpose()
+        .map_err(|_| {
+            AppError::coded(
+                StatusCode::BAD_REQUEST,
+                "change_intake_invalid_delivery_disposition",
+                "unsupported current delivery disposition",
+            )
+        })?;
+    let service = ChangeIntakeService::new(state.db);
+    let intake_id = ChangeIntakeSessionId::new(intake_id);
+    service
+        .confirm_route(
+            &intake_id,
+            ConfirmRouteCommand {
+                proposal_id: crate::domain::ids::ChangeIntakeProposalId::new(request.proposal_id),
+                proposal_hash: request.proposal_hash,
+                selected_route,
+                override_reason: request.override_reason,
+                disposition,
+                expected_revision: request.expected_revision,
+            },
+        )
+        .map_err(map_change_intake_error)?;
+    service
+        .workbench(&intake_id)
+        .map(Json)
+        .map_err(map_change_intake_error)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevisionRequest {
+    expected_revision: i64,
+}
+
+async fn pause(
+    State(state): State<AppState>,
+    Path(intake_id): Path<String>,
+    Json(request): Json<RevisionRequest>,
+) -> Result<Json<ChangeIntakeWorkbenchView>, AppError> {
+    control_session(
+        state,
+        intake_id,
+        request.expected_revision,
+        ControlAction::Pause,
+    )
+    .await
+}
+
+async fn resume(
+    State(state): State<AppState>,
+    Path(intake_id): Path<String>,
+    Json(request): Json<RevisionRequest>,
+) -> Result<Json<ChangeIntakeWorkbenchView>, AppError> {
+    control_session(
+        state,
+        intake_id,
+        request.expected_revision,
+        ControlAction::Resume,
+    )
+    .await
+}
+
+async fn cancel(
+    State(state): State<AppState>,
+    Path(intake_id): Path<String>,
+    Json(request): Json<RevisionRequest>,
+) -> Result<Json<ChangeIntakeWorkbenchView>, AppError> {
+    control_session(
+        state,
+        intake_id,
+        request.expected_revision,
+        ControlAction::Cancel,
+    )
+    .await
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ControlAction {
+    Pause,
+    Resume,
+    Cancel,
+}
+
+async fn control_session(
+    state: AppState,
+    intake_id: String,
+    expected_revision: i64,
+    action: ControlAction,
+) -> Result<Json<ChangeIntakeWorkbenchView>, AppError> {
+    let service = ChangeIntakeService::new(state.db);
+    let intake_id = ChangeIntakeSessionId::new(intake_id);
+    match action {
+        ControlAction::Pause => service.pause(&intake_id, expected_revision),
+        ControlAction::Resume => service.resume(&intake_id, expected_revision),
+        ControlAction::Cancel => service.cancel(&intake_id, expected_revision),
+    }
+    .map_err(map_change_intake_error)?;
     service
         .workbench(&intake_id)
         .map(Json)
@@ -177,6 +323,30 @@ pub(crate) fn map_change_intake_error(error: ChangeIntakeServiceError) -> AppErr
             StatusCode::UNPROCESSABLE_ENTITY,
             "change_intake_proposal_invalid",
         ),
+        ChangeIntakeServiceError::RouteUnavailable => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "change_intake_route_unavailable",
+        ),
+        ChangeIntakeServiceError::OverrideReasonRequired => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "change_intake_override_reason_required",
+        ),
+        ChangeIntakeServiceError::DeliveryDispositionRequired => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "change_intake_delivery_disposition_required",
+        ),
+        ChangeIntakeServiceError::ProposalStale => {
+            (StatusCode::CONFLICT, "change_intake_proposal_stale")
+        }
+        ChangeIntakeServiceError::ConfirmationConflict => {
+            (StatusCode::CONFLICT, "change_intake_confirmation_conflict")
+        }
+        ChangeIntakeServiceError::StateConflict => {
+            (StatusCode::CONFLICT, "change_intake_state_conflict")
+        }
+        ChangeIntakeServiceError::MaterializingLocked => {
+            (StatusCode::CONFLICT, "change_intake_materializing_locked")
+        }
         ChangeIntakeServiceError::Advisor(ChangeIntakeAdvisorError::PolicyViolation(_)) => {
             (StatusCode::FORBIDDEN, "change_intake_policy_violation")
         }
