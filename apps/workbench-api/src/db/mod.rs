@@ -297,6 +297,10 @@ pub enum DbError {
     FileSystem(#[from] std::io::Error),
     #[error("database foreign key check failed with {0} violation(s)")]
     ForeignKeyCheckFailed(i64),
+    #[error("change intake state changed while the operation was being recorded")]
+    ChangeIntakeConflict,
+    #[error("change intake materialization lease is held by another worker")]
+    ChangeIntakeLeaseUnavailable,
     #[error("loop contract must be confirmed before creating a run")]
     ContractNotConfirmed,
     #[error("loop contract is missing required execution fields")]

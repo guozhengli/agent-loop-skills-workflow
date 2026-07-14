@@ -1,7 +1,14 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fmt::{Display, Formatter};
 
-use super::ids::{ChangeIntakeProposalId, ChangeIntakeSessionId};
+use super::ids::{
+    AcceptanceId, ChangeIntakeConfirmationId, ChangeIntakeInteractionId,
+    ChangeIntakeMaterializationIntentId, ChangeIntakeProposalId, ChangeIntakeRecordId,
+    ChangeIntakeSessionId, DemandId, LoopContractId, PolicyAcknowledgementId,
+    PolicyPresentationAcknowledgementId, ProjectId, RunId, SourceOfTruthSnapshotId, TaskId,
+};
+use super::policy::{PolicyPresentationReference, PolicyReference};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeIntakeParseError {
@@ -288,5 +295,174 @@ pub struct ChangeIntakeProposal {
     pub route_blueprints: RouteBlueprints,
     pub missing_questions: Vec<String>,
     pub proposal_hash: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewChangeIntakeSession {
+    pub id: ChangeIntakeSessionId,
+    pub project_id: ProjectId,
+    pub demand_id: DemandId,
+    pub acceptance_id: AcceptanceId,
+    pub run_id: RunId,
+    pub task_id: TaskId,
+    pub loop_contract_id: LoopContractId,
+    pub source_snapshot_id: SourceOfTruthSnapshotId,
+    pub restarts_session_id: Option<ChangeIntakeSessionId>,
+    pub policy: PolicyReference,
+    pub policy_acknowledgement_id: PolicyAcknowledgementId,
+    pub presentation: PolicyPresentationReference,
+    pub presentation_acknowledgement_id: PolicyPresentationAcknowledgementId,
+    pub context_hash: String,
+    pub draft_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeIntakeSession {
+    pub id: ChangeIntakeSessionId,
+    pub project_id: ProjectId,
+    pub demand_id: DemandId,
+    pub acceptance_id: AcceptanceId,
+    pub run_id: RunId,
+    pub task_id: TaskId,
+    pub loop_contract_id: LoopContractId,
+    pub source_snapshot_id: SourceOfTruthSnapshotId,
+    pub restarts_session_id: Option<ChangeIntakeSessionId>,
+    pub policy: PolicyReference,
+    pub policy_acknowledgement_id: PolicyAcknowledgementId,
+    pub presentation: PolicyPresentationReference,
+    pub presentation_acknowledgement_id: PolicyPresentationAcknowledgementId,
+    pub status: ChangeIntakeStatus,
+    pub resume_status: Option<ChangeIntakeStatus>,
+    pub stage: ChangeIntakeStage,
+    pub context_hash: String,
+    pub clarification: Value,
+    pub current_proposal_id: Option<ChangeIntakeProposalId>,
+    pub selected_route: Option<ChangeRoute>,
+    pub current_delivery_disposition: Option<CurrentDeliveryDisposition>,
+    pub blocked_reason: Option<String>,
+    pub state_revision: i64,
+    pub draft_path: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeIntakeInteraction {
+    pub id: ChangeIntakeInteractionId,
+    pub session_id: ChangeIntakeSessionId,
+    pub sequence: i64,
+    pub interaction_type: String,
+    pub body: Value,
+    pub made_progress: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewChangeIntakeConfirmation {
+    pub id: ChangeIntakeConfirmationId,
+    pub session_id: ChangeIntakeSessionId,
+    pub proposal_id: ChangeIntakeProposalId,
+    pub proposal_hash: String,
+    pub recommended_route: ChangeRoute,
+    pub selected_route: ChangeRoute,
+    pub override_reason: Option<String>,
+    pub current_delivery_disposition: Option<CurrentDeliveryDisposition>,
+    pub selected_blueprint: Value,
+    pub subject_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeIntakeConfirmation {
+    pub id: ChangeIntakeConfirmationId,
+    pub session_id: ChangeIntakeSessionId,
+    pub proposal_id: ChangeIntakeProposalId,
+    pub proposal_hash: String,
+    pub recommended_route: ChangeRoute,
+    pub selected_route: ChangeRoute,
+    pub override_reason: Option<String>,
+    pub current_delivery_disposition: Option<CurrentDeliveryDisposition>,
+    pub selected_blueprint: Value,
+    pub subject_hash: String,
+    pub confirmed_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewMaterializationIntent {
+    pub id: ChangeIntakeMaterializationIntentId,
+    pub session_id: ChangeIntakeSessionId,
+    pub confirmation_id: ChangeIntakeConfirmationId,
+    pub subject_hash: String,
+    pub route: ChangeRoute,
+    pub expected_state: Value,
+    pub output_ids: Value,
+    pub projection: Value,
+    pub owned_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterializationIntent {
+    pub id: ChangeIntakeMaterializationIntentId,
+    pub session_id: ChangeIntakeSessionId,
+    pub confirmation_id: ChangeIntakeConfirmationId,
+    pub subject_hash: String,
+    pub route: ChangeRoute,
+    pub expected_state: Value,
+    pub output_ids: Value,
+    pub projection: Value,
+    pub owned_paths: Vec<String>,
+    pub installed_hashes: Option<Value>,
+    pub status: MaterializationIntentStatus,
+    pub owner_token: Option<String>,
+    pub lease_expires_at: Option<String>,
+    pub state_revision: i64,
+    pub failure_reason: Option<String>,
+    pub attempt_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewChangeIntakeRecord {
+    pub id: ChangeIntakeRecordId,
+    pub session_id: ChangeIntakeSessionId,
+    pub project_id: ProjectId,
+    pub demand_id: DemandId,
+    pub acceptance_id: AcceptanceId,
+    pub confirmation_id: ChangeIntakeConfirmationId,
+    pub selected_route: ChangeRoute,
+    pub current_delivery_disposition: Option<CurrentDeliveryDisposition>,
+    pub proposal_hash: String,
+    pub context_hash: String,
+    pub output_refs: Value,
+    pub presentation: PolicyPresentationReference,
+    pub presentation_acknowledgement_id: PolicyPresentationAcknowledgementId,
+    pub record_path: String,
+    pub record_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeIntakeRecord {
+    pub id: ChangeIntakeRecordId,
+    pub session_id: ChangeIntakeSessionId,
+    pub project_id: ProjectId,
+    pub demand_id: DemandId,
+    pub acceptance_id: AcceptanceId,
+    pub confirmation_id: ChangeIntakeConfirmationId,
+    pub selected_route: ChangeRoute,
+    pub current_delivery_disposition: Option<CurrentDeliveryDisposition>,
+    pub proposal_hash: String,
+    pub context_hash: String,
+    pub output_refs: Value,
+    pub presentation: PolicyPresentationReference,
+    pub presentation_acknowledgement_id: PolicyPresentationAcknowledgementId,
+    pub record_path: String,
+    pub record_hash: String,
     pub created_at: String,
 }

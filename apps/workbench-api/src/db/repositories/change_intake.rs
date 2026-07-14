@@ -1,0 +1,870 @@
+use rusqlite::{params, OptionalExtension, Row, Transaction, TransactionBehavior};
+use serde_json::Value;
+
+use crate::db::{Database, DbError};
+use crate::domain::change_intake::{
+    ChangeIntakeConfirmation, ChangeIntakeInteraction, ChangeIntakeProposal, ChangeIntakeRecord,
+    ChangeIntakeSession, ChangeIntakeStage, ChangeIntakeStatus, ChangeRoute,
+    CurrentDeliveryDisposition, MaterializationIntent, MaterializationIntentStatus,
+    NewChangeIntakeConfirmation, NewChangeIntakeRecord, NewChangeIntakeSession,
+    NewMaterializationIntent,
+};
+use crate::domain::ids::{
+    AcceptanceId, ChangeIntakeConfirmationId, ChangeIntakeInteractionId,
+    ChangeIntakeMaterializationIntentId, ChangeIntakeProposalId, ChangeIntakeRecordId,
+    ChangeIntakeSessionId, DemandId, LoopContractId, PolicyAcknowledgementId,
+    PolicyPresentationAcknowledgementId, ProjectId, RunId, SourceOfTruthSnapshotId, TaskId,
+};
+use crate::domain::policy::{PolicyPresentationReference, PolicyReference};
+
+#[derive(Clone)]
+pub struct ChangeIntakeRepository {
+    db: Database,
+}
+
+impl ChangeIntakeRepository {
+    pub fn new(db: Database) -> Self {
+        Self { db }
+    }
+
+    pub fn create_session(
+        &self,
+        input: &NewChangeIntakeSession,
+    ) -> Result<ChangeIntakeSession, DbError> {
+        self.db.with_connection(|connection| {
+            connection.execute(
+                "INSERT INTO change_intake_sessions
+                 (id, project_id, demand_id, acceptance_id, run_id, task_id, loop_contract_id,
+                  source_snapshot_id, restarts_session_id, policy_id, policy_version, policy_hash,
+                  policy_acknowledgement_id, presentation_locale, presentation_version,
+                  presentation_hash, presentation_acknowledgement_id, status, stage, context_hash,
+                  clarification_json, state_revision, draft_path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                         ?15, ?16, ?17, 'created', 'load_context', ?18, '{}', 0, ?19)",
+                params![
+                    input.id.as_str(),
+                    input.project_id.as_str(),
+                    input.demand_id.as_str(),
+                    input.acceptance_id.as_str(),
+                    input.run_id.as_str(),
+                    input.task_id.as_str(),
+                    input.loop_contract_id.as_str(),
+                    input.source_snapshot_id.as_str(),
+                    input.restarts_session_id.as_ref().map(|id| id.as_str()),
+                    input.policy.policy_id,
+                    input.policy.version,
+                    input.policy.content_hash,
+                    input.policy_acknowledgement_id.as_str(),
+                    input.presentation.locale,
+                    input.presentation.presentation_version,
+                    input.presentation.presentation_hash,
+                    input.presentation_acknowledgement_id.as_str(),
+                    input.context_hash,
+                    input.draft_path,
+                ],
+            )?;
+            find_session(connection, &input.id)?.ok_or(DbError::NotFound)
+        })
+    }
+
+    pub fn find_session(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+    ) -> Result<Option<ChangeIntakeSession>, DbError> {
+        self.db
+            .with_connection(|connection| find_session(connection, session_id))
+    }
+
+    pub fn find_active_for_demand(
+        &self,
+        demand_id: &DemandId,
+    ) -> Result<Option<ChangeIntakeSession>, DbError> {
+        self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT * FROM change_intake_sessions
+                     WHERE demand_id = ?1 AND status IN (
+                       'created', 'clarifying', 'assessing', 'awaiting_route_confirmation',
+                       'materializing', 'materialization_failed', 'blocked', 'paused'
+                     )",
+                    [demand_id.as_str()],
+                    map_session,
+                )
+                .optional()
+                .map_err(DbError::from)
+        })
+    }
+
+    pub fn find_by_acceptance(
+        &self,
+        acceptance_id: &AcceptanceId,
+    ) -> Result<Option<ChangeIntakeSession>, DbError> {
+        self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT * FROM change_intake_sessions
+                     WHERE acceptance_id = ?1
+                     ORDER BY created_at DESC, rowid DESC
+                     LIMIT 1",
+                    [acceptance_id.as_str()],
+                    map_session,
+                )
+                .optional()
+                .map_err(DbError::from)
+        })
+    }
+
+    pub fn append_interaction(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        interaction_type: &str,
+        body: Value,
+        made_progress: bool,
+    ) -> Result<ChangeIntakeInteraction, DbError> {
+        self.db.with_connection(|connection| {
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            let sequence = transaction.query_row(
+                "SELECT COALESCE(MAX(sequence), 0) + 1
+                 FROM change_intake_interactions WHERE session_id = ?1",
+                [session_id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )?;
+            let id = ChangeIntakeInteractionId::generate();
+            transaction.execute(
+                "INSERT INTO change_intake_interactions
+                 (id, session_id, sequence, interaction_type, body_json, made_progress)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    id.as_str(),
+                    session_id.as_str(),
+                    sequence,
+                    interaction_type,
+                    serde_json::to_string(&body)?,
+                    i64::from(made_progress),
+                ],
+            )?;
+            let interaction = transaction.query_row(
+                "SELECT id, session_id, sequence, interaction_type, body_json,
+                        made_progress, created_at
+                 FROM change_intake_interactions WHERE id = ?1",
+                [id.as_str()],
+                map_interaction,
+            )?;
+            transaction.commit()?;
+            Ok(interaction)
+        })
+    }
+
+    pub fn insert_proposal(
+        &self,
+        proposal: &ChangeIntakeProposal,
+        expected_revision: i64,
+    ) -> Result<ChangeIntakeSession, DbError> {
+        self.db.with_connection(|connection| {
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            transaction.execute(
+                "INSERT INTO change_intake_proposals
+                 (id, session_id, sequence, advisor_kind, context_hash, recommended_route,
+                  summary, rationale, impact_json, preserved_items_json, changed_items_json,
+                  route_blueprints_json, missing_questions_json, proposal_hash, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    proposal.id.as_str(),
+                    proposal.session_id.as_str(),
+                    proposal.sequence,
+                    proposal.advisor_kind,
+                    proposal.context_hash,
+                    proposal.recommended_route.as_str(),
+                    proposal.summary,
+                    proposal.rationale,
+                    serde_json::to_string(&proposal.impact)?,
+                    serde_json::to_string(&proposal.preserved_items)?,
+                    serde_json::to_string(&proposal.changed_items)?,
+                    serde_json::to_string(&proposal.route_blueprints)?,
+                    serde_json::to_string(&proposal.missing_questions)?,
+                    proposal.proposal_hash,
+                    proposal.created_at,
+                ],
+            )?;
+            let changed = transaction.execute(
+                "UPDATE change_intake_sessions
+                 SET current_proposal_id = ?1, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?2 AND context_hash = ?3 AND state_revision = ?4",
+                params![
+                    proposal.id.as_str(),
+                    proposal.session_id.as_str(),
+                    proposal.context_hash,
+                    expected_revision,
+                ],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let session =
+                find_session(&transaction, &proposal.session_id)?.ok_or(DbError::NotFound)?;
+            transaction.commit()?;
+            Ok(session)
+        })
+    }
+
+    pub fn confirm_route(
+        &self,
+        input: &NewChangeIntakeConfirmation,
+        expected_status: ChangeIntakeStatus,
+        expected_revision: i64,
+    ) -> Result<ChangeIntakeConfirmation, DbError> {
+        self.db.with_connection(|connection| {
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            if let Some(existing) = find_confirmation(&transaction, &input.session_id)? {
+                if confirmation_matches(&existing, input) {
+                    transaction.commit()?;
+                    return Ok(existing);
+                }
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let session =
+                find_session(&transaction, &input.session_id)?.ok_or(DbError::NotFound)?;
+            if session.current_proposal_id.as_ref() != Some(&input.proposal_id) {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            if session.status != expected_status || session.state_revision != expected_revision {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let proposal_binding = transaction
+                .query_row(
+                    "SELECT proposal_hash, recommended_route, context_hash
+                     FROM change_intake_proposals
+                     WHERE id = ?1 AND session_id = ?2",
+                    params![input.proposal_id.as_str(), input.session_id.as_str()],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if !proposal_binding.is_some_and(|(hash, route, context_hash)| {
+                hash == input.proposal_hash
+                    && route == input.recommended_route.as_str()
+                    && context_hash == session.context_hash
+            }) {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            transaction.execute(
+                "INSERT INTO change_intake_confirmations
+                 (id, session_id, proposal_id, proposal_hash, recommended_route, selected_route,
+                  override_reason, current_delivery_disposition, selected_blueprint_json,
+                  subject_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    input.id.as_str(),
+                    input.session_id.as_str(),
+                    input.proposal_id.as_str(),
+                    input.proposal_hash,
+                    input.recommended_route.as_str(),
+                    input.selected_route.as_str(),
+                    input.override_reason,
+                    input
+                        .current_delivery_disposition
+                        .map(|value| value.as_str()),
+                    serde_json::to_string(&input.selected_blueprint)?,
+                    input.subject_hash,
+                ],
+            )?;
+            let changed = transaction.execute(
+                "UPDATE change_intake_sessions
+                 SET status = 'materializing', stage = 'materialize', selected_route = ?1,
+                     current_delivery_disposition = ?2, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?3 AND status = ?4 AND state_revision = ?5
+                   AND current_proposal_id = ?6",
+                params![
+                    input.selected_route.as_str(),
+                    input
+                        .current_delivery_disposition
+                        .map(|value| value.as_str()),
+                    input.session_id.as_str(),
+                    expected_status.as_str(),
+                    expected_revision,
+                    input.proposal_id.as_str(),
+                ],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let stored =
+                find_confirmation(&transaction, &input.session_id)?.ok_or(DbError::NotFound)?;
+            transaction.commit()?;
+            Ok(stored)
+        })
+    }
+
+    pub fn transition_status(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+        expected_status: ChangeIntakeStatus,
+        expected_revision: i64,
+        next_status: ChangeIntakeStatus,
+        next_stage: ChangeIntakeStage,
+    ) -> Result<ChangeIntakeSession, DbError> {
+        self.db.with_connection(|connection| {
+            let changed = connection.execute(
+                "UPDATE change_intake_sessions
+                 SET status = ?1, stage = ?2, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP,
+                     completed_at = CASE WHEN ?1 = 'completed' THEN CURRENT_TIMESTAMP
+                                         ELSE completed_at END
+                 WHERE id = ?3 AND status = ?4 AND state_revision = ?5",
+                params![
+                    next_status.as_str(),
+                    next_stage.as_str(),
+                    session_id.as_str(),
+                    expected_status.as_str(),
+                    expected_revision,
+                ],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            find_session(connection, session_id)?.ok_or(DbError::NotFound)
+        })
+    }
+
+    pub fn create_materialization_intent(
+        &self,
+        input: &NewMaterializationIntent,
+    ) -> Result<MaterializationIntent, DbError> {
+        self.db.with_connection(|connection| {
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            if let Some(existing) = find_intent_by_session(&transaction, &input.session_id)? {
+                if materialization_intent_matches(&existing, input) {
+                    transaction.commit()?;
+                    return Ok(existing);
+                }
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            transaction.execute(
+                "INSERT INTO change_intake_materialization_intents
+                 (id, session_id, confirmation_id, subject_hash, route, expected_state_json,
+                  output_ids_json, projection_json, owned_paths_json, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'prepared')",
+                params![
+                    input.id.as_str(),
+                    input.session_id.as_str(),
+                    input.confirmation_id.as_str(),
+                    input.subject_hash,
+                    input.route.as_str(),
+                    serde_json::to_string(&input.expected_state)?,
+                    serde_json::to_string(&input.output_ids)?,
+                    serde_json::to_string(&input.projection)?,
+                    serde_json::to_string(&input.owned_paths)?,
+                ],
+            )?;
+            let stored = find_intent(&transaction, &input.id)?.ok_or(DbError::NotFound)?;
+            transaction.commit()?;
+            Ok(stored)
+        })
+    }
+
+    pub fn find_materialization_intent(
+        &self,
+        intent_id: &ChangeIntakeMaterializationIntentId,
+    ) -> Result<Option<MaterializationIntent>, DbError> {
+        self.db
+            .with_connection(|connection| find_intent(connection, intent_id))
+    }
+
+    pub fn claim_intent_lease(
+        &self,
+        intent_id: &ChangeIntakeMaterializationIntentId,
+        owner_token: &str,
+        lease_expires_at: &str,
+        expected_revision: i64,
+    ) -> Result<MaterializationIntent, DbError> {
+        self.db.with_connection(|connection| {
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            let current = find_intent(&transaction, intent_id)?.ok_or(DbError::NotFound)?;
+            if current
+                .owner_token
+                .as_deref()
+                .is_some_and(|owner| owner != owner_token)
+            {
+                match current.lease_expires_at.as_deref() {
+                    Some(expiry) if !lease_is_active(&transaction, expiry)? => {}
+                    _ => return Err(DbError::ChangeIntakeLeaseUnavailable),
+                }
+            }
+            if current.state_revision != expected_revision {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let changed = transaction.execute(
+                "UPDATE change_intake_materialization_intents
+                 SET owner_token = ?1, lease_expires_at = ?2,
+                     state_revision = state_revision + 1, updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?3 AND state_revision = ?4
+                   AND (
+                     owner_token IS NULL OR owner_token = ?1
+                     OR (
+                       lease_expires_at IS NOT NULL
+                       AND julianday(lease_expires_at) <= julianday('now')
+                     )
+                   )",
+                params![
+                    owner_token,
+                    lease_expires_at,
+                    intent_id.as_str(),
+                    expected_revision
+                ],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let claimed = find_intent(&transaction, intent_id)?.ok_or(DbError::NotFound)?;
+            transaction.commit()?;
+            Ok(claimed)
+        })
+    }
+
+    pub fn renew_intent_lease(
+        &self,
+        intent_id: &ChangeIntakeMaterializationIntentId,
+        owner_token: &str,
+        lease_expires_at: &str,
+        expected_revision: i64,
+    ) -> Result<MaterializationIntent, DbError> {
+        self.db.with_connection(|connection| {
+            let changed = connection.execute(
+                "UPDATE change_intake_materialization_intents
+                 SET lease_expires_at = ?1, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?2 AND owner_token = ?3 AND state_revision = ?4
+                   AND lease_expires_at IS NOT NULL
+                   AND julianday(lease_expires_at) > julianday('now')",
+                params![
+                    lease_expires_at,
+                    intent_id.as_str(),
+                    owner_token,
+                    expected_revision,
+                ],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            find_intent(connection, intent_id)?.ok_or(DbError::NotFound)
+        })
+    }
+
+    pub fn transition_intent(
+        &self,
+        intent_id: &ChangeIntakeMaterializationIntentId,
+        owner_token: &str,
+        expected_revision: i64,
+        expected_status: MaterializationIntentStatus,
+        next_status: MaterializationIntentStatus,
+    ) -> Result<MaterializationIntent, DbError> {
+        self.db.with_connection(|connection| {
+            let changed = connection.execute(
+                "UPDATE change_intake_materialization_intents
+                 SET status = ?1, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP,
+                     owner_token = CASE WHEN ?1 IN ('committed', 'failed') THEN NULL
+                                        ELSE owner_token END,
+                     lease_expires_at = CASE WHEN ?1 IN ('committed', 'failed') THEN NULL
+                                             ELSE lease_expires_at END
+                 WHERE id = ?2 AND owner_token = ?3 AND state_revision = ?4 AND status = ?5
+                   AND lease_expires_at IS NOT NULL
+                   AND julianday(lease_expires_at) > julianday('now')",
+                params![
+                    next_status.as_str(),
+                    intent_id.as_str(),
+                    owner_token,
+                    expected_revision,
+                    expected_status.as_str(),
+                ],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            find_intent(connection, intent_id)?.ok_or(DbError::NotFound)
+        })
+    }
+
+    pub fn insert_final_record(
+        &self,
+        record: &NewChangeIntakeRecord,
+    ) -> Result<ChangeIntakeRecord, DbError> {
+        self.db.with_connection(|connection| {
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            if let Some(existing) = find_record_by_session(&transaction, &record.session_id)? {
+                if final_record_matches(&existing, record) {
+                    transaction.commit()?;
+                    return Ok(existing);
+                }
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            transaction.execute(
+                "INSERT INTO change_intake_records
+                 (id, session_id, project_id, demand_id, acceptance_id, confirmation_id,
+                  selected_route, current_delivery_disposition, proposal_hash, context_hash,
+                  output_refs_json, presentation_locale, presentation_version,
+                  presentation_hash, presentation_acknowledgement_id, record_path, record_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                         ?15, ?16, ?17)",
+                params![
+                    record.id.as_str(),
+                    record.session_id.as_str(),
+                    record.project_id.as_str(),
+                    record.demand_id.as_str(),
+                    record.acceptance_id.as_str(),
+                    record.confirmation_id.as_str(),
+                    record.selected_route.as_str(),
+                    record
+                        .current_delivery_disposition
+                        .map(|value| value.as_str()),
+                    record.proposal_hash,
+                    record.context_hash,
+                    serde_json::to_string(&record.output_refs)?,
+                    record.presentation.locale,
+                    record.presentation.presentation_version,
+                    record.presentation.presentation_hash,
+                    record.presentation_acknowledgement_id.as_str(),
+                    record.record_path,
+                    record.record_hash,
+                ],
+            )?;
+            let stored = find_record_by_session(&transaction, &record.session_id)?
+                .ok_or(DbError::NotFound)?;
+            transaction.commit()?;
+            Ok(stored)
+        })
+    }
+}
+
+fn find_session(
+    connection: &rusqlite::Connection,
+    session_id: &ChangeIntakeSessionId,
+) -> Result<Option<ChangeIntakeSession>, DbError> {
+    connection
+        .query_row(
+            "SELECT * FROM change_intake_sessions WHERE id = ?1",
+            [session_id.as_str()],
+            map_session,
+        )
+        .optional()
+        .map_err(DbError::from)
+}
+
+fn map_session(row: &Row<'_>) -> rusqlite::Result<ChangeIntakeSession> {
+    let policy_id: String = row.get("policy_id")?;
+    let policy_version: String = row.get("policy_version")?;
+    let policy_hash: String = row.get("policy_hash")?;
+    Ok(ChangeIntakeSession {
+        id: ChangeIntakeSessionId::new(row.get::<_, String>("id")?),
+        project_id: ProjectId::new(row.get::<_, String>("project_id")?),
+        demand_id: DemandId::new(row.get::<_, String>("demand_id")?),
+        acceptance_id: AcceptanceId::new(row.get::<_, String>("acceptance_id")?),
+        run_id: RunId::new(row.get::<_, String>("run_id")?),
+        task_id: TaskId::new(row.get::<_, String>("task_id")?),
+        loop_contract_id: LoopContractId::new(row.get::<_, String>("loop_contract_id")?),
+        source_snapshot_id: SourceOfTruthSnapshotId::new(
+            row.get::<_, String>("source_snapshot_id")?,
+        ),
+        restarts_session_id: row
+            .get::<_, Option<String>>("restarts_session_id")?
+            .map(ChangeIntakeSessionId::new),
+        policy: PolicyReference {
+            policy_id: policy_id.clone(),
+            version: policy_version.clone(),
+            content_hash: policy_hash.clone(),
+        },
+        policy_acknowledgement_id: PolicyAcknowledgementId::new(
+            row.get::<_, String>("policy_acknowledgement_id")?,
+        ),
+        presentation: PolicyPresentationReference {
+            policy_id,
+            policy_version,
+            policy_hash,
+            locale: row.get("presentation_locale")?,
+            presentation_version: row.get("presentation_version")?,
+            presentation_hash: row.get("presentation_hash")?,
+        },
+        presentation_acknowledgement_id: PolicyPresentationAcknowledgementId::new(
+            row.get::<_, String>("presentation_acknowledgement_id")?,
+        ),
+        status: parse_status(row.get::<_, String>("status")?)?,
+        resume_status: row
+            .get::<_, Option<String>>("resume_status")?
+            .map(parse_status)
+            .transpose()?,
+        stage: parse_stage(row.get::<_, String>("stage")?)?,
+        context_hash: row.get("context_hash")?,
+        clarification: parse_json(row.get::<_, String>("clarification_json")?)?,
+        current_proposal_id: row
+            .get::<_, Option<String>>("current_proposal_id")?
+            .map(ChangeIntakeProposalId::new),
+        selected_route: row
+            .get::<_, Option<String>>("selected_route")?
+            .map(parse_route)
+            .transpose()?,
+        current_delivery_disposition: row
+            .get::<_, Option<String>>("current_delivery_disposition")?
+            .map(parse_disposition)
+            .transpose()?,
+        blocked_reason: row.get("blocked_reason")?,
+        state_revision: row.get("state_revision")?,
+        draft_path: row.get("draft_path")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+        completed_at: row.get("completed_at")?,
+    })
+}
+
+fn map_interaction(row: &Row<'_>) -> rusqlite::Result<ChangeIntakeInteraction> {
+    Ok(ChangeIntakeInteraction {
+        id: ChangeIntakeInteractionId::new(row.get::<_, String>("id")?),
+        session_id: ChangeIntakeSessionId::new(row.get::<_, String>("session_id")?),
+        sequence: row.get("sequence")?,
+        interaction_type: row.get("interaction_type")?,
+        body: parse_json(row.get::<_, String>("body_json")?)?,
+        made_progress: row.get::<_, i64>("made_progress")? == 1,
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn find_confirmation(
+    connection: &rusqlite::Connection,
+    session_id: &ChangeIntakeSessionId,
+) -> Result<Option<ChangeIntakeConfirmation>, DbError> {
+    connection
+        .query_row(
+            "SELECT * FROM change_intake_confirmations WHERE session_id = ?1",
+            [session_id.as_str()],
+            |row| {
+                Ok(ChangeIntakeConfirmation {
+                    id: ChangeIntakeConfirmationId::new(row.get::<_, String>("id")?),
+                    session_id: ChangeIntakeSessionId::new(row.get::<_, String>("session_id")?),
+                    proposal_id: ChangeIntakeProposalId::new(row.get::<_, String>("proposal_id")?),
+                    proposal_hash: row.get("proposal_hash")?,
+                    recommended_route: parse_route(row.get::<_, String>("recommended_route")?)?,
+                    selected_route: parse_route(row.get::<_, String>("selected_route")?)?,
+                    override_reason: row.get("override_reason")?,
+                    current_delivery_disposition: row
+                        .get::<_, Option<String>>("current_delivery_disposition")?
+                        .map(parse_disposition)
+                        .transpose()?,
+                    selected_blueprint: parse_json(
+                        row.get::<_, String>("selected_blueprint_json")?,
+                    )?,
+                    subject_hash: row.get("subject_hash")?,
+                    confirmed_at: row.get("confirmed_at")?,
+                })
+            },
+        )
+        .optional()
+        .map_err(DbError::from)
+}
+
+fn confirmation_matches(
+    existing: &ChangeIntakeConfirmation,
+    input: &NewChangeIntakeConfirmation,
+) -> bool {
+    existing.proposal_id == input.proposal_id
+        && existing.proposal_hash == input.proposal_hash
+        && existing.recommended_route == input.recommended_route
+        && existing.selected_route == input.selected_route
+        && existing.override_reason == input.override_reason
+        && existing.current_delivery_disposition == input.current_delivery_disposition
+        && existing.selected_blueprint == input.selected_blueprint
+        && existing.subject_hash == input.subject_hash
+}
+
+fn find_intent(
+    connection: &rusqlite::Connection,
+    intent_id: &ChangeIntakeMaterializationIntentId,
+) -> Result<Option<MaterializationIntent>, DbError> {
+    connection
+        .query_row(
+            "SELECT * FROM change_intake_materialization_intents WHERE id = ?1",
+            [intent_id.as_str()],
+            map_intent,
+        )
+        .optional()
+        .map_err(DbError::from)
+}
+
+fn find_intent_by_session(
+    connection: &rusqlite::Connection,
+    session_id: &ChangeIntakeSessionId,
+) -> Result<Option<MaterializationIntent>, DbError> {
+    connection
+        .query_row(
+            "SELECT * FROM change_intake_materialization_intents WHERE session_id = ?1",
+            [session_id.as_str()],
+            map_intent,
+        )
+        .optional()
+        .map_err(DbError::from)
+}
+
+fn map_intent(row: &Row<'_>) -> rusqlite::Result<MaterializationIntent> {
+    Ok(MaterializationIntent {
+        id: ChangeIntakeMaterializationIntentId::new(row.get::<_, String>("id")?),
+        session_id: ChangeIntakeSessionId::new(row.get::<_, String>("session_id")?),
+        confirmation_id: ChangeIntakeConfirmationId::new(row.get::<_, String>("confirmation_id")?),
+        subject_hash: row.get("subject_hash")?,
+        route: parse_route(row.get::<_, String>("route")?)?,
+        expected_state: parse_json(row.get::<_, String>("expected_state_json")?)?,
+        output_ids: parse_json(row.get::<_, String>("output_ids_json")?)?,
+        projection: parse_json(row.get::<_, String>("projection_json")?)?,
+        owned_paths: serde_json::from_str(&row.get::<_, String>("owned_paths_json")?)
+            .map_err(json_error)?,
+        installed_hashes: row
+            .get::<_, Option<String>>("installed_hashes_json")?
+            .map(|value| serde_json::from_str(&value).map_err(json_error))
+            .transpose()?,
+        status: parse_intent_status(row.get::<_, String>("status")?)?,
+        owner_token: row.get("owner_token")?,
+        lease_expires_at: row.get("lease_expires_at")?,
+        state_revision: row.get("state_revision")?,
+        failure_reason: row.get("failure_reason")?,
+        attempt_count: row.get("attempt_count")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn materialization_intent_matches(
+    existing: &MaterializationIntent,
+    input: &NewMaterializationIntent,
+) -> bool {
+    existing.confirmation_id == input.confirmation_id
+        && existing.subject_hash == input.subject_hash
+        && existing.route == input.route
+        && existing.expected_state == input.expected_state
+        && existing.output_ids == input.output_ids
+        && existing.projection == input.projection
+        && existing.owned_paths == input.owned_paths
+}
+
+fn find_record_by_session(
+    connection: &rusqlite::Connection,
+    session_id: &ChangeIntakeSessionId,
+) -> Result<Option<ChangeIntakeRecord>, DbError> {
+    connection
+        .query_row(
+            "SELECT r.*, a.policy_id, a.policy_version, a.policy_hash
+             FROM change_intake_records r
+             JOIN project_policy_presentation_acknowledgements a
+               ON a.id = r.presentation_acknowledgement_id
+             WHERE r.session_id = ?1",
+            [session_id.as_str()],
+            map_record,
+        )
+        .optional()
+        .map_err(DbError::from)
+}
+
+fn map_record(row: &Row<'_>) -> rusqlite::Result<ChangeIntakeRecord> {
+    let presentation = PolicyPresentationReference {
+        policy_id: row.get("policy_id")?,
+        policy_version: row.get("policy_version")?,
+        policy_hash: row.get("policy_hash")?,
+        locale: row.get("presentation_locale")?,
+        presentation_version: row.get("presentation_version")?,
+        presentation_hash: row.get("presentation_hash")?,
+    };
+    Ok(ChangeIntakeRecord {
+        id: ChangeIntakeRecordId::new(row.get::<_, String>("id")?),
+        session_id: ChangeIntakeSessionId::new(row.get::<_, String>("session_id")?),
+        project_id: ProjectId::new(row.get::<_, String>("project_id")?),
+        demand_id: DemandId::new(row.get::<_, String>("demand_id")?),
+        acceptance_id: AcceptanceId::new(row.get::<_, String>("acceptance_id")?),
+        confirmation_id: ChangeIntakeConfirmationId::new(row.get::<_, String>("confirmation_id")?),
+        selected_route: parse_route(row.get::<_, String>("selected_route")?)?,
+        current_delivery_disposition: row
+            .get::<_, Option<String>>("current_delivery_disposition")?
+            .map(parse_disposition)
+            .transpose()?,
+        proposal_hash: row.get("proposal_hash")?,
+        context_hash: row.get("context_hash")?,
+        output_refs: parse_json(row.get::<_, String>("output_refs_json")?)?,
+        presentation,
+        presentation_acknowledgement_id: PolicyPresentationAcknowledgementId::new(
+            row.get::<_, String>("presentation_acknowledgement_id")?,
+        ),
+        record_path: row.get("record_path")?,
+        record_hash: row.get("record_hash")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn final_record_matches(existing: &ChangeIntakeRecord, input: &NewChangeIntakeRecord) -> bool {
+    existing.id == input.id
+        && existing.project_id == input.project_id
+        && existing.demand_id == input.demand_id
+        && existing.acceptance_id == input.acceptance_id
+        && existing.confirmation_id == input.confirmation_id
+        && existing.selected_route == input.selected_route
+        && existing.current_delivery_disposition == input.current_delivery_disposition
+        && existing.proposal_hash == input.proposal_hash
+        && existing.context_hash == input.context_hash
+        && existing.output_refs == input.output_refs
+        && existing.presentation == input.presentation
+        && existing.presentation_acknowledgement_id == input.presentation_acknowledgement_id
+        && existing.record_path == input.record_path
+        && existing.record_hash == input.record_hash
+}
+
+fn parse_json(value: String) -> rusqlite::Result<Value> {
+    serde_json::from_str(&value).map_err(json_error)
+}
+
+fn json_error(error: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+}
+
+fn parse_status(value: String) -> rusqlite::Result<ChangeIntakeStatus> {
+    ChangeIntakeStatus::parse(&value).map_err(enum_error)
+}
+
+fn parse_stage(value: String) -> rusqlite::Result<ChangeIntakeStage> {
+    ChangeIntakeStage::parse(&value).map_err(enum_error)
+}
+
+fn parse_route(value: String) -> rusqlite::Result<ChangeRoute> {
+    ChangeRoute::parse(&value).map_err(enum_error)
+}
+
+fn parse_disposition(value: String) -> rusqlite::Result<CurrentDeliveryDisposition> {
+    CurrentDeliveryDisposition::parse(&value).map_err(enum_error)
+}
+
+fn parse_intent_status(value: String) -> rusqlite::Result<MaterializationIntentStatus> {
+    MaterializationIntentStatus::parse(&value).map_err(enum_error)
+}
+
+fn enum_error(error: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+}
+
+fn lease_is_active(
+    connection: &rusqlite::Connection,
+    lease_expires_at: &str,
+) -> Result<bool, DbError> {
+    connection
+        .query_row(
+            "SELECT COALESCE(julianday(?1) > julianday('now'), 0)",
+            [lease_expires_at],
+            |row| row.get(0),
+        )
+        .map_err(DbError::from)
+}
