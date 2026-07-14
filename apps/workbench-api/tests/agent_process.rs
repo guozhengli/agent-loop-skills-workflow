@@ -88,6 +88,36 @@ fn cancellation_requested_before_process_registration_prevents_spawn() {
 }
 
 #[test]
+fn output_limit_does_not_emit_a_truncated_partial_line_to_the_callback() {
+    let root = tempfile::tempdir().unwrap();
+    let supervisor = ProcessSupervisor::new();
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = lines.clone();
+
+    let output = supervisor
+        .run_streaming(
+            "run_output_limit",
+            "execution",
+            ProcessSpec::new("/bin/sh", root.path())
+                .with_args(["-c", "printf '{\"type\":\"ok\"}\\n'; printf '%02048d' 0"])
+                .with_max_output_bytes(64),
+            move |stream, line| {
+                if stream == ProcessStream::Stdout {
+                    captured.lock().unwrap().push(line.to_vec());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    assert!(output.output_truncated);
+    assert_eq!(
+        lines.lock().unwrap().as_slice(),
+        &[b"{\"type\":\"ok\"}".to_vec()]
+    );
+}
+
+#[test]
 fn orphan_reconciliation_terminates_a_matching_leased_process_group() {
     let root = tempfile::tempdir().unwrap();
     let leases = root.path().join("leases");

@@ -1,4 +1,6 @@
 pub mod adapter;
+pub mod change_intake_advisor;
+pub mod codex_change_intake;
 pub mod codex_cli;
 pub mod codex_reviewer;
 pub(crate) mod codex_runtime;

@@ -471,7 +471,7 @@ fn read_bounded(
             }
             truncated |= keep < read;
         }
-        if !pending_line.is_empty() {
+        if !pending_line.is_empty() && !truncated {
             on_output(stream, &pending_line).map_err(ProcessError::OutputCallback)?;
         }
         Ok((output, truncated))

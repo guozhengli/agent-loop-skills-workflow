@@ -166,6 +166,12 @@ impl ParsedEvents {
 }
 
 pub(crate) fn codex_environment() -> BTreeMap<String, String> {
+    codex_environment_with_runtime_home(None)
+}
+
+pub(crate) fn codex_environment_with_runtime_home(
+    runtime_home: Option<&Path>,
+) -> BTreeMap<String, String> {
     const ALLOWED: &[&str] = &[
         "PATH",
         "HOME",
@@ -187,6 +193,22 @@ pub(crate) fn codex_environment() -> BTreeMap<String, String> {
     for name in ALLOWED {
         if let Ok(value) = std::env::var(name) {
             environment.insert((*name).to_string(), value);
+        }
+    }
+    if let Some(runtime_home) = runtime_home {
+        let codex_home = environment.get("CODEX_HOME").cloned().or_else(|| {
+            environment.get("HOME").map(|home| {
+                Path::new(home)
+                    .join(".codex")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        });
+        let runtime_home = runtime_home.to_string_lossy().into_owned();
+        environment.insert("HOME".to_string(), runtime_home.clone());
+        environment.insert("TMPDIR".to_string(), runtime_home);
+        if let Some(codex_home) = codex_home {
+            environment.insert("CODEX_HOME".to_string(), codex_home);
         }
     }
     environment.insert("NO_COLOR".to_string(), "1".to_string());
