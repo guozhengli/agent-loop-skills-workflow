@@ -49,3 +49,16 @@ typed_id!(DiscoveryInteractionId, "discovery_interaction");
 typed_id!(ConfirmationRecordId, "confirmation");
 typed_id!(DeliveryPlanId, "delivery_plan");
 typed_id!(DiscoveryEvidenceId, "discovery_evidence");
+typed_id!(ChangeIntakeSessionId, "change_intake_session");
+typed_id!(ChangeIntakeInteractionId, "change_intake_interaction");
+typed_id!(ChangeIntakeProposalId, "change_intake_proposal");
+typed_id!(ChangeIntakeConfirmationId, "change_intake_confirmation");
+typed_id!(
+    ChangeIntakeMaterializationIntentId,
+    "change_intake_materialization_intent"
+);
+typed_id!(ChangeIntakeRecordId, "change_intake_record");
+typed_id!(
+    PolicyPresentationAcknowledgementId,
+    "policy_presentation_ack"
+);

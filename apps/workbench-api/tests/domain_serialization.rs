@@ -3,12 +3,19 @@ use workbench_api::domain::acceptance::{
     AcceptanceDecision, AcceptanceRecord, AcceptanceWriteIntentStatus, ReviewerFinding,
     ReviewerFindingSeverity,
 };
+use workbench_api::domain::change_intake::{
+    ChangeIntakeStage, ChangeIntakeStatus, ChangeRoute, CurrentDeliveryDisposition,
+    ImpactClassification, MaterializationIntentStatus,
+};
 use workbench_api::domain::decision::DecisionStatus;
 use workbench_api::domain::demand::DemandStatus;
 use workbench_api::domain::evidence::EvidenceStatus;
 use workbench_api::domain::ids::{
-    AcceptanceId, AcceptanceWriteIntentId, DemandId, FeedbackId, KnowledgeCandidateId,
-    LoopContractId, PolicyAcknowledgementId, ProjectId, RunId, SourceOfTruthSnapshotId, TaskId,
+    AcceptanceId, AcceptanceWriteIntentId, ChangeIntakeConfirmationId, ChangeIntakeInteractionId,
+    ChangeIntakeMaterializationIntentId, ChangeIntakeProposalId, ChangeIntakeRecordId,
+    ChangeIntakeSessionId, DemandId, FeedbackId, KnowledgeCandidateId, LoopContractId,
+    PolicyAcknowledgementId, PolicyPresentationAcknowledgementId, ProjectId, RunId,
+    SourceOfTruthSnapshotId, TaskId,
 };
 use workbench_api::domain::loop_contract::{
     ContractReadiness, DecisionBoundary, LoopContractStatus,
@@ -218,4 +225,182 @@ fn contract_readiness_defaults_to_no_execution_authority() {
 
     assert!(!readiness.ready_for_confirmation());
     assert!(!boundary.allows_execution);
+}
+
+macro_rules! assert_strict_enum_contract {
+    ($type:ty, [$(($variant:path, $value:literal)),+ $(,)?]) => {{
+        $(
+            assert_eq!($variant.as_str(), $value);
+            assert_eq!(<$type>::parse($value).unwrap(), $variant);
+            assert_eq!(serde_json::to_value($variant).unwrap(), json!($value));
+            assert_eq!(serde_json::from_value::<$type>(json!($value)).unwrap(), $variant);
+        )+
+        assert!(<$type>::parse("unknown").is_err());
+        assert!(serde_json::from_value::<$type>(json!("unknown")).is_err());
+    }};
+}
+
+#[test]
+fn change_intake_ids_round_trip_as_stable_strings_and_generate_nonempty_values() {
+    macro_rules! assert_id_contract {
+        ($type:ty, $value:literal) => {{
+            let id = <$type>::new($value);
+            assert_eq!(id.as_str(), $value);
+            let json = serde_json::to_value(&id).unwrap();
+            assert_eq!(json, json!($value));
+            assert_eq!(serde_json::from_value::<$type>(json).unwrap(), id);
+            assert!(!<$type>::generate().as_str().is_empty());
+        }};
+    }
+
+    assert_id_contract!(ChangeIntakeSessionId, "change_intake_session_123");
+    assert_id_contract!(ChangeIntakeInteractionId, "change_intake_interaction_123");
+    assert_id_contract!(ChangeIntakeProposalId, "change_intake_proposal_123");
+    assert_id_contract!(ChangeIntakeConfirmationId, "change_intake_confirmation_123");
+    assert_id_contract!(
+        ChangeIntakeMaterializationIntentId,
+        "change_intake_materialization_intent_123"
+    );
+    assert_id_contract!(ChangeIntakeRecordId, "change_intake_record_123");
+    assert_id_contract!(
+        PolicyPresentationAcknowledgementId,
+        "policy_presentation_ack_123"
+    );
+}
+
+#[test]
+fn change_intake_status_has_strict_string_and_serde_contract() {
+    assert_strict_enum_contract!(
+        ChangeIntakeStatus,
+        [
+            (ChangeIntakeStatus::Created, "created"),
+            (ChangeIntakeStatus::Clarifying, "clarifying"),
+            (ChangeIntakeStatus::Assessing, "assessing"),
+            (
+                ChangeIntakeStatus::AwaitingRouteConfirmation,
+                "awaiting_route_confirmation"
+            ),
+            (ChangeIntakeStatus::Materializing, "materializing"),
+            (
+                ChangeIntakeStatus::MaterializationFailed,
+                "materialization_failed"
+            ),
+            (ChangeIntakeStatus::Completed, "completed"),
+            (ChangeIntakeStatus::Blocked, "blocked"),
+            (ChangeIntakeStatus::Paused, "paused"),
+            (ChangeIntakeStatus::Cancelled, "cancelled"),
+            (ChangeIntakeStatus::PolicyViolation, "policy_violation"),
+        ]
+    );
+}
+
+#[test]
+fn change_intake_status_active_and_terminal_classification_is_exact() {
+    let cases = [
+        (ChangeIntakeStatus::Created, true, false),
+        (ChangeIntakeStatus::Clarifying, true, false),
+        (ChangeIntakeStatus::Assessing, true, false),
+        (ChangeIntakeStatus::AwaitingRouteConfirmation, true, false),
+        (ChangeIntakeStatus::Materializing, true, false),
+        (ChangeIntakeStatus::MaterializationFailed, true, false),
+        (ChangeIntakeStatus::Completed, false, true),
+        (ChangeIntakeStatus::Blocked, true, false),
+        (ChangeIntakeStatus::Paused, true, false),
+        (ChangeIntakeStatus::Cancelled, false, true),
+        (ChangeIntakeStatus::PolicyViolation, false, true),
+    ];
+
+    for (status, active, terminal) in cases {
+        assert_eq!(status.is_active(), active, "{} active", status.as_str());
+        assert_eq!(
+            status.is_terminal(),
+            terminal,
+            "{} terminal",
+            status.as_str()
+        );
+    }
+}
+
+#[test]
+fn change_intake_stage_has_strict_string_and_serde_contract() {
+    assert_strict_enum_contract!(
+        ChangeIntakeStage,
+        [
+            (ChangeIntakeStage::LoadContext, "load_context"),
+            (ChangeIntakeStage::ClarifyIntent, "clarify_intent"),
+            (ChangeIntakeStage::AssessImpact, "assess_impact"),
+            (ChangeIntakeStage::RecommendRoute, "recommend_route"),
+            (ChangeIntakeStage::UserConfirmation, "user_confirmation"),
+            (ChangeIntakeStage::Materialize, "materialize"),
+            (ChangeIntakeStage::FinalizeRecord, "finalize_record"),
+        ]
+    );
+}
+
+#[test]
+fn change_route_has_strict_string_and_serde_contract() {
+    assert_strict_enum_contract!(
+        ChangeRoute,
+        [
+            (
+                ChangeRoute::ImplementationCorrection,
+                "implementation_correction"
+            ),
+            (ChangeRoute::CurrentDemandChange, "current_demand_change"),
+            (ChangeRoute::Backlog, "backlog"),
+            (ChangeRoute::NewDemand, "new_demand"),
+        ]
+    );
+}
+
+#[test]
+fn current_delivery_disposition_has_strict_string_and_serde_contract() {
+    assert_strict_enum_contract!(
+        CurrentDeliveryDisposition,
+        [
+            (
+                CurrentDeliveryDisposition::RequiresCorrection,
+                "requires_correction"
+            ),
+            (
+                CurrentDeliveryDisposition::CloseUnaccepted,
+                "close_unaccepted"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn impact_classification_has_strict_string_and_serde_contract() {
+    assert_strict_enum_contract!(
+        ImpactClassification,
+        [
+            (ImpactClassification::Preserved, "preserved"),
+            (
+                ImpactClassification::ImplementationGap,
+                "implementation_gap"
+            ),
+            (ImpactClassification::MaterialChange, "material_change"),
+            (
+                ImpactClassification::NotApplicableWithReason,
+                "not_applicable_with_reason"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn materialization_intent_status_has_strict_string_and_serde_contract() {
+    assert_strict_enum_contract!(
+        MaterializationIntentStatus,
+        [
+            (MaterializationIntentStatus::Prepared, "prepared"),
+            (
+                MaterializationIntentStatus::FilesInstalled,
+                "files_installed"
+            ),
+            (MaterializationIntentStatus::Committed, "committed"),
+            (MaterializationIntentStatus::Failed, "failed"),
+        ]
+    );
 }
