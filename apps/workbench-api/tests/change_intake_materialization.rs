@@ -167,6 +167,58 @@ async fn materialize_rejects_an_intent_with_a_different_subject() {
 }
 
 #[tokio::test]
+async fn first_materialization_canonical_failure_persists_a_failed_intent() {
+    for mutation in [
+        FirstCanonicalMutation::ProposalHash,
+        FirstCanonicalMutation::SubjectHash,
+    ] {
+        let fixture = fixture();
+        let intake_id = confirmed_intake(&fixture).await;
+        let session_id = ChangeIntakeSessionId::new(&intake_id);
+        match mutation {
+            FirstCanonicalMutation::ProposalHash => fixture
+                .connection()
+                .execute(
+                    "UPDATE change_intake_proposals SET proposal_hash = 'tampered-first-hash'
+                     WHERE session_id = ?1",
+                    [intake_id.as_str()],
+                )
+                .unwrap(),
+            FirstCanonicalMutation::SubjectHash => fixture
+                .connection()
+                .execute(
+                    "UPDATE change_intake_confirmations SET subject_hash = 'tampered-first-subject'
+                     WHERE session_id = ?1",
+                    [intake_id.as_str()],
+                )
+                .unwrap(),
+        };
+
+        let result = ChangeIntakeMaterializer::new(fixture.database()).materialize(&session_id);
+
+        assert!(matches!(
+            result,
+            Err(ChangeIntakeMaterializerError::Integrity(_))
+                | Err(ChangeIntakeMaterializerError::Conflict)
+        ));
+        let repository = ChangeIntakeRepository::new(fixture.database());
+        let intent = repository
+            .find_materialization_intent_for_session(&session_id)
+            .unwrap()
+            .expect("canonical failure must leave an owned intent");
+        assert_eq!(intent.status, MaterializationIntentStatus::Failed);
+        assert_eq!(
+            repository
+                .find_session(&session_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            workbench_api::domain::change_intake::ChangeIntakeStatus::MaterializationFailed
+        );
+    }
+}
+
+#[tokio::test]
 async fn materialize_rejects_a_self_consistent_tampered_intent_projection() {
     let fixture = fixture();
     let intake_id = confirmed_intake(&fixture).await;
@@ -351,7 +403,7 @@ async fn materialize_does_not_commit_when_confirmation_snapshot_changes_after_au
 }
 
 #[tokio::test]
-async fn completed_recovery_does_not_seal_when_confirmation_changes_before_transaction() {
+async fn completed_recovery_seals_a_confirmation_mismatch_as_a_durable_blocker() {
     let fixture = fixture();
     let intake_id = confirmed_intake(&fixture).await;
     let session_id = ChangeIntakeSessionId::new(&intake_id);
@@ -387,7 +439,13 @@ async fn completed_recovery_does_not_seal_when_confirmation_changes_before_trans
         .find_materialization_intent(&committed.id)
         .unwrap()
         .unwrap();
-    assert_eq!(retained.status, MaterializationIntentStatus::FilesInstalled);
+    assert_eq!(retained.status, MaterializationIntentStatus::Committed);
+    let session = repository.find_session(&session_id).unwrap().unwrap();
+    assert_eq!(
+        session.status,
+        workbench_api::domain::change_intake::ChangeIntakeStatus::Completed
+    );
+    assert!(session.blocked_reason.is_some());
     assert_eq!(fixture.count("change_intake_records"), 1);
 }
 
@@ -503,6 +561,14 @@ async fn materialization_database_errors_return_a_fixed_chinese_message() {
 async fn stale_materialization_context_returns_a_fixed_chinese_integrity_message() {
     let fixture = fixture();
     let intake_id = confirmed_intake(&fixture).await;
+    let original_raw_text: String = fixture
+        .connection()
+        .query_row(
+            "SELECT raw_text FROM demands WHERE id = ?1",
+            [&fixture.demand_id],
+            |row| row.get(0),
+        )
+        .unwrap();
     fixture
         .connection()
         .execute(
@@ -530,6 +596,140 @@ async fn stale_materialization_context_returns_a_fixed_chinese_integrity_message
         .any(|character| character.is_ascii_alphabetic()));
     for diagnostic in ["stale", "workflow", "context", "database", "serialization"] {
         assert!(!error.to_ascii_lowercase().contains(diagnostic), "{error}");
+    }
+
+    let repository = ChangeIntakeRepository::new(fixture.database());
+    let session_id = ChangeIntakeSessionId::new(&intake_id);
+    let failed_intent = repository
+        .find_materialization_intent_for_session(&session_id)
+        .unwrap()
+        .expect("candidate intent must be persisted before authority validation");
+    assert_eq!(failed_intent.status, MaterializationIntentStatus::Failed);
+    let failed_session = repository.find_session(&session_id).unwrap().unwrap();
+    assert_eq!(
+        failed_session.status,
+        workbench_api::domain::change_intake::ChangeIntakeStatus::MaterializationFailed
+    );
+
+    fixture
+        .connection()
+        .execute(
+            "UPDATE demands SET raw_text = ?1 WHERE id = ?2",
+            rusqlite::params![original_raw_text, fixture.demand_id],
+        )
+        .unwrap();
+    let retried = fixture
+        .post_uri(
+            &format!("/api/change-intakes/{intake_id}/retry-materialization"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(retried.status, StatusCode::OK, "{}", retried.body);
+    let committed = repository
+        .find_materialization_intent_for_session(&session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.id, failed_intent.id);
+    assert_eq!(committed.output_ids, failed_intent.output_ids);
+    assert_eq!(committed.status, MaterializationIntentStatus::Committed);
+}
+
+#[tokio::test]
+async fn materialize_fails_owned_intent_when_db_authority_changes_after_external_audit() {
+    for mutation in [
+        AuthorityMutation::Proposal,
+        AuthorityMutation::SessionContext,
+        AuthorityMutation::Demand,
+        AuthorityMutation::Task,
+        AuthorityMutation::Evidence,
+        AuthorityMutation::Snapshot,
+    ] {
+        let fixture = fixture();
+        let intake_id = confirmed_intake(&fixture).await;
+        let session_id = ChangeIntakeSessionId::new(&intake_id);
+        ChangeIntakeMaterializer::new(fixture.database())
+            .prepare(&session_id)
+            .unwrap();
+        let hooks = Arc::new(MutateAuthorityAfterAudit {
+            database_path: fixture.database_path(),
+            mutation,
+        });
+
+        let result = ChangeIntakeMaterializer::with_hooks(fixture.database(), hooks)
+            .materialize(&session_id);
+
+        assert!(
+            matches!(
+                result,
+                Err(ChangeIntakeMaterializerError::Integrity(_))
+                    | Err(ChangeIntakeMaterializerError::Conflict)
+            ),
+            "mutation {mutation:?} unexpectedly committed: {result:?}"
+        );
+        assert_eq!(fixture.count("change_intake_records"), 0);
+        let repository = ChangeIntakeRepository::new(fixture.database());
+        let failed = repository
+            .find_materialization_intent_for_session(&session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.status, MaterializationIntentStatus::Failed);
+        assert_eq!(
+            repository
+                .find_session(&session_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            workbench_api::domain::change_intake::ChangeIntakeStatus::MaterializationFailed
+        );
+    }
+}
+
+#[tokio::test]
+async fn materialize_fails_owned_intent_when_authority_files_change_after_external_audit() {
+    for mutation in [
+        AuthorityFileMutation::AcceptanceRecord,
+        AuthorityFileMutation::MissingAcceptanceRecord,
+        AuthorityFileMutation::FrozenSourceOfTruth,
+        AuthorityFileMutation::CurrentSourceOfTruth,
+    ] {
+        let fixture = fixture();
+        let intake_id = confirmed_intake(&fixture).await;
+        let session_id = ChangeIntakeSessionId::new(&intake_id);
+        ChangeIntakeMaterializer::new(fixture.database())
+            .prepare(&session_id)
+            .unwrap();
+        let hooks = Arc::new(MutateAuthorityFileAfterAudit {
+            database_path: fixture.database_path(),
+            project_root: fixture.project_root.clone(),
+            mutation,
+        });
+
+        let result = ChangeIntakeMaterializer::with_hooks(fixture.database(), hooks)
+            .materialize(&session_id);
+
+        assert!(matches!(
+            result,
+            Err(ChangeIntakeMaterializerError::Integrity(_))
+                | Err(ChangeIntakeMaterializerError::Conflict)
+        ));
+        assert_eq!(fixture.count("change_intake_records"), 0);
+        let repository = ChangeIntakeRepository::new(fixture.database());
+        assert_eq!(
+            repository
+                .find_materialization_intent_for_session(&session_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            MaterializationIntentStatus::Failed
+        );
+        assert_eq!(
+            repository
+                .find_session(&session_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            workbench_api::domain::change_intake::ChangeIntakeStatus::MaterializationFailed
+        );
     }
 }
 
@@ -633,6 +833,150 @@ impl ChangeIntakeMaterializationHooks for MutateConfirmationAfterAudit {
 
 struct MutateConfirmationBeforeSeal {
     database_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AuthorityMutation {
+    Proposal,
+    SessionContext,
+    Demand,
+    Task,
+    Evidence,
+    Snapshot,
+}
+
+struct MutateAuthorityAfterAudit {
+    database_path: PathBuf,
+    mutation: AuthorityMutation,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FirstCanonicalMutation {
+    ProposalHash,
+    SubjectHash,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AuthorityFileMutation {
+    AcceptanceRecord,
+    MissingAcceptanceRecord,
+    FrozenSourceOfTruth,
+    CurrentSourceOfTruth,
+}
+
+struct MutateAuthorityFileAfterAudit {
+    database_path: PathBuf,
+    project_root: PathBuf,
+    mutation: AuthorityFileMutation,
+}
+
+impl ChangeIntakeMaterializationHooks for MutateAuthorityFileAfterAudit {
+    fn after_projection_audit(
+        &self,
+        intent: &workbench_api::domain::change_intake::MaterializationIntent,
+    ) {
+        let connection = rusqlite::Connection::open(&self.database_path).unwrap();
+        let path: String = match self.mutation {
+            AuthorityFileMutation::AcceptanceRecord
+            | AuthorityFileMutation::MissingAcceptanceRecord => connection
+                .query_row(
+                    "SELECT a.record_path FROM acceptance_records a
+                     JOIN change_intake_sessions s ON s.acceptance_id = a.id WHERE s.id = ?1",
+                    [intent.session_id.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap(),
+            AuthorityFileMutation::FrozenSourceOfTruth => connection
+                .query_row(
+                    "SELECT snap.project_sot_path FROM source_of_truth_snapshots snap
+                     JOIN change_intake_sessions s ON s.source_snapshot_id = snap.id
+                     WHERE s.id = ?1",
+                    [intent.session_id.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap(),
+            AuthorityFileMutation::CurrentSourceOfTruth => {
+                ".ai-dev/source-of-truth/PROJECT_SOURCE_OF_TRUTH.md".to_string()
+            }
+        };
+        let path = PathBuf::from(path);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            self.project_root.join(path)
+        };
+        match self.mutation {
+            AuthorityFileMutation::MissingAcceptanceRecord => fs::remove_file(path).unwrap(),
+            _ => fs::write(path, b"tampered authority file after audit").unwrap(),
+        }
+    }
+}
+
+impl ChangeIntakeMaterializationHooks for MutateAuthorityAfterAudit {
+    fn after_projection_audit(
+        &self,
+        intent: &workbench_api::domain::change_intake::MaterializationIntent,
+    ) {
+        let connection = rusqlite::Connection::open(&self.database_path).unwrap();
+        match self.mutation {
+            AuthorityMutation::Proposal => {
+                connection
+                    .execute(
+                        "UPDATE change_intake_proposals SET summary = '并发篡改提案'
+                         WHERE session_id = ?1",
+                        [intent.session_id.as_str()],
+                    )
+                    .unwrap();
+            }
+            AuthorityMutation::SessionContext => {
+                connection
+                    .execute(
+                        "UPDATE change_intake_sessions SET context_hash = '并发篡改上下文'
+                         WHERE id = ?1",
+                        [intent.session_id.as_str()],
+                    )
+                    .unwrap();
+            }
+            AuthorityMutation::Demand => {
+                connection
+                    .execute(
+                        "UPDATE demands SET raw_text = '并发篡改旧需求'
+                         WHERE id = (SELECT demand_id FROM change_intake_sessions WHERE id = ?1)",
+                        [intent.session_id.as_str()],
+                    )
+                    .unwrap();
+            }
+            AuthorityMutation::Task => {
+                connection
+                    .execute(
+                        "UPDATE internal_tasks SET status = 'ready'
+                         WHERE id = (SELECT task_id FROM change_intake_sessions WHERE id = ?1)",
+                        [intent.session_id.as_str()],
+                    )
+                    .unwrap();
+            }
+            AuthorityMutation::Evidence => {
+                connection
+                    .execute(
+                        "UPDATE evidence_items SET summary = '并发篡改证据摘要'
+                         WHERE run_id = (SELECT run_id FROM change_intake_sessions WHERE id = ?1)",
+                        [intent.session_id.as_str()],
+                    )
+                    .unwrap();
+            }
+            AuthorityMutation::Snapshot => {
+                connection
+                    .execute(
+                        "UPDATE source_of_truth_snapshots SET content_hash = '并发篡改快照hash'
+                         WHERE id = (
+                           SELECT source_snapshot_id FROM change_intake_sessions WHERE id = ?1
+                         )",
+                        [intent.session_id.as_str()],
+                    )
+                    .unwrap();
+            }
+        }
+    }
 }
 
 impl ChangeIntakeMaterializationHooks for MutateConfirmationBeforeSeal {

@@ -11,7 +11,11 @@ use crate::ai_dev_fs::change_intake::{
     install_record_noclobber, render_record, ChangeIntakeRecordProjection,
 };
 use crate::ai_dev_fs::file_transaction::{read, remove};
-use crate::db::repositories::ChangeIntakeRepository;
+use crate::change_intake_authority::{authority_digest, committed_authority_digest};
+use crate::db::repositories::{
+    ChangeIntakeRepository, CompletedMaterializationReconciliation,
+    MalformedMaterializationReconciliation, MaterializationRecoveryCandidate,
+};
 use crate::db::{Database, DbError};
 use crate::domain::change_intake::{
     ChangeIntakeConfirmation, ChangeIntakeProposal, ChangeIntakeRecord, ChangeIntakeSession,
@@ -65,6 +69,7 @@ pub enum ChangeIntakeMaterializerError {
 struct PersistedExpectedState {
     record: PersistedRecord,
     output_refs: Value,
+    authority_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -157,11 +162,9 @@ impl ChangeIntakeMaterializer {
         let proposal = repository
             .find_current_proposal(session_id)?
             .ok_or(ChangeIntakeMaterializerError::Conflict)?;
-        self.validate_current_context(session_id)?;
-        let authoritative = authoritative_intent(&session, &proposal, &confirmation)?;
+        let candidate = candidate_intent(&session, &proposal, &confirmation, String::new())?;
 
         if let Some(existing) = repository.find_materialization_intent_for_session(session_id)? {
-            validate_intent_against_authoritative(&existing, &authoritative)?;
             return Ok(existing);
         }
         if session.status != ChangeIntakeStatus::Materializing
@@ -170,19 +173,40 @@ impl ChangeIntakeMaterializer {
             return Err(ChangeIntakeMaterializerError::Conflict);
         }
 
-        Ok(
-            repository.create_materialization_intent(&NewMaterializationIntent {
-                id: authoritative.id,
-                session_id: session.id,
-                confirmation_id: authoritative.confirmation_id,
-                subject_hash: authoritative.subject_hash,
-                route: authoritative.route,
-                expected_state: authoritative.expected_state,
-                output_ids: authoritative.output_ids,
-                projection: authoritative.projection,
-                owned_paths: authoritative.owned_paths,
-            })?,
-        )
+        let intent = repository.create_materialization_intent(&NewMaterializationIntent {
+            id: candidate.id,
+            session_id: session.id.clone(),
+            confirmation_id: candidate.confirmation_id,
+            subject_hash: candidate.subject_hash,
+            route: candidate.route,
+            expected_state: candidate.expected_state,
+            output_ids: candidate.output_ids,
+            projection: candidate.projection,
+            owned_paths: candidate.owned_paths,
+        })?;
+        let authority_hash = match authority_digest(&self.db, session_id) {
+            Ok(authority_hash) => authority_hash,
+            Err(DbError::ChangeIntakeConflict) => {
+                return self.fail_initial_integrity(
+                    &repository,
+                    &intent,
+                    "当前变更上下文权威校验失败",
+                )
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Err(error) = validate_canonical_authority(&session, &proposal, &confirmation) {
+            return self.fail_initial_validation(&repository, &intent, error);
+        }
+        if let Err(error) = self.validate_current_context(session_id) {
+            return self.fail_initial_validation(&repository, &intent, error);
+        }
+        let intent = repository.set_prepared_materialization_authority_hash(
+            &intent.id,
+            intent.state_revision,
+            &authority_hash,
+        )?;
+        Ok(intent)
     }
 
     pub fn materialize(
@@ -221,7 +245,7 @@ impl ChangeIntakeMaterializer {
         {
             return Err(ChangeIntakeMaterializerError::RetryNotAllowed);
         }
-        self.validate_persisted_intent(&session, &intent)?;
+        let authoritative = self.validate_persisted_intent(&session, &intent)?;
         let owner = owner_token();
         self.hooks.before_lease_claim(&intent);
         let claimed = match repository.claim_intent_lease(
@@ -240,8 +264,14 @@ impl ChangeIntakeMaterializer {
             Err(error) => return Err(error.into()),
         };
         self.hooks.after_lease_claimed(&claimed);
-        let prepared =
-            repository.retry_failed_materialization(&claimed.id, &owner, claimed.state_revision)?;
+        let refreshed: PersistedExpectedState =
+            serde_json::from_value(authoritative.expected_state.clone())?;
+        let prepared = repository.retry_failed_materialization(
+            &claimed.id,
+            &owner,
+            claimed.state_revision,
+            &refreshed.authority_hash,
+        )?;
         self.execute_owned(prepared, &owner)
     }
 
@@ -250,7 +280,11 @@ impl ChangeIntakeMaterializer {
     ) -> Result<ChangeIntakeRecoveryReport, ChangeIntakeMaterializerError> {
         let repository = ChangeIntakeRepository::new(self.db.clone());
         let mut report = ChangeIntakeRecoveryReport::default();
-        for intent in repository.list_committed_materialization_intents()? {
+        for candidate in repository.list_committed_materialization_intents()? {
+            let MaterializationRecoveryCandidate::Valid(intent) = candidate else {
+                self.reconcile_malformed_candidate(&repository, candidate, &mut report)?;
+                continue;
+            };
             match self.validate_committed(&intent) {
                 Ok(_) => {}
                 Err(
@@ -264,8 +298,12 @@ impl ChangeIntakeMaterializer {
                 Err(error) => return Err(error),
             }
         }
-        for intent in repository.list_recoverable_materialization_intents()? {
-            match self.claim_and_execute(intent) {
+        for candidate in repository.list_recoverable_materialization_intents()? {
+            let MaterializationRecoveryCandidate::Valid(intent) = candidate else {
+                self.reconcile_malformed_candidate(&repository, candidate, &mut report)?;
+                continue;
+            };
+            match self.claim_and_execute(*intent) {
                 Ok(MaterializationOutcome::Completed) => report.committed += 1,
                 Ok(MaterializationOutcome::InProgress) => report.in_progress += 1,
                 Err(ChangeIntakeMaterializerError::Integrity(_)) => {
@@ -280,6 +318,38 @@ impl ChangeIntakeMaterializer {
             }
         }
         Ok(report)
+    }
+
+    fn reconcile_malformed_candidate(
+        &self,
+        repository: &ChangeIntakeRepository,
+        candidate: MaterializationRecoveryCandidate,
+        report: &mut ChangeIntakeRecoveryReport,
+    ) -> Result<(), ChangeIntakeMaterializerError> {
+        let MaterializationRecoveryCandidate::Malformed {
+            id,
+            session_id,
+            status,
+            state_revision,
+        } = candidate
+        else {
+            return Ok(());
+        };
+        match repository.reconcile_malformed_materialization_intent(
+            &id,
+            &session_id,
+            status,
+            state_revision,
+            "变更物化恢复数据损坏，执行已阻断",
+        )? {
+            MalformedMaterializationReconciliation::InProgress => report.in_progress += 1,
+            MalformedMaterializationReconciliation::Failed
+            | MalformedMaterializationReconciliation::Blocked => {
+                report.failed += 1;
+                report.integrity_issues += 1;
+            }
+        }
+        Ok(())
     }
 
     fn claim_and_execute(
@@ -317,7 +387,6 @@ impl ChangeIntakeMaterializer {
         let session = repository
             .find_session(&intent.session_id)?
             .ok_or(ChangeIntakeMaterializerError::NotFound)?;
-        let authoritative = self.validate_persisted_intent(&session, &intent)?;
         let project_root = self.project_root(&intent.session_id)?;
         let projection = match persisted_projection(&intent).and_then(|projection| {
             validate_owned_paths(&intent, &projection)?;
@@ -338,15 +407,24 @@ impl ChangeIntakeMaterializer {
         self.cleanup_owned_temps(&repository, &project_root, &projection, &mut intent, owner)?;
 
         if session.status == ChangeIntakeStatus::Completed {
-            return self.reconcile_completed_rows(
-                &repository,
-                &project_root,
-                &projection,
-                intent,
-                owner,
-                &authoritative,
-            );
+            return self.reconcile_completed_rows(&repository, &project_root, intent, owner);
         }
+
+        let authoritative = match self.validate_persisted_intent(&session, &intent) {
+            Ok(authoritative) => authoritative,
+            Err(error @ ChangeIntakeMaterializerError::Conflict)
+            | Err(error @ ChangeIntakeMaterializerError::Integrity(_)) => {
+                let reason = error.to_string();
+                repository.fail_materialization(
+                    &intent.id,
+                    owner,
+                    intent.state_revision,
+                    &reason,
+                )?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
 
         if intent.status == MaterializationIntentStatus::Prepared {
             intent = repository.renew_intent_lease(
@@ -392,20 +470,34 @@ impl ChangeIntakeMaterializer {
             return Err(ChangeIntakeMaterializerError::Integrity(reason));
         }
         self.hooks.after_projection_audit(&intent);
-        let observed = observe_projection(&project_root, &projection)
-            .map_err(ChangeIntakeMaterializerError::Integrity)?;
         let expected_confirmation = authoritative.confirmation;
         let record = authoritative.record;
-        repository
-            .commit_materialization(
-                &intent.id,
-                owner,
-                intent.state_revision,
-                &expected_confirmation,
-                &record,
-                &observed,
-            )
-            .map_err(map_materialization_db_error)?;
+        let commit = repository.commit_materialization(
+            &intent.id,
+            owner,
+            intent.state_revision,
+            &expected_confirmation,
+            &record,
+            |stored_intent| validate_files_in_transaction(&project_root, stored_intent),
+        );
+        if let Err(error) = commit {
+            if matches!(error, DbError::ChangeIntakeConflict) {
+                let reason = "事务内权威或文件完整性校验失败";
+                return match repository.fail_materialization(
+                    &intent.id,
+                    owner,
+                    intent.state_revision,
+                    reason,
+                ) {
+                    Ok(_) => Err(ChangeIntakeMaterializerError::Integrity(reason.to_string())),
+                    Err(DbError::ChangeIntakeConflict) => {
+                        Err(ChangeIntakeMaterializerError::Conflict)
+                    }
+                    Err(error) => Err(error.into()),
+                };
+            }
+            return Err(map_materialization_db_error(error));
+        }
         Ok(MaterializationOutcome::Completed)
     }
 
@@ -417,13 +509,23 @@ impl ChangeIntakeMaterializer {
         let session = repository
             .find_session(&intent.session_id)?
             .ok_or(ChangeIntakeMaterializerError::NotFound)?;
-        self.validate_persisted_intent(&session, intent)?;
+        let proposal = repository
+            .find_current_proposal(&session.id)?
+            .ok_or(ChangeIntakeMaterializerError::Conflict)?;
+        let confirmation = repository
+            .find_confirmation_for_session(&session.id)?
+            .ok_or(ChangeIntakeMaterializerError::Conflict)?;
+        validate_canonical_authority(&session, &proposal, &confirmation)?;
+        let authority_hash = committed_authority_digest(&self.db, &session.id)
+            .map_err(map_materialization_db_error)?;
+        let authoritative = candidate_intent(&session, &proposal, &confirmation, authority_hash)?;
+        validate_intent_against_authoritative(intent, &authoritative, false)?;
         let project_root = self.project_root(&intent.session_id)?;
         let projection = persisted_projection(intent)?;
         validate_owned_paths(intent, &projection)?;
         audit_projection(&project_root, &projection)
             .map_err(ChangeIntakeMaterializerError::Integrity)?;
-        let expected = self.validate_persisted_intent(&session, intent)?.record;
+        let expected = authoritative.record;
         let stored = ChangeIntakeRepository::new(self.db.clone())
             .find_record_for_session(&intent.session_id)?
             .ok_or(ChangeIntakeMaterializerError::Integrity(
@@ -465,33 +567,31 @@ impl ChangeIntakeMaterializer {
         &self,
         repository: &ChangeIntakeRepository,
         project_root: &Path,
-        projection: &PersistedProjection,
         intent: MaterializationIntent,
         owner: &str,
-        authoritative: &AuthoritativeIntent,
     ) -> Result<MaterializationOutcome, ChangeIntakeMaterializerError> {
-        let stored = repository.find_record_for_session(&intent.session_id)?;
-        let consistent = stored
-            .as_ref()
-            .is_some_and(|record| record_matches(record, &authoritative.record))
-            && intent.installed_hashes.as_ref() == Some(&projection_hashes(projection))
-            && audit_projection(project_root, projection).is_ok();
+        let expected_record = record_from_intent(&intent)?;
         self.hooks.before_completed_seal(&intent);
-        let sealed = repository
-            .seal_completed_materialization_intent(
+        match repository
+            .reconcile_completed_materialization(
                 &intent.id,
                 owner,
                 intent.state_revision,
-                &authoritative.confirmation,
+                &expected_record,
+                |stored_intent| validate_files_in_transaction(project_root, stored_intent),
+                "已提交的变更受理记录完整性校验失败，执行已阻断",
             )
-            .map_err(map_materialization_db_error)?;
-        if consistent {
-            return Ok(MaterializationOutcome::Completed);
+            .map_err(map_materialization_db_error)?
+        {
+            CompletedMaterializationReconciliation::Committed => {
+                Ok(MaterializationOutcome::Completed)
+            }
+            CompletedMaterializationReconciliation::Blocked => {
+                Err(ChangeIntakeMaterializerError::Integrity(
+                    "已提交的变更受理记录完整性校验失败".to_string(),
+                ))
+            }
         }
-        self.block_committed_integrity(repository, &sealed)?;
-        Err(ChangeIntakeMaterializerError::Integrity(
-            "已提交的变更受理记录完整性校验失败".to_string(),
-        ))
     }
 
     fn block_committed_integrity(
@@ -557,6 +657,49 @@ impl ChangeIntakeMaterializer {
             })
     }
 
+    fn fail_prepared_intent(
+        &self,
+        repository: &ChangeIntakeRepository,
+        intent: &MaterializationIntent,
+        reason: &str,
+    ) -> Result<(), ChangeIntakeMaterializerError> {
+        let owner = owner_token();
+        let claimed = repository.claim_intent_lease(
+            &intent.id,
+            &owner,
+            &self.lease_expiry()?,
+            intent.state_revision,
+        )?;
+        repository.fail_materialization(&claimed.id, &owner, claimed.state_revision, reason)?;
+        Ok(())
+    }
+
+    fn fail_initial_integrity(
+        &self,
+        repository: &ChangeIntakeRepository,
+        intent: &MaterializationIntent,
+        reason: &str,
+    ) -> Result<MaterializationIntent, ChangeIntakeMaterializerError> {
+        self.fail_prepared_intent(repository, intent, reason)?;
+        Err(ChangeIntakeMaterializerError::Integrity(reason.to_string()))
+    }
+
+    fn fail_initial_validation(
+        &self,
+        repository: &ChangeIntakeRepository,
+        intent: &MaterializationIntent,
+        error: ChangeIntakeMaterializerError,
+    ) -> Result<MaterializationIntent, ChangeIntakeMaterializerError> {
+        match error {
+            ChangeIntakeMaterializerError::Conflict
+            | ChangeIntakeMaterializerError::Integrity(_) => {
+                self.fail_prepared_intent(repository, intent, &error.to_string())?;
+                Err(error)
+            }
+            other => Err(other),
+        }
+    }
+
     fn validate_persisted_intent(
         &self,
         session: &ChangeIntakeSession,
@@ -570,8 +713,14 @@ impl ChangeIntakeMaterializer {
         let confirmation = repository
             .find_confirmation_for_session(&session.id)?
             .ok_or(ChangeIntakeMaterializerError::Conflict)?;
-        let authoritative = authoritative_intent(session, &proposal, &confirmation)?;
-        validate_intent_against_authoritative(intent, &authoritative)?;
+        let authority_hash = authority_digest(&self.db, &session.id)?;
+        validate_canonical_authority(session, &proposal, &confirmation)?;
+        let authoritative = candidate_intent(session, &proposal, &confirmation, authority_hash)?;
+        validate_intent_against_authoritative(
+            intent,
+            &authoritative,
+            intent.status == MaterializationIntentStatus::Failed,
+        )?;
         Ok(authoritative)
     }
 
@@ -665,42 +814,21 @@ impl ChangeIntakeMaterializer {
     }
 }
 
-fn authoritative_intent(
+fn candidate_intent(
     session: &ChangeIntakeSession,
     proposal: &ChangeIntakeProposal,
     confirmation: &ChangeIntakeConfirmation,
+    authority_hash: String,
 ) -> Result<AuthoritativeIntent, ChangeIntakeMaterializerError> {
-    let proposal_hash = canonical_proposal_hash(proposal)?;
-    let (selected_blueprint, subject_hash) = canonical_confirmation_subject_hash(
-        session,
-        proposal,
-        confirmation.selected_route,
-        confirmation.override_reason.as_deref(),
-        confirmation.current_delivery_disposition,
-    )
-    .map_err(|error| ChangeIntakeMaterializerError::Integrity(error.to_string()))?;
-    if proposal.id != confirmation.proposal_id
-        || proposal.session_id != session.id
-        || proposal.context_hash != session.context_hash
-        || proposal.proposal_hash != proposal_hash
-        || confirmation.session_id != session.id
-        || confirmation.proposal_hash != proposal_hash
-        || confirmation.recommended_route != proposal.recommended_route
-        || confirmation.selected_blueprint != selected_blueprint
-        || confirmation.subject_hash != subject_hash
-        || session.current_proposal_id.as_ref() != Some(&proposal.id)
-        || session.selected_route != Some(confirmation.selected_route)
-        || session.current_delivery_disposition != confirmation.current_delivery_disposition
-    {
-        return Err(ChangeIntakeMaterializerError::Conflict);
-    }
+    let proposal_hash = proposal.proposal_hash.clone();
+    let subject_hash = confirmation.subject_hash.clone();
     let record_id = ChangeIntakeRecordId::new(stable_id(
         "change_intake_record",
-        &[confirmation.id.as_str(), &subject_hash],
+        &[confirmation.id.as_str()],
     ));
     let intent_id = ChangeIntakeMaterializationIntentId::new(stable_id(
         "change_intake_materialization_intent",
-        &[confirmation.id.as_str(), &subject_hash],
+        &[confirmation.id.as_str()],
     ));
     let output_ids = json!({"record_id": record_id.as_str()});
     let record_path = format!(
@@ -751,6 +879,7 @@ fn authoritative_intent(
             record_hash: record_hash.clone(),
         },
         output_refs: output_ids.clone(),
+        authority_hash,
     };
     let record = NewChangeIntakeRecord {
         id: record_id,
@@ -789,15 +918,92 @@ fn authoritative_intent(
     })
 }
 
+fn validate_canonical_authority(
+    session: &ChangeIntakeSession,
+    proposal: &ChangeIntakeProposal,
+    confirmation: &ChangeIntakeConfirmation,
+) -> Result<(), ChangeIntakeMaterializerError> {
+    let proposal_hash = canonical_proposal_hash(proposal)?;
+    let (selected_blueprint, subject_hash) = canonical_confirmation_subject_hash(
+        session,
+        proposal,
+        confirmation.selected_route,
+        confirmation.override_reason.as_deref(),
+        confirmation.current_delivery_disposition,
+    )
+    .map_err(|error| ChangeIntakeMaterializerError::Integrity(error.to_string()))?;
+    if proposal.id != confirmation.proposal_id
+        || proposal.session_id != session.id
+        || proposal.context_hash != session.context_hash
+        || proposal.proposal_hash != proposal_hash
+        || confirmation.session_id != session.id
+        || confirmation.proposal_hash != proposal_hash
+        || confirmation.recommended_route != proposal.recommended_route
+        || confirmation.selected_blueprint != selected_blueprint
+        || confirmation.subject_hash != subject_hash
+        || session.current_proposal_id.as_ref() != Some(&proposal.id)
+        || session.selected_route != Some(confirmation.selected_route)
+        || session.current_delivery_disposition != confirmation.current_delivery_disposition
+    {
+        return Err(ChangeIntakeMaterializerError::Conflict);
+    }
+    Ok(())
+}
+
+fn record_from_intent(
+    intent: &MaterializationIntent,
+) -> Result<NewChangeIntakeRecord, ChangeIntakeMaterializerError> {
+    let expected = persisted_expected(intent)?;
+    Ok(NewChangeIntakeRecord {
+        id: ChangeIntakeRecordId::new(expected.record.id),
+        session_id: ChangeIntakeSessionId::new(expected.record.session_id),
+        project_id: crate::domain::ids::ProjectId::new(expected.record.project_id),
+        demand_id: crate::domain::ids::DemandId::new(expected.record.demand_id),
+        acceptance_id: crate::domain::ids::AcceptanceId::new(expected.record.acceptance_id),
+        confirmation_id: ChangeIntakeConfirmationId::new(expected.record.confirmation_id),
+        selected_route: crate::domain::change_intake::ChangeRoute::parse(
+            &expected.record.selected_route,
+        )
+        .map_err(|error| ChangeIntakeMaterializerError::Integrity(error.to_string()))?,
+        current_delivery_disposition: expected
+            .record
+            .current_delivery_disposition
+            .as_deref()
+            .map(crate::domain::change_intake::CurrentDeliveryDisposition::parse)
+            .transpose()
+            .map_err(|error| ChangeIntakeMaterializerError::Integrity(error.to_string()))?,
+        proposal_hash: expected.record.proposal_hash,
+        context_hash: expected.record.context_hash,
+        output_refs: expected.output_refs,
+        presentation: expected.record.presentation,
+        presentation_acknowledgement_id:
+            crate::domain::ids::PolicyPresentationAcknowledgementId::new(
+                expected.record.presentation_acknowledgement_id,
+            ),
+        record_path: expected.record.record_path,
+        record_hash: expected.record.record_hash,
+    })
+}
+
 fn validate_intent_against_authoritative(
     intent: &MaterializationIntent,
     authoritative: &AuthoritativeIntent,
+    allow_failed_authority_refresh: bool,
 ) -> Result<(), ChangeIntakeMaterializerError> {
+    let expected_matches = if allow_failed_authority_refresh {
+        let mut existing = persisted_expected(intent)?;
+        let current: PersistedExpectedState =
+            serde_json::from_value(authoritative.expected_state.clone())?;
+        existing.authority_hash = current.authority_hash.clone();
+        existing == current
+    } else {
+        intent.expected_state == authoritative.expected_state
+    };
     if intent.id != authoritative.id
         || intent.confirmation_id != authoritative.confirmation_id
         || intent.subject_hash != authoritative.subject_hash
         || intent.route != authoritative.route
-        || intent.expected_state != authoritative.expected_state
+        || !expected_matches
         || intent.output_ids != authoritative.output_ids
         || intent.projection != authoritative.projection
         || intent.owned_paths != authoritative.owned_paths
@@ -910,22 +1116,24 @@ fn audit_projection(project_root: &Path, projection: &PersistedProjection) -> Re
     Ok(())
 }
 
-fn observe_projection(
+fn validate_files_in_transaction(
     project_root: &Path,
-    projection: &PersistedProjection,
-) -> Result<Value, String> {
-    let mut observed = serde_json::Map::new();
-    for file in &projection.files {
-        let destination = project_root.join(&file.path);
-        let actual = read(project_root, &destination).map_err(|error| error.to_string())?;
-        let bytes = String::from_utf8(actual.clone())
-            .map_err(|_| format!("文件不是 UTF-8: {}", file.path))?;
-        observed.insert(
-            file.path.clone(),
-            json!({"bytes": bytes, "sha256": sha256(&actual)}),
-        );
+    intent: &MaterializationIntent,
+) -> Result<(), DbError> {
+    let projection: PersistedProjection = serde_json::from_value(intent.projection.clone())?;
+    let expected_hashes = projection_hashes(&projection);
+    if intent.status == MaterializationIntentStatus::FilesInstalled
+        && intent.installed_hashes.as_ref() != Some(&expected_hashes)
+    {
+        return Err(DbError::ChangeIntakeConflict);
     }
-    Ok(Value::Object(observed))
+    for file in projection.files {
+        let actual = read(project_root, &project_root.join(&file.path))?;
+        if actual != file.bytes.as_bytes() || sha256(&actual) != file.sha256 {
+            return Err(DbError::ChangeIntakeConflict);
+        }
+    }
+    Ok(())
 }
 
 fn record_matches(existing: &ChangeIntakeRecord, expected: &NewChangeIntakeRecord) -> bool {

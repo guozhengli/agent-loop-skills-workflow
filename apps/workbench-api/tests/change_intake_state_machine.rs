@@ -546,7 +546,7 @@ async fn context_drift_during_advisor_call_blocks_without_persisting_a_proposal(
 }
 
 #[tokio::test]
-async fn materialization_failed_session_can_be_cancelled() {
+async fn materialization_failed_session_rejects_cancel_and_requires_retry() {
     let fixture = fixture_with_output(valid_implementation_output());
     let (_, intake_id) = start_intake(&fixture).await;
     fixture
@@ -569,8 +569,15 @@ async fn materialization_failed_session_can_be_cancelled() {
         )
         .await;
 
-    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
-    assert_eq!(response.body["session"]["status"], "cancelled");
+    assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.body);
+    assert_eq!(response.body["code"], "change_intake_materializing_locked");
+    assert_eq!(
+        fixture
+            .get_uri(&format!("/api/change-intakes/{intake_id}"))
+            .await
+            .body["session"]["status"],
+        "materialization_failed"
+    );
 }
 
 #[tokio::test]

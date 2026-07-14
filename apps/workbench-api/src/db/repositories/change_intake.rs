@@ -1,6 +1,9 @@
 use rusqlite::{params, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde_json::Value;
 
+use crate::change_intake_authority::{
+    authority_digest_in_transaction, committed_authority_digest_in_transaction,
+};
 use crate::db::{Database, DbError};
 use crate::domain::change_intake::{
     ChangeIntakeConfirmation, ChangeIntakeInteraction, ChangeIntakeProposal, ChangeIntakeRecord,
@@ -16,6 +19,30 @@ use crate::domain::ids::{
     PolicyPresentationAcknowledgementId, ProjectId, RunId, SourceOfTruthSnapshotId, TaskId,
 };
 use crate::domain::policy::{PolicyPresentationReference, PolicyReference};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletedMaterializationReconciliation {
+    Committed,
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MaterializationRecoveryCandidate {
+    Valid(Box<MaterializationIntent>),
+    Malformed {
+        id: ChangeIntakeMaterializationIntentId,
+        session_id: ChangeIntakeSessionId,
+        status: MaterializationIntentStatus,
+        state_revision: i64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MalformedMaterializationReconciliation {
+    InProgress,
+    Failed,
+    Blocked,
+}
 
 #[derive(Clone)]
 pub struct ChangeIntakeRepository {
@@ -88,7 +115,7 @@ impl ChangeIntakeRepository {
                        'materializing', 'materialization_failed', 'blocked', 'paused'
                      )",
                     [demand_id.as_str()],
-                    map_session,
+                    map_change_intake_session,
                 )
                 .optional()
                 .map_err(DbError::from)
@@ -107,7 +134,7 @@ impl ChangeIntakeRepository {
                      ORDER BY created_at DESC, rowid DESC
                      LIMIT 1",
                     [acceptance_id.as_str()],
-                    map_session,
+                    map_change_intake_session,
                 )
                 .optional()
                 .map_err(DbError::from)
@@ -362,8 +389,7 @@ impl ChangeIntakeRepository {
                      state_revision = state_revision + 1, updated_at = CURRENT_TIMESTAMP
                  WHERE id = ?1 AND state_revision = ?2
                    AND status IN ('created', 'clarifying', 'assessing',
-                                  'awaiting_route_confirmation', 'materialization_failed',
-                                  'blocked', 'paused')",
+                                  'awaiting_route_confirmation', 'blocked', 'paused')",
                 params![session_id.as_str(), expected_revision],
             )?;
             if changed != 1 {
@@ -602,28 +628,110 @@ impl ChangeIntakeRepository {
 
     pub fn list_recoverable_materialization_intents(
         &self,
-    ) -> Result<Vec<MaterializationIntent>, DbError> {
+    ) -> Result<Vec<MaterializationRecoveryCandidate>, DbError> {
         self.db.with_connection(|connection| {
             let mut statement = connection.prepare(
                 "SELECT * FROM change_intake_materialization_intents
                  WHERE status IN ('prepared', 'files_installed')
                  ORDER BY created_at, id",
             )?;
-            let rows = statement.query_map([], map_intent)?;
+            let rows = statement.query_map([], map_recovery_candidate)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
         })
     }
 
     pub fn list_committed_materialization_intents(
         &self,
-    ) -> Result<Vec<MaterializationIntent>, DbError> {
+    ) -> Result<Vec<MaterializationRecoveryCandidate>, DbError> {
         self.db.with_connection(|connection| {
             let mut statement = connection.prepare(
                 "SELECT * FROM change_intake_materialization_intents
                  WHERE status = 'committed' ORDER BY created_at, id",
             )?;
-            let rows = statement.query_map([], map_intent)?;
+            let rows = statement.query_map([], map_recovery_candidate)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+        })
+    }
+
+    pub fn reconcile_malformed_materialization_intent(
+        &self,
+        intent_id: &ChangeIntakeMaterializationIntentId,
+        session_id: &ChangeIntakeSessionId,
+        expected_status: MaterializationIntentStatus,
+        expected_revision: i64,
+        reason: &str,
+    ) -> Result<MalformedMaterializationReconciliation, DbError> {
+        self.db.with_connection(|connection| {
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            let (status, revision, owner_token, lease_expires_at): (
+                String,
+                i64,
+                Option<String>,
+                Option<String>,
+            ) = transaction.query_row(
+                "SELECT status, state_revision, owner_token, lease_expires_at
+                 FROM change_intake_materialization_intents
+                 WHERE id = ?1 AND session_id = ?2",
+                params![intent_id.as_str(), session_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+            let status = parse_intent_status(status)?;
+            if status != expected_status || revision != expected_revision {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let lease_active = match (owner_token.as_deref(), lease_expires_at.as_deref()) {
+                (Some(_), Some(expiry)) => lease_is_active(&transaction, expiry)?,
+                _ => false,
+            };
+            if lease_active {
+                transaction.commit()?;
+                return Ok(MalformedMaterializationReconciliation::InProgress);
+            }
+            let session = find_session(&transaction, session_id)?.ok_or(DbError::NotFound)?;
+            if session.status == ChangeIntakeStatus::Completed
+                || status == MaterializationIntentStatus::Committed
+            {
+                transaction.execute(
+                    "UPDATE change_intake_sessions
+                     SET blocked_reason = ?1,
+                         state_revision = CASE
+                           WHEN blocked_reason = ?1 THEN state_revision
+                           ELSE state_revision + 1 END,
+                         updated_at = CURRENT_TIMESTAMP
+                     WHERE id = ?2 AND status = 'completed'",
+                    params![reason, session_id.as_str()],
+                )?;
+                transaction.commit()?;
+                return Ok(MalformedMaterializationReconciliation::Blocked);
+            }
+            let changed = transaction.execute(
+                "UPDATE change_intake_materialization_intents
+                 SET status = 'failed', owner_token = NULL, lease_expires_at = NULL,
+                     failure_reason = ?1, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?2 AND session_id = ?3 AND status = ?4 AND state_revision = ?5",
+                params![
+                    reason,
+                    intent_id.as_str(),
+                    session_id.as_str(),
+                    expected_status.as_str(),
+                    expected_revision,
+                ],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            transaction.execute(
+                "UPDATE change_intake_sessions
+                 SET status = 'materialization_failed', stage = 'materialize',
+                     blocked_reason = ?1, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?2 AND status IN ('materializing', 'materialization_failed')",
+                params![reason, session_id.as_str()],
+            )?;
+            transaction.commit()?;
+            Ok(MalformedMaterializationReconciliation::Failed)
         })
     }
 
@@ -817,6 +925,7 @@ impl ChangeIntakeRepository {
         intent_id: &ChangeIntakeMaterializationIntentId,
         owner_token: &str,
         expected_revision: i64,
+        authority_hash: &str,
     ) -> Result<MaterializationIntent, DbError> {
         self.db.with_connection(|connection| {
             let transaction =
@@ -824,12 +933,18 @@ impl ChangeIntakeRepository {
             let changed = transaction.execute(
                 "UPDATE change_intake_materialization_intents
                  SET status = 'prepared', failure_reason = NULL, installed_hashes_json = NULL,
+                     expected_state_json = json_set(expected_state_json, '$.authority_hash', ?1),
                      attempt_count = attempt_count + 1, state_revision = state_revision + 1,
                      updated_at = CURRENT_TIMESTAMP
-                 WHERE id = ?1 AND owner_token = ?2 AND state_revision = ?3
+                 WHERE id = ?2 AND owner_token = ?3 AND state_revision = ?4
                    AND status = 'failed' AND lease_expires_at IS NOT NULL
                    AND julianday(lease_expires_at) > julianday('now')",
-                params![intent_id.as_str(), owner_token, expected_revision],
+                params![
+                    authority_hash,
+                    intent_id.as_str(),
+                    owner_token,
+                    expected_revision
+                ],
             )?;
             if changed != 1 {
                 return Err(DbError::ChangeIntakeConflict);
@@ -849,15 +964,41 @@ impl ChangeIntakeRepository {
         })
     }
 
-    pub fn commit_materialization(
+    pub fn set_prepared_materialization_authority_hash(
+        &self,
+        intent_id: &ChangeIntakeMaterializationIntentId,
+        expected_revision: i64,
+        authority_hash: &str,
+    ) -> Result<MaterializationIntent, DbError> {
+        self.db.with_connection(|connection| {
+            let changed = connection.execute(
+                "UPDATE change_intake_materialization_intents
+                 SET expected_state_json = json_set(expected_state_json, '$.authority_hash', ?1),
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?2 AND state_revision = ?3 AND status = 'prepared'
+                   AND owner_token IS NULL AND lease_expires_at IS NULL
+                   AND json_extract(expected_state_json, '$.authority_hash') = ''",
+                params![authority_hash, intent_id.as_str(), expected_revision],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            find_intent(connection, intent_id)?.ok_or(DbError::NotFound)
+        })
+    }
+
+    pub fn commit_materialization<F>(
         &self,
         intent_id: &ChangeIntakeMaterializationIntentId,
         owner_token: &str,
         expected_revision: i64,
         expected_confirmation: &ChangeIntakeConfirmation,
         record: &NewChangeIntakeRecord,
-        observed_files: &Value,
-    ) -> Result<ChangeIntakeRecord, DbError> {
+        validate_files: F,
+    ) -> Result<ChangeIntakeRecord, DbError>
+    where
+        F: FnOnce(&MaterializationIntent) -> Result<(), DbError>,
+    {
         self.db.with_connection(|connection| {
             let transaction =
                 Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
@@ -890,9 +1031,17 @@ impl ChangeIntakeRepository {
             if !record_matches_intent_expected_state(&intent, record)? {
                 return Err(DbError::ChangeIntakeConflict);
             }
-            if !observed_files_match_intent(&intent, observed_files)? {
+            let expected_authority_hash = intent
+                .expected_state
+                .get("authority_hash")
+                .and_then(Value::as_str)
+                .ok_or(DbError::ChangeIntakeConflict)?;
+            let current_authority_hash =
+                authority_digest_in_transaction(&transaction, &intent.session_id)?;
+            if current_authority_hash != expected_authority_hash {
                 return Err(DbError::ChangeIntakeConflict);
             }
+            validate_files(&intent)?;
 
             if let Some(existing) = find_record_by_session(&transaction, &record.session_id)? {
                 if !final_record_matches(&existing, record) {
@@ -933,6 +1082,126 @@ impl ChangeIntakeRepository {
                 .ok_or(DbError::NotFound)?;
             transaction.commit()?;
             Ok(stored)
+        })
+    }
+
+    pub fn reconcile_completed_materialization<F>(
+        &self,
+        intent_id: &ChangeIntakeMaterializationIntentId,
+        owner_token: &str,
+        expected_revision: i64,
+        expected_record: &NewChangeIntakeRecord,
+        validate_files: F,
+        blocked_reason: &str,
+    ) -> Result<CompletedMaterializationReconciliation, DbError>
+    where
+        F: FnOnce(&MaterializationIntent) -> Result<(), DbError>,
+    {
+        self.db.with_connection(|connection| {
+            let transaction =
+                Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+            let intent = find_intent(&transaction, intent_id)?.ok_or(DbError::NotFound)?;
+            let session =
+                find_session(&transaction, &intent.session_id)?.ok_or(DbError::NotFound)?;
+            let confirmation = find_confirmation(&transaction, &intent.session_id)?;
+            let record = find_record_by_session(&transaction, &intent.session_id)?;
+            let lease_active = intent
+                .lease_expires_at
+                .as_deref()
+                .map(|expiry| lease_is_active(&transaction, expiry))
+                .transpose()?
+                .unwrap_or(false);
+            if session.status != ChangeIntakeStatus::Completed
+                || !matches!(
+                    intent.status,
+                    MaterializationIntentStatus::Prepared
+                        | MaterializationIntentStatus::FilesInstalled
+                )
+                || intent.owner_token.as_deref() != Some(owner_token)
+                || intent.state_revision != expected_revision
+                || !lease_active
+            {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            let expected_authority_hash = intent
+                .expected_state
+                .get("authority_hash")
+                .and_then(Value::as_str)
+                .ok_or(DbError::ChangeIntakeConflict)?;
+            let authority_matches =
+                match committed_authority_digest_in_transaction(&transaction, &intent.session_id) {
+                    Ok(current) => current == expected_authority_hash,
+                    Err(DbError::ChangeIntakeConflict) => false,
+                    Err(error) => return Err(error),
+                };
+            let confirmation_matches = confirmation.as_ref().is_some_and(|confirmation| {
+                confirmation.id == intent.confirmation_id
+                    && confirmation.subject_hash == intent.subject_hash
+                    && confirmation.selected_route == intent.route
+                    && confirmation.proposal_hash == expected_record.proposal_hash
+                    && confirmation.session_id == intent.session_id
+            });
+            let record_matches = record
+                .as_ref()
+                .is_some_and(|record| final_record_matches(record, expected_record));
+            let files_match = match validate_files(&intent) {
+                Ok(()) => true,
+                Err(DbError::ChangeIntakeConflict) => false,
+                Err(error) => return Err(error),
+            };
+            let expected_state_matches =
+                record_matches_intent_expected_state(&intent, expected_record).unwrap_or(false);
+            let consistent = authority_matches
+                && confirmation_matches
+                && record_matches
+                && files_match
+                && expected_state_matches;
+            let installed_hashes = if consistent {
+                Some(projection_hashes_from_intent(&intent)?)
+            } else {
+                intent.installed_hashes.clone()
+            };
+            let changed = transaction.execute(
+                "UPDATE change_intake_materialization_intents
+                 SET status = 'committed', installed_hashes_json = ?1,
+                     owner_token = NULL, lease_expires_at = NULL,
+                     failure_reason = NULL, state_revision = state_revision + 1,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?2 AND owner_token = ?3 AND state_revision = ?4
+                   AND status IN ('prepared', 'files_installed')
+                   AND lease_expires_at IS NOT NULL
+                   AND julianday(lease_expires_at) > julianday('now')",
+                params![
+                    installed_hashes
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
+                    intent_id.as_str(),
+                    owner_token,
+                    expected_revision,
+                ],
+            )?;
+            if changed != 1 {
+                return Err(DbError::ChangeIntakeConflict);
+            }
+            if !consistent {
+                transaction.execute(
+                    "UPDATE change_intake_sessions
+                     SET blocked_reason = ?1,
+                         state_revision = CASE
+                           WHEN blocked_reason = ?1 THEN state_revision
+                           ELSE state_revision + 1 END,
+                         updated_at = CURRENT_TIMESTAMP
+                     WHERE id = ?2 AND status = 'completed'",
+                    params![blocked_reason, intent.session_id.as_str()],
+                )?;
+            }
+            transaction.commit()?;
+            Ok(if consistent {
+                CompletedMaterializationReconciliation::Committed
+            } else {
+                CompletedMaterializationReconciliation::Blocked
+            })
         })
     }
 
@@ -1053,24 +1322,16 @@ impl ChangeIntakeRepository {
     }
 }
 
-fn observed_files_match_intent(
-    intent: &MaterializationIntent,
-    observed_files: &Value,
-) -> Result<bool, DbError> {
+fn projection_hashes_from_intent(intent: &MaterializationIntent) -> Result<Value, DbError> {
     let projected = intent
         .projection
         .get("files")
         .and_then(Value::as_array)
         .ok_or(DbError::ChangeIntakeConflict)?;
     let mut expected_hashes = serde_json::Map::new();
-    let mut expected_observed = serde_json::Map::new();
     for file in projected {
         let path = file
             .get("path")
-            .and_then(Value::as_str)
-            .ok_or(DbError::ChangeIntakeConflict)?;
-        let bytes = file
-            .get("bytes")
             .and_then(Value::as_str)
             .ok_or(DbError::ChangeIntakeConflict)?;
         let sha256 = file
@@ -1078,15 +1339,8 @@ fn observed_files_match_intent(
             .and_then(Value::as_str)
             .ok_or(DbError::ChangeIntakeConflict)?;
         expected_hashes.insert(path.to_string(), Value::String(sha256.to_string()));
-        expected_observed.insert(
-            path.to_string(),
-            serde_json::json!({"bytes": bytes, "sha256": sha256}),
-        );
     }
-    Ok(
-        intent.installed_hashes.as_ref() == Some(&Value::Object(expected_hashes))
-            && observed_files == &Value::Object(expected_observed),
-    )
+    Ok(Value::Object(expected_hashes))
 }
 
 fn insert_record(
@@ -1171,13 +1425,13 @@ fn find_session(
         .query_row(
             "SELECT * FROM change_intake_sessions WHERE id = ?1",
             [session_id.as_str()],
-            map_session,
+            map_change_intake_session,
         )
         .optional()
         .map_err(DbError::from)
 }
 
-fn map_session(row: &Row<'_>) -> rusqlite::Result<ChangeIntakeSession> {
+pub(crate) fn map_change_intake_session(row: &Row<'_>) -> rusqlite::Result<ChangeIntakeSession> {
     let policy_id: String = row.get("policy_id")?;
     let policy_version: String = row.get("policy_version")?;
     let policy_hash: String = row.get("policy_hash")?;
@@ -1377,6 +1631,22 @@ fn map_intent(row: &Row<'_>) -> rusqlite::Result<MaterializationIntent> {
         attempt_count: row.get("attempt_count")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
+    })
+}
+
+fn map_recovery_candidate(row: &Row<'_>) -> rusqlite::Result<MaterializationRecoveryCandidate> {
+    let id = ChangeIntakeMaterializationIntentId::new(row.get::<_, String>("id")?);
+    let session_id = ChangeIntakeSessionId::new(row.get::<_, String>("session_id")?);
+    let status = parse_intent_status(row.get::<_, String>("status")?)?;
+    let state_revision = row.get("state_revision")?;
+    Ok(match map_intent(row) {
+        Ok(intent) => MaterializationRecoveryCandidate::Valid(Box::new(intent)),
+        Err(_) => MaterializationRecoveryCandidate::Malformed {
+            id,
+            session_id,
+            status,
+            state_revision,
+        },
     })
 }
 

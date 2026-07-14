@@ -1,7 +1,10 @@
 use rusqlite::Row;
 
 pub use acceptance::AcceptanceReadRepository;
-pub use change_intake::ChangeIntakeRepository;
+pub use change_intake::{
+    ChangeIntakeRepository, CompletedMaterializationReconciliation,
+    MalformedMaterializationReconciliation, MaterializationRecoveryCandidate,
+};
 pub use delivery_plans::DeliveryPlanRepository;
 pub use demands::DemandRepository;
 pub use discovery_sessions::DiscoverySessionRepository;
@@ -22,7 +25,7 @@ pub use stories::UserStoryRepository;
 pub use tasks::InternalTaskRepository;
 
 mod acceptance;
-mod change_intake;
+pub(crate) mod change_intake;
 mod delivery_plans;
 mod demands;
 mod discovery_sessions;

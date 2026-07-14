@@ -516,7 +516,10 @@ impl ChangeIntakeService {
         let session = self
             .find(session_id)?
             .ok_or(ChangeIntakeServiceError::NotFound)?;
-        if session.status == ChangeIntakeStatus::Materializing {
+        if matches!(
+            session.status,
+            ChangeIntakeStatus::Materializing | ChangeIntakeStatus::MaterializationFailed
+        ) {
             return Err(ChangeIntakeServiceError::MaterializingLocked);
         }
         ChangeIntakeRepository::new(self.db.clone())

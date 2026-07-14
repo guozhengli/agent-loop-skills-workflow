@@ -1,6 +1,8 @@
 pub mod agent;
 pub mod ai_dev_fs;
 pub mod app;
+#[doc(hidden)]
+pub mod change_intake_authority;
 pub mod config;
 pub mod db;
 pub mod domain;
