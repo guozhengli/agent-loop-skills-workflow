@@ -1,0 +1,827 @@
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::ai_dev_fs::acceptance::{render as render_acceptance, sha256, AcceptanceProjection};
+use crate::ai_dev_fs::change_intake::{
+    write_draft, ChangeIntakeClarificationProjection, ChangeIntakeDraftProjection,
+};
+use crate::ai_dev_fs::file_transaction::{capture, restore};
+use crate::db::repositories::ChangeIntakeRepository;
+use crate::db::{Database, DbError};
+use crate::domain::acceptance::{AcceptanceDecision, AcceptanceRecord};
+use crate::domain::change_intake::{
+    ChangeIntakeSession, ChangeIntakeStage, ChangeIntakeStatus, NewChangeIntakeSession,
+};
+use crate::domain::ids::{
+    AcceptanceId, ChangeIntakeSessionId, PolicyAcknowledgementId,
+    PolicyPresentationAcknowledgementId,
+};
+use crate::domain::policy::PolicyPresentationReference;
+use crate::policies::change_intake;
+use crate::policies::presentation::bundled_presentation;
+use crate::services::evidence_service::{EvidenceService, EvidenceServiceError, TaskEvidence};
+
+const ACTIVE_INTAKE_STATUSES: &str =
+    "'created','clarifying','assessing','awaiting_route_confirmation','materializing',\
+     'materialization_failed','blocked','paused'";
+const ACTIVE_RUN_STATUSES: &str = "'queued','preparing','running','verifying','reviewing'";
+
+#[derive(Clone)]
+pub struct ChangeIntakeService {
+    db: Database,
+}
+
+impl ChangeIntakeService {
+    pub fn new(db: Database) -> Self {
+        Self { db }
+    }
+
+    pub fn start(
+        &self,
+        acceptance_id: &AcceptanceId,
+    ) -> Result<ChangeIntakeSession, ChangeIntakeServiceError> {
+        let acceptance = self.load_acceptance(acceptance_id)?;
+        self.ensure_no_active_run(&acceptance)?;
+        validate_acceptance_projection(&self.db, &acceptance)?;
+        let evidence = EvidenceService::new(self.db.clone())
+            .task_evidence(&acceptance.task_id)
+            .map_err(ChangeIntakeServiceError::Evidence)?;
+        validate_evidence(&acceptance, &evidence)?;
+
+        let policy = change_intake::bundled_policy()?;
+        let presentation = bundled_presentation(&policy.policy_id, &policy.version, "zh-CN")?
+            .ok_or(ChangeIntakeServiceError::MissingPresentation)?;
+        let session_id = ChangeIntakeSessionId::generate();
+        let draft_relative = PathBuf::from(".ai-dev")
+            .join("change-intake")
+            .join(acceptance.demand_id.as_str())
+            .join(session_id.as_str())
+            .join("draft.md");
+
+        let session = self
+            .db
+            .with_connection(|connection| {
+                let transaction =
+                    Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+                let persisted = load_persisted_context(&transaction, acceptance_id)?
+                    .ok_or(DbError::NotFound)?;
+                validate_persisted_context(&transaction, &persisted, &acceptance)?;
+                ensure_start_available(&transaction, &persisted, acceptance_id)?;
+
+                let policy_acknowledgement_id = find_policy_acknowledgement(
+                    &transaction,
+                    &persisted.project_id,
+                    &policy.reference(),
+                )?
+                .ok_or(DbError::PolicyNotAcknowledged)?;
+                let presentation_acknowledgement_id = find_presentation_acknowledgement(
+                    &transaction,
+                    &persisted.project_id,
+                    &presentation.reference,
+                )?
+                .ok_or(DbError::PolicyPresentationNotAcknowledged)?;
+                let restarts_session_id =
+                    latest_restartable_session(&transaction, acceptance_id, &persisted.demand_id)?;
+                let evidence_summaries = load_evidence_summaries(&transaction, &persisted.run_id)?;
+                let context_hash = context_hash(
+                    &persisted,
+                    &acceptance,
+                    &evidence_summaries,
+                    &policy.reference(),
+                    &policy_acknowledgement_id,
+                    &presentation.reference,
+                    &presentation_acknowledgement_id,
+                )?;
+                let input = NewChangeIntakeSession {
+                    id: session_id.clone(),
+                    project_id: acceptance.project_id.clone(),
+                    demand_id: acceptance.demand_id.clone(),
+                    acceptance_id: acceptance.id.clone(),
+                    run_id: acceptance.run_id.clone(),
+                    task_id: acceptance.task_id.clone(),
+                    loop_contract_id: acceptance.loop_contract_id.clone(),
+                    source_snapshot_id: acceptance.source_snapshot_id.clone(),
+                    restarts_session_id,
+                    policy: policy.reference(),
+                    policy_acknowledgement_id,
+                    presentation: presentation.reference.clone(),
+                    presentation_acknowledgement_id,
+                    context_hash,
+                    draft_path: draft_relative.to_string_lossy().into_owned(),
+                };
+                let draft_path = PathBuf::from(&persisted.project_root).join(&input.draft_path);
+                let snapshot = capture(Path::new(&persisted.project_root), &draft_path)?;
+                if let Err(error) = write_draft(
+                    Path::new(&persisted.project_root),
+                    &initial_projection(&input, acceptance.reason.as_deref().unwrap_or_default()),
+                ) {
+                    restore(Path::new(&persisted.project_root), &snapshot)?;
+                    remove_empty_session_dir(&draft_path)?;
+                    return Err(error);
+                }
+                if let Err(error) = insert_session(&transaction, &input).and_then(|_| {
+                    transaction.commit()?;
+                    Ok(())
+                }) {
+                    restore(Path::new(&persisted.project_root), &snapshot)?;
+                    remove_empty_session_dir(&draft_path)?;
+                    return Err(error);
+                }
+                Ok(input.id)
+            })
+            .map_err(map_start_error)?;
+
+        let stored = ChangeIntakeRepository::new(self.db.clone())
+            .find_session(&session)?
+            .ok_or(ChangeIntakeServiceError::NotFound)?;
+        Ok(stored)
+    }
+
+    fn ensure_no_active_run(
+        &self,
+        acceptance: &AcceptanceRecord,
+    ) -> Result<(), ChangeIntakeServiceError> {
+        let active = self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(
+                           SELECT 1 FROM runs r JOIN internal_tasks t ON t.id = r.task_id
+                           WHERE t.demand_id = ?1 AND r.status IN ({ACTIVE_RUN_STATUSES})
+                         )"
+                    ),
+                    [acceptance.demand_id.as_str()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(DbError::from)
+        })?;
+        if active {
+            Err(ChangeIntakeServiceError::ActiveRun)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn load_acceptance(
+        &self,
+        acceptance_id: &AcceptanceId,
+    ) -> Result<AcceptanceRecord, ChangeIntakeServiceError> {
+        let acceptance = self.db.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT run_id FROM acceptance_records WHERE id = ?1",
+                    [acceptance_id.as_str()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(DbError::from)
+        })?;
+        let Some(run_id) = acceptance else {
+            return Err(ChangeIntakeServiceError::NotFound);
+        };
+        crate::db::repositories::AcceptanceReadRepository::new(self.db.clone())
+            .find_for_run(&crate::domain::ids::RunId::new(run_id))?
+            .ok_or(ChangeIntakeServiceError::NotFound)
+    }
+}
+
+fn remove_empty_session_dir(draft_path: &Path) -> Result<(), DbError> {
+    let session_dir = draft_path.parent().ok_or(DbError::ContextMismatch)?;
+    match std::fs::remove_dir(session_dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn validate_acceptance_projection(
+    db: &Database,
+    record: &AcceptanceRecord,
+) -> Result<(), ChangeIntakeServiceError> {
+    let root = db.with_connection(|connection| {
+        connection
+            .query_row(
+                "SELECT root_path FROM projects WHERE id = ?1",
+                [record.project_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(DbError::from)
+    })?;
+    if acceptance_projection_matches(Path::new(&root), record)? {
+        Ok(())
+    } else {
+        Err(ChangeIntakeServiceError::AcceptanceIntegrity)
+    }
+}
+
+fn acceptance_projection_matches(root: &Path, record: &AcceptanceRecord) -> Result<bool, DbError> {
+    let rendered = render_acceptance(&AcceptanceProjection {
+        acceptance_id: record.id.as_str(),
+        project_id: record.project_id.as_str(),
+        demand_id: record.demand_id.as_str(),
+        task_id: record.task_id.as_str(),
+        run_id: record.run_id.as_str(),
+        decision: match record.decision {
+            AcceptanceDecision::Accepted => "accepted",
+            AcceptanceDecision::ChangeRequested => "change_requested",
+        },
+        reason: record.reason.as_deref(),
+        policy_id: &record.policy.policy_id,
+        policy_version: &record.policy.version,
+        policy_hash: &record.policy.content_hash,
+        acknowledgement_id: record.policy_acknowledgement_id.as_str(),
+        presentation: record.presentation.as_ref(),
+        presentation_acknowledgement_id: record
+            .presentation_acknowledgement_id
+            .as_ref()
+            .map(|id| id.as_str()),
+        source_snapshot_id: record.source_snapshot_id.as_str(),
+        source_snapshot_hash: &record.source_snapshot_hash,
+        task_context_hash: &record.task_context_hash,
+        loop_contract_id: record.loop_contract_id.as_str(),
+        loop_contract_hash: &record.loop_contract_hash,
+        evidence_manifest_hash: &record.evidence_manifest_hash,
+        change_summary_hash: &record.change_summary_hash,
+        reviewer_result_hash: &record.reviewer_result_hash,
+        knowledge_candidate_id: record.knowledge_candidate_id.as_ref().map(|id| id.as_str()),
+        created_at: &record.created_at,
+    });
+    let expected_path = format!(".ai-dev/acceptance/{}/{}.md", record.demand_id, record.id);
+    let actual = crate::ai_dev_fs::file_transaction::read(root, &root.join(&record.record_path));
+    Ok(record.record_path == expected_path
+        && sha256(&rendered) == record.record_hash
+        && matches!(actual, Ok(bytes) if bytes == rendered))
+}
+
+#[derive(Debug)]
+struct PersistedStartContext {
+    project_root: String,
+    project_id: String,
+    demand_id: String,
+    demand_title: String,
+    demand_raw_text: String,
+    demand_status: String,
+    demand_is_current: bool,
+    task_id: String,
+    task_status: String,
+    run_id: String,
+    run_status: String,
+    loop_contract_id: String,
+    contract_status: String,
+    source_snapshot_id: String,
+    snapshot_status: String,
+    snapshot_hash: String,
+    task_context_hash: String,
+    acceptance_reason: Option<String>,
+    acceptance_decision: String,
+    acceptance_policy_id: String,
+    acceptance_policy_version: String,
+    acceptance_policy_hash: String,
+    acceptance_policy_acknowledgement_id: String,
+    acceptance_presentation_locale: Option<String>,
+    acceptance_presentation_version: Option<String>,
+    acceptance_presentation_hash: Option<String>,
+    acceptance_presentation_acknowledgement_id: Option<String>,
+    acceptance_source_snapshot_hash: String,
+    acceptance_loop_contract_hash: String,
+    acceptance_evidence_manifest_hash: String,
+    acceptance_change_summary_hash: String,
+    acceptance_reviewer_result_hash: String,
+    acceptance_record_path: String,
+    acceptance_record_hash: String,
+    binding_current: bool,
+}
+
+fn load_persisted_context(
+    transaction: &Transaction<'_>,
+    acceptance_id: &AcceptanceId,
+) -> Result<Option<PersistedStartContext>, DbError> {
+    transaction
+        .query_row(
+            "SELECT p.root_path, a.project_id, a.demand_id, d.title, d.raw_text, d.status,
+                    d.is_current, a.task_id, t.status, a.run_id, r.status,
+                    a.loop_contract_id, c.status, a.source_snapshot_id, s.status, s.content_hash,
+                    a.task_context_hash, a.reason, a.decision, a.policy_id, a.policy_version,
+                    a.policy_hash, a.policy_acknowledgement_id, a.presentation_locale,
+                    a.presentation_version, a.presentation_hash,
+                    a.presentation_acknowledgement_id, a.source_snapshot_hash,
+                    a.loop_contract_hash, a.evidence_manifest_hash, a.change_summary_hash,
+                    a.reviewer_result_hash, a.record_path, a.record_hash,
+                    COALESCE(
+                      a.project_id = d.project_id
+                      AND a.project_id = t.project_id
+                      AND a.demand_id = t.demand_id
+                      AND a.demand_id = s.demand_id
+                      AND a.demand_id = c.demand_id
+                      AND a.task_id = r.task_id
+                      AND a.task_id = c.task_id
+                      AND a.loop_contract_id = t.loop_contract_id
+                      AND a.loop_contract_id = r.loop_contract_id
+                      AND a.source_snapshot_id = t.source_snapshot_id
+                      AND a.source_snapshot_id = r.source_snapshot_id
+                      AND a.source_snapshot_id = c.source_snapshot_id
+                      AND a.source_snapshot_hash = r.source_snapshot_hash
+                      AND a.source_snapshot_hash = c.source_snapshot_hash
+                      AND a.source_snapshot_hash = s.content_hash
+                      AND a.task_context_hash = t.task_context_hash
+                      AND a.task_context_hash = r.task_context_hash
+                      AND a.task_context_hash = c.task_context_hash,
+                      0
+                    )
+             FROM acceptance_records a
+             JOIN projects p ON p.id = a.project_id
+             JOIN demands d ON d.id = a.demand_id
+             JOIN internal_tasks t ON t.id = a.task_id
+             JOIN runs r ON r.id = a.run_id
+             JOIN loop_contracts c ON c.id = a.loop_contract_id
+             JOIN source_of_truth_snapshots s ON s.id = a.source_snapshot_id
+             WHERE a.id = ?1",
+            [acceptance_id.as_str()],
+            |row| {
+                Ok(PersistedStartContext {
+                    project_root: row.get(0)?,
+                    project_id: row.get(1)?,
+                    demand_id: row.get(2)?,
+                    demand_title: row.get(3)?,
+                    demand_raw_text: row.get(4)?,
+                    demand_status: row.get(5)?,
+                    demand_is_current: row.get(6)?,
+                    task_id: row.get(7)?,
+                    task_status: row.get(8)?,
+                    run_id: row.get(9)?,
+                    run_status: row.get(10)?,
+                    loop_contract_id: row.get(11)?,
+                    contract_status: row.get(12)?,
+                    source_snapshot_id: row.get(13)?,
+                    snapshot_status: row.get(14)?,
+                    snapshot_hash: row.get(15)?,
+                    task_context_hash: row.get(16)?,
+                    acceptance_reason: row.get(17)?,
+                    acceptance_decision: row.get(18)?,
+                    acceptance_policy_id: row.get(19)?,
+                    acceptance_policy_version: row.get(20)?,
+                    acceptance_policy_hash: row.get(21)?,
+                    acceptance_policy_acknowledgement_id: row.get(22)?,
+                    acceptance_presentation_locale: row.get(23)?,
+                    acceptance_presentation_version: row.get(24)?,
+                    acceptance_presentation_hash: row.get(25)?,
+                    acceptance_presentation_acknowledgement_id: row.get(26)?,
+                    acceptance_source_snapshot_hash: row.get(27)?,
+                    acceptance_loop_contract_hash: row.get(28)?,
+                    acceptance_evidence_manifest_hash: row.get(29)?,
+                    acceptance_change_summary_hash: row.get(30)?,
+                    acceptance_reviewer_result_hash: row.get(31)?,
+                    acceptance_record_path: row.get(32)?,
+                    acceptance_record_hash: row.get(33)?,
+                    binding_current: row.get(34)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(DbError::from)
+}
+
+fn validate_evidence(
+    acceptance: &AcceptanceRecord,
+    evidence: &TaskEvidence,
+) -> Result<(), ChangeIntakeServiceError> {
+    if acceptance.decision != AcceptanceDecision::ChangeRequested {
+        return Err(ChangeIntakeServiceError::NotChangeRequested);
+    }
+    if evidence.acceptance.as_ref() != Some(acceptance)
+        || evidence.acceptance_integrity.status != "valid"
+    {
+        return Err(ChangeIntakeServiceError::AcceptanceIntegrity);
+    }
+    let binding_is_current = evidence.run.as_ref().is_some_and(|run| {
+        run.id == acceptance.run_id.as_str()
+            && run.status == "passed"
+            && run.loop_contract_id == acceptance.loop_contract_id.as_str()
+            && run.source_snapshot_id == acceptance.source_snapshot_id.as_str()
+            && run.source_snapshot_hash == acceptance.source_snapshot_hash
+            && run.task_context_hash == acceptance.task_context_hash
+    }) && evidence.task.id == acceptance.task_id.as_str()
+        && evidence.task.status == "change_requested"
+        && evidence.demand.id == acceptance.demand_id.as_str()
+        && evidence.demand.status == "change_requested"
+        && evidence.bindings.current
+        && evidence.bindings.source_of_truth_integrity
+        && evidence.bindings.execution_authority_integrity
+        && evidence.bindings.snapshot_hash_matches
+        && evidence.bindings.contract_binding_matches
+        && evidence.bindings.run_binding_matches
+        && evidence.bindings.task_context_matches
+        && evidence.completion_integrity.status == "valid";
+    if !binding_is_current {
+        return Err(ChangeIntakeServiceError::StaleBinding);
+    }
+    if acceptance.presentation.is_none() || acceptance.presentation_acknowledgement_id.is_none() {
+        return Err(ChangeIntakeServiceError::AcceptanceIntegrity);
+    }
+    Ok(())
+}
+
+fn validate_persisted_context(
+    transaction: &Transaction<'_>,
+    persisted: &PersistedStartContext,
+    acceptance: &AcceptanceRecord,
+) -> Result<(), DbError> {
+    let current_contract_hash =
+        contract_hash_in_transaction(transaction, &persisted.loop_contract_id)?;
+    let presentation_matches = match (
+        acceptance.presentation.as_ref(),
+        acceptance.presentation_acknowledgement_id.as_ref(),
+    ) {
+        (Some(presentation), Some(acknowledgement_id)) => {
+            persisted.acceptance_presentation_locale.as_deref()
+                == Some(presentation.locale.as_str())
+                && persisted.acceptance_presentation_version.as_deref()
+                    == Some(presentation.presentation_version.as_str())
+                && persisted.acceptance_presentation_hash.as_deref()
+                    == Some(presentation.presentation_hash.as_str())
+                && persisted
+                    .acceptance_presentation_acknowledgement_id
+                    .as_deref()
+                    == Some(acknowledgement_id.as_str())
+        }
+        _ => false,
+    };
+    let unchanged = persisted.project_id == acceptance.project_id.as_str()
+        && persisted.demand_id == acceptance.demand_id.as_str()
+        && persisted.demand_status == "change_requested"
+        && persisted.task_id == acceptance.task_id.as_str()
+        && persisted.task_status == "change_requested"
+        && persisted.run_id == acceptance.run_id.as_str()
+        && persisted.run_status == "passed"
+        && persisted.loop_contract_id == acceptance.loop_contract_id.as_str()
+        && persisted.contract_status == "confirmed"
+        && persisted.source_snapshot_id == acceptance.source_snapshot_id.as_str()
+        && persisted.snapshot_status == "current"
+        && persisted.snapshot_hash == acceptance.source_snapshot_hash
+        && persisted.task_context_hash == acceptance.task_context_hash
+        && persisted.acceptance_reason == acceptance.reason
+        && persisted.acceptance_decision == "change_requested"
+        && persisted.acceptance_policy_id == acceptance.policy.policy_id
+        && persisted.acceptance_policy_version == acceptance.policy.version
+        && persisted.acceptance_policy_hash == acceptance.policy.content_hash
+        && persisted.acceptance_policy_acknowledgement_id
+            == acceptance.policy_acknowledgement_id.as_str()
+        && presentation_matches
+        && persisted.acceptance_source_snapshot_hash == acceptance.source_snapshot_hash
+        && persisted.acceptance_loop_contract_hash == acceptance.loop_contract_hash
+        && persisted.acceptance_evidence_manifest_hash == acceptance.evidence_manifest_hash
+        && persisted.acceptance_change_summary_hash == acceptance.change_summary_hash
+        && persisted.acceptance_reviewer_result_hash == acceptance.reviewer_result_hash
+        && persisted.acceptance_record_path == acceptance.record_path
+        && persisted.acceptance_record_hash == acceptance.record_hash
+        && persisted.binding_current
+        && current_contract_hash == acceptance.loop_contract_hash
+        && acceptance_projection_matches(Path::new(&persisted.project_root), acceptance)?;
+    if unchanged {
+        Ok(())
+    } else {
+        Err(DbError::StaleContractBinding)
+    }
+}
+
+fn ensure_start_available(
+    transaction: &Transaction<'_>,
+    persisted: &PersistedStartContext,
+    acceptance_id: &AcceptanceId,
+) -> Result<(), DbError> {
+    let active_run = transaction.query_row(
+        &format!(
+            "SELECT EXISTS(
+               SELECT 1 FROM runs r JOIN internal_tasks t ON t.id = r.task_id
+               WHERE t.demand_id = ?1 AND r.status IN ({ACTIVE_RUN_STATUSES})
+             )"
+        ),
+        [&persisted.demand_id],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if active_run {
+        return Err(DbError::ActiveRunExists);
+    }
+    let active_intake = transaction.query_row(
+        &format!(
+            "SELECT EXISTS(
+               SELECT 1 FROM change_intake_sessions
+               WHERE demand_id = ?1 AND status IN ({ACTIVE_INTAKE_STATUSES})
+             )"
+        ),
+        [&persisted.demand_id],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if active_intake {
+        return Err(DbError::ChangeIntakeConflict);
+    }
+    let completed = transaction.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM change_intake_records WHERE acceptance_id = ?1
+           UNION ALL
+           SELECT 1 FROM change_intake_sessions
+           WHERE acceptance_id = ?1 AND status = 'completed'
+         )",
+        [acceptance_id.as_str()],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if completed {
+        return Err(DbError::InvalidStateTransition);
+    }
+    Ok(())
+}
+
+fn find_policy_acknowledgement(
+    transaction: &Transaction<'_>,
+    project_id: &str,
+    policy: &crate::domain::policy::PolicyReference,
+) -> Result<Option<PolicyAcknowledgementId>, DbError> {
+    transaction
+        .query_row(
+            "SELECT id FROM project_policy_acknowledgements
+             WHERE project_id = ?1 AND policy_id = ?2
+               AND policy_version = ?3 AND policy_hash = ?4",
+            params![
+                project_id,
+                policy.policy_id,
+                policy.version,
+                policy.content_hash
+            ],
+            |row| row.get::<_, String>(0).map(PolicyAcknowledgementId::new),
+        )
+        .optional()
+        .map_err(DbError::from)
+}
+
+fn find_presentation_acknowledgement(
+    transaction: &Transaction<'_>,
+    project_id: &str,
+    presentation: &PolicyPresentationReference,
+) -> Result<Option<PolicyPresentationAcknowledgementId>, DbError> {
+    transaction
+        .query_row(
+            "SELECT id FROM project_policy_presentation_acknowledgements
+             WHERE project_id = ?1 AND policy_id = ?2 AND policy_version = ?3
+               AND policy_hash = ?4 AND locale = ?5
+               AND presentation_version = ?6 AND presentation_hash = ?7",
+            params![
+                project_id,
+                presentation.policy_id,
+                presentation.policy_version,
+                presentation.policy_hash,
+                presentation.locale,
+                presentation.presentation_version,
+                presentation.presentation_hash,
+            ],
+            |row| {
+                row.get::<_, String>(0)
+                    .map(PolicyPresentationAcknowledgementId::new)
+            },
+        )
+        .optional()
+        .map_err(DbError::from)
+}
+
+fn latest_restartable_session(
+    transaction: &Transaction<'_>,
+    acceptance_id: &AcceptanceId,
+    demand_id: &str,
+) -> Result<Option<ChangeIntakeSessionId>, DbError> {
+    transaction
+        .query_row(
+            "SELECT id FROM change_intake_sessions
+             WHERE acceptance_id = ?1 AND demand_id = ?2
+               AND status IN ('cancelled', 'policy_violation')
+             ORDER BY rowid DESC LIMIT 1",
+            params![acceptance_id.as_str(), demand_id],
+            |row| row.get::<_, String>(0).map(ChangeIntakeSessionId::new),
+        )
+        .optional()
+        .map_err(DbError::from)
+}
+
+fn context_hash(
+    persisted: &PersistedStartContext,
+    acceptance: &AcceptanceRecord,
+    evidence_summaries: &[serde_json::Value],
+    policy: &crate::domain::policy::PolicyReference,
+    policy_acknowledgement_id: &PolicyAcknowledgementId,
+    presentation: &PolicyPresentationReference,
+    presentation_acknowledgement_id: &PolicyPresentationAcknowledgementId,
+) -> Result<String, DbError> {
+    let value = json!({
+        "policy": policy,
+        "policy_acknowledgement_id": policy_acknowledgement_id.as_str(),
+        "presentation": presentation,
+        "presentation_acknowledgement_id": presentation_acknowledgement_id.as_str(),
+        "acceptance": {
+            "id": acceptance.id.as_str(),
+            "record_hash": acceptance.record_hash,
+            "reason": acceptance.reason,
+            "evidence_manifest_hash": acceptance.evidence_manifest_hash,
+            "change_summary_hash": acceptance.change_summary_hash,
+            "reviewer_result_hash": acceptance.reviewer_result_hash,
+        },
+        "bindings": {
+            "project_id": acceptance.project_id.as_str(),
+            "demand_id": acceptance.demand_id.as_str(),
+            "task_id": acceptance.task_id.as_str(),
+            "run_id": acceptance.run_id.as_str(),
+            "loop_contract_id": acceptance.loop_contract_id.as_str(),
+            "loop_contract_hash": acceptance.loop_contract_hash,
+            "source_snapshot_id": acceptance.source_snapshot_id.as_str(),
+            "source_snapshot_hash": acceptance.source_snapshot_hash,
+            "task_context_hash": acceptance.task_context_hash,
+        },
+        "demand": {
+            "title": persisted.demand_title,
+            "raw_text": sanitize_summary(&persisted.demand_raw_text),
+            "status": persisted.demand_status,
+            "is_current": persisted.demand_is_current,
+        },
+        "evidence_summaries": evidence_summaries,
+    });
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?)))
+}
+
+fn load_evidence_summaries(
+    transaction: &Transaction<'_>,
+    run_id: &str,
+) -> Result<Vec<serde_json::Value>, DbError> {
+    let mut statement = transaction.prepare(
+        "SELECT kind, status, COALESCE(summary, '')
+         FROM evidence_items WHERE run_id = ?1 ORDER BY created_at, rowid",
+    )?;
+    let values = statement
+        .query_map([run_id], |row| {
+            Ok(json!({
+                "kind": row.get::<_, String>(0)?,
+                "status": row.get::<_, String>(1)?,
+                "summary": sanitize_summary(&row.get::<_, String>(2)?),
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(values)
+}
+
+fn contract_hash_in_transaction(
+    transaction: &Transaction<'_>,
+    contract_id: &str,
+) -> Result<String, DbError> {
+    let json = transaction.query_row(
+        "SELECT json_object(
+           'id', id, 'project_id', project_id, 'demand_id', demand_id, 'task_id', task_id,
+           'source_snapshot_id', source_snapshot_id, 'source_snapshot_hash', source_snapshot_hash,
+           'task_context_hash', task_context_hash, 'version', version, 'status', status,
+           'loop_type', loop_type, 'goal', goal, 'inputs', json(inputs_json),
+           'allowed_actions', json(allowed_actions_json),
+           'forbidden_actions', json(forbidden_actions_json),
+           'success_criteria', json(success_criteria_json),
+           'stop_conditions', json(stop_conditions_json),
+           'violation_conditions', json(violation_conditions_json),
+           'retry_policy', json(retry_policy_json),
+           'human_decision_points', json(human_decision_points_json),
+           'verification_commands', json(verification_commands_json),
+           'evidence_required', json(evidence_required_json),
+           'downstream_effects', json(downstream_effects_json),
+           'decision_boundary', json(decision_boundary_json),
+           'max_attempts', max_attempts,
+           'max_wall_clock_seconds', max_wall_clock_seconds,
+           'no_progress_attempts', no_progress_attempts,
+           'command_timeout_seconds', command_timeout_seconds,
+           'max_output_bytes', max_output_bytes, 'max_agent_turns', max_agent_turns)
+         FROM loop_contracts WHERE id = ?1",
+        [contract_id],
+        |row| row.get::<_, String>(0),
+    )?;
+    let value: serde_json::Value = serde_json::from_str(&json)?;
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?)))
+}
+
+fn sanitize_summary(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+        .take(4_096)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn initial_projection<'a>(
+    input: &'a NewChangeIntakeSession,
+    change_request: &'a str,
+) -> ChangeIntakeDraftProjection<'a> {
+    ChangeIntakeDraftProjection {
+        demand_id: input.demand_id.as_str(),
+        intake_id: input.id.as_str(),
+        status: ChangeIntakeStatus::Created,
+        stage: ChangeIntakeStage::LoadContext,
+        acceptance_id: input.acceptance_id.as_str(),
+        run_id: input.run_id.as_str(),
+        task_id: input.task_id.as_str(),
+        loop_contract_id: input.loop_contract_id.as_str(),
+        source_snapshot_id: input.source_snapshot_id.as_str(),
+        context_hash: &input.context_hash,
+        change_request,
+        clarification: ChangeIntakeClarificationProjection {
+            change_reason: "待用户澄清",
+            needed_timing: "待用户澄清",
+            expected_scope: "待用户澄清",
+            expected_outcome: "待用户澄清",
+            success_criteria: "待用户澄清",
+            preserved_items: "待用户澄清",
+        },
+    }
+}
+
+fn insert_session(
+    transaction: &Transaction<'_>,
+    input: &NewChangeIntakeSession,
+) -> Result<(), DbError> {
+    transaction.execute(
+        "INSERT INTO change_intake_sessions
+         (id, project_id, demand_id, acceptance_id, run_id, task_id, loop_contract_id,
+          source_snapshot_id, restarts_session_id, policy_id, policy_version, policy_hash,
+          policy_acknowledgement_id, presentation_locale, presentation_version,
+          presentation_hash, presentation_acknowledgement_id, status, stage, context_hash,
+          clarification_json, state_revision, draft_path)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                 ?15, ?16, ?17, 'created', 'load_context', ?18, '{}', 0, ?19)",
+        params![
+            input.id.as_str(),
+            input.project_id.as_str(),
+            input.demand_id.as_str(),
+            input.acceptance_id.as_str(),
+            input.run_id.as_str(),
+            input.task_id.as_str(),
+            input.loop_contract_id.as_str(),
+            input.source_snapshot_id.as_str(),
+            input.restarts_session_id.as_ref().map(|id| id.as_str()),
+            input.policy.policy_id,
+            input.policy.version,
+            input.policy.content_hash,
+            input.policy_acknowledgement_id.as_str(),
+            input.presentation.locale,
+            input.presentation.presentation_version,
+            input.presentation.presentation_hash,
+            input.presentation_acknowledgement_id.as_str(),
+            input.context_hash,
+            input.draft_path,
+        ],
+    )?;
+    Ok(())
+}
+
+fn map_start_error(error: DbError) -> ChangeIntakeServiceError {
+    match error {
+        DbError::NotFound => ChangeIntakeServiceError::NotFound,
+        DbError::PolicyNotAcknowledged => ChangeIntakeServiceError::MachinePolicyNotAcknowledged,
+        DbError::PolicyPresentationNotAcknowledged => {
+            ChangeIntakeServiceError::PresentationNotAcknowledged
+        }
+        DbError::ActiveRunExists => ChangeIntakeServiceError::ActiveRun,
+        DbError::ChangeIntakeConflict => ChangeIntakeServiceError::ActiveIntake,
+        DbError::InvalidStateTransition => ChangeIntakeServiceError::Completed,
+        DbError::StaleContractBinding | DbError::ContextMismatch => {
+            ChangeIntakeServiceError::StaleBinding
+        }
+        other => ChangeIntakeServiceError::Database(other),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ChangeIntakeServiceError {
+    #[error("Acceptance record was not found")]
+    NotFound,
+    #[error("only immutable change_requested Acceptance records can start Change Intake")]
+    NotChangeRequested,
+    #[error("Acceptance projection integrity is invalid")]
+    AcceptanceIntegrity,
+    #[error("Acceptance binding is stale")]
+    StaleBinding,
+    #[error("the Change Intake machine policy has not been acknowledged")]
+    MachinePolicyNotAcknowledged,
+    #[error("the Change Intake Chinese policy presentation has not been acknowledged")]
+    PresentationNotAcknowledged,
+    #[error("an active Change Intake already exists for this demand")]
+    ActiveIntake,
+    #[error("an active run exists for this demand")]
+    ActiveRun,
+    #[error("a completed Change Intake already exists for this Acceptance")]
+    Completed,
+    #[error("the bundled Change Intake presentation is missing")]
+    MissingPresentation,
+    #[error(transparent)]
+    Evidence(#[from] EvidenceServiceError),
+    #[error(transparent)]
+    Database(#[from] DbError),
+    #[error(transparent)]
+    Policy(#[from] change_intake::PolicyLoadError),
+    #[error(transparent)]
+    Presentation(#[from] crate::policies::presentation::PresentationLoadError),
+}
