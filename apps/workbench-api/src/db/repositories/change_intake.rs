@@ -854,6 +854,7 @@ impl ChangeIntakeRepository {
         intent_id: &ChangeIntakeMaterializationIntentId,
         owner_token: &str,
         expected_revision: i64,
+        expected_confirmation: &ChangeIntakeConfirmation,
         record: &NewChangeIntakeRecord,
         observed_files: &Value,
     ) -> Result<ChangeIntakeRecord, DbError> {
@@ -876,7 +877,8 @@ impl ChangeIntakeRepository {
             }
             let confirmation = find_confirmation(&transaction, &intent.session_id)?
                 .ok_or(DbError::ChangeIntakeConflict)?;
-            if confirmation.id != intent.confirmation_id
+            if confirmation != *expected_confirmation
+                || confirmation.id != intent.confirmation_id
                 || confirmation.subject_hash != intent.subject_hash
                 || confirmation.selected_route != intent.route
                 || record.confirmation_id != intent.confirmation_id
@@ -939,6 +941,7 @@ impl ChangeIntakeRepository {
         intent_id: &ChangeIntakeMaterializationIntentId,
         owner_token: &str,
         expected_revision: i64,
+        expected_confirmation: &ChangeIntakeConfirmation,
     ) -> Result<MaterializationIntent, DbError> {
         self.db.with_connection(|connection| {
             let transaction =
@@ -947,6 +950,8 @@ impl ChangeIntakeRepository {
             let session =
                 find_session(&transaction, &intent.session_id)?.ok_or(DbError::NotFound)?;
             let record_exists = find_record_by_session(&transaction, &intent.session_id)?.is_some();
+            let confirmation = find_confirmation(&transaction, &intent.session_id)?
+                .ok_or(DbError::ChangeIntakeConflict)?;
             let lease_active = intent
                 .lease_expires_at
                 .as_deref()
@@ -955,6 +960,10 @@ impl ChangeIntakeRepository {
                 .unwrap_or(false);
             if session.status != ChangeIntakeStatus::Completed
                 || !record_exists
+                || confirmation != *expected_confirmation
+                || confirmation.id != intent.confirmation_id
+                || confirmation.subject_hash != intent.subject_hash
+                || confirmation.selected_route != intent.route
                 || intent.status != MaterializationIntentStatus::FilesInstalled
                 || intent.owner_token.as_deref() != Some(owner_token)
                 || intent.state_revision != expected_revision
@@ -999,12 +1008,16 @@ impl ChangeIntakeRepository {
             {
                 return Err(DbError::ChangeIntakeConflict);
             }
+            if session.blocked_reason.as_deref() == Some(reason) {
+                transaction.commit()?;
+                return Ok(session);
+            }
             let changed = transaction.execute(
                 "UPDATE change_intake_sessions
-                 SET status = 'materialization_failed', stage = 'materialize',
-                     blocked_reason = ?1, state_revision = state_revision + 1,
+                 SET blocked_reason = ?1, state_revision = state_revision + 1,
                      updated_at = CURRENT_TIMESTAMP
-                 WHERE id = ?2 AND status = 'completed'",
+                 WHERE id = ?2 AND status = 'completed'
+                   AND (blocked_reason IS NULL OR blocked_reason <> ?1)",
                 params![reason, intent.session_id.as_str()],
             )?;
             if changed != 1 {

@@ -317,6 +317,81 @@ async fn materialize_does_not_commit_when_the_file_changes_after_audit() {
 }
 
 #[tokio::test]
+async fn materialize_does_not_commit_when_confirmation_snapshot_changes_after_audit() {
+    for mutation in [
+        ConfirmationMutation::ProposalHash,
+        ConfirmationMutation::RecommendedRoute,
+        ConfirmationMutation::OverrideReason,
+        ConfirmationMutation::Disposition,
+        ConfirmationMutation::SelectedBlueprint,
+    ] {
+        let fixture = fixture();
+        let intake_id = confirmed_intake(&fixture).await;
+        ChangeIntakeMaterializer::new(fixture.database())
+            .prepare(&ChangeIntakeSessionId::new(&intake_id))
+            .unwrap();
+        let hooks = Arc::new(MutateConfirmationAfterAudit {
+            database_path: fixture.database_path(),
+            mutation,
+        });
+
+        let result = ChangeIntakeMaterializer::with_hooks(fixture.database(), hooks)
+            .materialize(&ChangeIntakeSessionId::new(intake_id));
+
+        assert!(
+            matches!(
+                result,
+                Err(ChangeIntakeMaterializerError::Integrity(_))
+                    | Err(ChangeIntakeMaterializerError::Conflict)
+            ),
+            "mutation {mutation:?} unexpectedly committed: {result:?}"
+        );
+        assert_eq!(fixture.count("change_intake_records"), 0);
+    }
+}
+
+#[tokio::test]
+async fn completed_recovery_does_not_seal_when_confirmation_changes_before_transaction() {
+    let fixture = fixture();
+    let intake_id = confirmed_intake(&fixture).await;
+    let session_id = ChangeIntakeSessionId::new(&intake_id);
+    let materializer = ChangeIntakeMaterializer::new(fixture.database());
+    materializer.materialize(&session_id).unwrap();
+    let repository = ChangeIntakeRepository::new(fixture.database());
+    let committed = repository
+        .find_materialization_intent_for_session(&session_id)
+        .unwrap()
+        .unwrap();
+    fixture
+        .connection()
+        .execute(
+            "UPDATE change_intake_materialization_intents
+             SET status = 'files_installed', state_revision = state_revision + 1
+             WHERE id = ?1",
+            [committed.id.as_str()],
+        )
+        .unwrap();
+    let hooks = Arc::new(MutateConfirmationBeforeSeal {
+        database_path: fixture.database_path(),
+    });
+
+    let result =
+        ChangeIntakeMaterializer::with_hooks(fixture.database(), hooks).materialize(&session_id);
+
+    assert!(matches!(
+        result,
+        Err(ChangeIntakeMaterializerError::Integrity(_))
+            | Err(ChangeIntakeMaterializerError::Conflict)
+    ));
+    let retained = repository
+        .find_materialization_intent(&committed.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.status, MaterializationIntentStatus::FilesInstalled);
+    assert_eq!(fixture.count("change_intake_records"), 1);
+}
+
+#[tokio::test]
 async fn stale_revision_during_claim_is_a_conflict_not_in_progress() {
     let fixture = fixture();
     let intake_id = confirmed_intake(&fixture).await;
@@ -477,6 +552,66 @@ impl ChangeIntakeMaterializationHooks for BumpRevisionBeforeClaim {
                 "UPDATE change_intake_materialization_intents
                  SET state_revision = state_revision + 1 WHERE id = ?1",
                 [intent.id.as_str()],
+            )
+            .unwrap();
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ConfirmationMutation {
+    ProposalHash,
+    RecommendedRoute,
+    OverrideReason,
+    Disposition,
+    SelectedBlueprint,
+}
+
+struct MutateConfirmationAfterAudit {
+    database_path: PathBuf,
+    mutation: ConfirmationMutation,
+}
+
+impl ChangeIntakeMaterializationHooks for MutateConfirmationAfterAudit {
+    fn after_projection_audit(
+        &self,
+        intent: &workbench_api::domain::change_intake::MaterializationIntent,
+    ) {
+        let (column, value) = match self.mutation {
+            ConfirmationMutation::ProposalHash => ("proposal_hash", "tampered-proposal-hash"),
+            ConfirmationMutation::RecommendedRoute => ("recommended_route", "backlog"),
+            ConfirmationMutation::OverrideReason => ("override_reason", "并发篡改确认理由"),
+            ConfirmationMutation::Disposition => {
+                ("current_delivery_disposition", "requires_correction")
+            }
+            ConfirmationMutation::SelectedBlueprint => {
+                ("selected_blueprint_json", "{\"tampered\":true}")
+            }
+        };
+        rusqlite::Connection::open(&self.database_path)
+            .unwrap()
+            .execute(
+                &format!("UPDATE change_intake_confirmations SET {column} = ?1 WHERE id = ?2"),
+                rusqlite::params![value, intent.confirmation_id.as_str()],
+            )
+            .unwrap();
+    }
+}
+
+struct MutateConfirmationBeforeSeal {
+    database_path: PathBuf,
+}
+
+impl ChangeIntakeMaterializationHooks for MutateConfirmationBeforeSeal {
+    fn before_completed_seal(
+        &self,
+        intent: &workbench_api::domain::change_intake::MaterializationIntent,
+    ) {
+        rusqlite::Connection::open(&self.database_path)
+            .unwrap()
+            .execute(
+                "UPDATE change_intake_confirmations
+                 SET proposal_hash = 'tampered-before-seal' WHERE id = ?1",
+                [intent.confirmation_id.as_str()],
             )
             .unwrap();
     }

@@ -242,30 +242,70 @@ async fn committed_file_corruption_creates_a_durable_session_blocker() {
         b"corrupted committed record",
     )
     .unwrap();
+    let before_block = workbench_api::services::change_intake_service::ChangeIntakeService::new(
+        fixture.database(),
+    )
+    .workbench(&ChangeIntakeSessionId::new(&intake_id))
+    .unwrap();
+    assert!(!before_block.integrity.record_current);
 
-    let report = materializer.reconcile_startup().unwrap();
+    let first_report = materializer.reconcile_startup().unwrap();
 
-    assert_eq!(report.failed, 1);
-    assert_eq!(report.integrity_issues, 1);
-    let session = repository
+    assert_eq!(first_report.failed, 1);
+    assert_eq!(first_report.integrity_issues, 1);
+    let first_session = repository
         .find_session(&ChangeIntakeSessionId::new(&intake_id))
         .unwrap()
         .unwrap();
-    assert_eq!(session.status, ChangeIntakeStatus::MaterializationFailed);
-    assert!(session
+    assert_eq!(first_session.status, ChangeIntakeStatus::Completed);
+    assert!(first_session
         .blocked_reason
         .as_deref()
         .is_some_and(contains_chinese));
+    let first_revision = first_session.state_revision;
+
+    let second_report = materializer.reconcile_startup().unwrap();
+
+    assert_eq!(second_report.failed, 1);
+    assert_eq!(second_report.integrity_issues, 1);
+    let second_session = repository
+        .find_session(&ChangeIntakeSessionId::new(&intake_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_session.status, ChangeIntakeStatus::Completed);
+    assert_eq!(second_session.state_revision, first_revision);
+    assert_eq!(second_session.blocked_reason, first_session.blocked_reason);
     let retained = repository
         .find_materialization_intent(&intent.id)
         .unwrap()
         .unwrap();
     assert_eq!(retained.status, MaterializationIntentStatus::Committed);
+    fixture
+        .connection()
+        .execute(
+            "INSERT INTO change_intake_sessions
+             (id, project_id, demand_id, acceptance_id, run_id, task_id, loop_contract_id,
+              source_snapshot_id, restarts_session_id, policy_id, policy_version, policy_hash,
+              policy_acknowledgement_id, presentation_locale, presentation_version,
+              presentation_hash, presentation_acknowledgement_id, status, stage, context_hash,
+              clarification_json, current_proposal_id, selected_route,
+              current_delivery_disposition, blocked_reason, state_revision, draft_path)
+             SELECT 'ci_followup', project_id, demand_id, acceptance_id, run_id, task_id,
+                    loop_contract_id, source_snapshot_id, id, policy_id, policy_version,
+                    policy_hash, policy_acknowledgement_id, presentation_locale,
+                    presentation_version, presentation_hash, presentation_acknowledgement_id,
+                    'created', 'load_context', context_hash, '{}', NULL, NULL, NULL, NULL, 0,
+                    '.ai-dev/change-intake/followup/draft.md'
+             FROM change_intake_sessions WHERE id = ?1",
+            [intake_id.as_str()],
+        )
+        .unwrap();
     let view = workbench_api::services::change_intake_service::ChangeIntakeService::new(
         fixture.database(),
     )
     .workbench(&ChangeIntakeSessionId::new(intake_id))
     .unwrap();
+    assert!(!view.integrity.record_current);
     assert!(!view.execution_allowed);
 }
 
@@ -296,7 +336,7 @@ async fn committed_record_row_corruption_creates_a_durable_session_blocker() {
         .find_session(&ChangeIntakeSessionId::new(&intake_id))
         .unwrap()
         .unwrap();
-    assert_eq!(session.status, ChangeIntakeStatus::MaterializationFailed);
+    assert_eq!(session.status, ChangeIntakeStatus::Completed);
     assert!(session
         .blocked_reason
         .as_deref()
@@ -348,7 +388,7 @@ async fn stale_files_installed_intent_with_mismatched_record_becomes_a_durable_b
         .find_session(&ChangeIntakeSessionId::new(&intake_id))
         .unwrap()
         .unwrap();
-    assert_eq!(session.status, ChangeIntakeStatus::MaterializationFailed);
+    assert_eq!(session.status, ChangeIntakeStatus::Completed);
     assert!(session
         .blocked_reason
         .as_deref()

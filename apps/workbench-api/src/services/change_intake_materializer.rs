@@ -103,6 +103,7 @@ struct PersistedFile {
 #[derive(Debug, Clone, PartialEq)]
 struct AuthoritativeIntent {
     id: ChangeIntakeMaterializationIntentId,
+    confirmation: ChangeIntakeConfirmation,
     confirmation_id: ChangeIntakeConfirmationId,
     subject_hash: String,
     route: crate::domain::change_intake::ChangeRoute,
@@ -123,6 +124,7 @@ pub trait ChangeIntakeMaterializationHooks: Send + Sync {
     fn before_lease_claim(&self, _intent: &MaterializationIntent) {}
     fn after_lease_claimed(&self, _intent: &MaterializationIntent) {}
     fn after_projection_audit(&self, _intent: &MaterializationIntent) {}
+    fn before_completed_seal(&self, _intent: &MaterializationIntent) {}
 }
 
 struct NoopMaterializationHooks;
@@ -342,7 +344,7 @@ impl ChangeIntakeMaterializer {
                 &projection,
                 intent,
                 owner,
-                &authoritative.record,
+                &authoritative,
             );
         }
 
@@ -392,9 +394,17 @@ impl ChangeIntakeMaterializer {
         self.hooks.after_projection_audit(&intent);
         let observed = observe_projection(&project_root, &projection)
             .map_err(ChangeIntakeMaterializerError::Integrity)?;
+        let expected_confirmation = authoritative.confirmation;
         let record = authoritative.record;
         repository
-            .commit_materialization(&intent.id, owner, intent.state_revision, &record, &observed)
+            .commit_materialization(
+                &intent.id,
+                owner,
+                intent.state_revision,
+                &expected_confirmation,
+                &record,
+                &observed,
+            )
             .map_err(map_materialization_db_error)?;
         Ok(MaterializationOutcome::Completed)
     }
@@ -427,6 +437,30 @@ impl ChangeIntakeMaterializer {
         Ok(stored)
     }
 
+    pub fn committed_record_is_current(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+    ) -> Result<bool, ChangeIntakeMaterializerError> {
+        let repository = ChangeIntakeRepository::new(self.db.clone());
+        let intent = repository.find_materialization_intent_for_session(session_id)?;
+        let record_exists = repository.find_record_for_session(session_id)?.is_some();
+        let Some(intent) = intent else {
+            return Ok(!record_exists);
+        };
+        if intent.status != MaterializationIntentStatus::Committed && !record_exists {
+            return Ok(true);
+        }
+        match self.validate_committed(&intent) {
+            Ok(_) => Ok(true),
+            Err(
+                ChangeIntakeMaterializerError::NotFound
+                | ChangeIntakeMaterializerError::Conflict
+                | ChangeIntakeMaterializerError::Integrity(_),
+            ) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     fn reconcile_completed_rows(
         &self,
         repository: &ChangeIntakeRepository,
@@ -434,16 +468,22 @@ impl ChangeIntakeMaterializer {
         projection: &PersistedProjection,
         intent: MaterializationIntent,
         owner: &str,
-        expected_record: &NewChangeIntakeRecord,
+        authoritative: &AuthoritativeIntent,
     ) -> Result<MaterializationOutcome, ChangeIntakeMaterializerError> {
         let stored = repository.find_record_for_session(&intent.session_id)?;
         let consistent = stored
             .as_ref()
-            .is_some_and(|record| record_matches(record, expected_record))
+            .is_some_and(|record| record_matches(record, &authoritative.record))
             && intent.installed_hashes.as_ref() == Some(&projection_hashes(projection))
             && audit_projection(project_root, projection).is_ok();
+        self.hooks.before_completed_seal(&intent);
         let sealed = repository
-            .seal_completed_materialization_intent(&intent.id, owner, intent.state_revision)
+            .seal_completed_materialization_intent(
+                &intent.id,
+                owner,
+                intent.state_revision,
+                &authoritative.confirmation,
+            )
             .map_err(map_materialization_db_error)?;
         if consistent {
             return Ok(MaterializationOutcome::Completed);
@@ -731,6 +771,7 @@ fn authoritative_intent(
     };
     Ok(AuthoritativeIntent {
         id: intent_id,
+        confirmation: confirmation.clone(),
         confirmation_id: confirmation.id.clone(),
         subject_hash,
         route: confirmation.selected_route,

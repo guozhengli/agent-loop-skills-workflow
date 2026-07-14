@@ -36,6 +36,7 @@ use crate::domain::loop_contract::TaskLoopContractTerms;
 use crate::domain::policy::PolicyPresentationReference;
 use crate::policies::change_intake;
 use crate::policies::presentation::bundled_presentation;
+use crate::services::change_intake_materializer::ChangeIntakeMaterializer;
 use crate::services::evidence_service::{EvidenceService, EvidenceServiceError, TaskEvidence};
 use crate::services::source_of_truth_service::{SourceOfTruthError, SourceOfTruthService};
 use crate::verification::runner::VerificationCommand;
@@ -212,6 +213,10 @@ impl ChangeIntakeService {
         let context_current = self
             .recompute_session_context_hash(session_id)
             .is_ok_and(|hash| hash == session.context_hash);
+        let record_current = session.blocked_reason.is_none()
+            && ChangeIntakeMaterializer::new(self.db.clone())
+                .committed_record_is_current(session_id)
+                .unwrap_or(false);
         let questions = clarification_questions(&session.clarification);
         Ok(ChangeIntakeWorkbenchView {
             session,
@@ -221,7 +226,10 @@ impl ChangeIntakeService {
             confirmation,
             materialization_intent,
             record,
-            integrity: ChangeIntakeIntegrityView { context_current },
+            integrity: ChangeIntakeIntegrityView {
+                context_current,
+                record_current,
+            },
             execution_allowed: false,
         })
     }
@@ -808,6 +816,7 @@ pub struct ChangeIntakeQuestionView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChangeIntakeIntegrityView {
     pub context_current: bool,
+    pub record_current: bool,
 }
 
 fn clarification_questions(value: &serde_json::Value) -> Vec<ChangeIntakeQuestionView> {
