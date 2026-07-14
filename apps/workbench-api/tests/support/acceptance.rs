@@ -190,7 +190,7 @@ impl AcceptanceFixture {
         .await
     }
 
-    async fn post_uri(&self, uri: &str, body: Value) -> ApiResponse {
+    pub(crate) async fn post_uri(&self, uri: &str, body: Value) -> ApiResponse {
         let response = self
             .router
             .clone()
@@ -202,6 +202,27 @@ impl AcceptanceFixture {
                     .header("x-workbench-token", TOKEN)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        ApiResponse { status, body }
+    }
+
+    pub(crate) async fn get_uri(&self, uri: &str) -> ApiResponse {
+        let response = self
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .header(header::ORIGIN, ORIGIN)
+                    .body(Body::empty())
                     .unwrap(),
             )
             .await

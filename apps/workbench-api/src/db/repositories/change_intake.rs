@@ -156,6 +156,25 @@ impl ChangeIntakeRepository {
         })
     }
 
+    pub fn list_interactions(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+    ) -> Result<Vec<ChangeIntakeInteraction>, DbError> {
+        self.db.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT id, session_id, sequence, interaction_type, body_json,
+                        made_progress, created_at
+                 FROM change_intake_interactions
+                 WHERE session_id = ?1 ORDER BY sequence",
+            )?;
+            let interactions = statement
+                .query_map([session_id.as_str()], map_interaction)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(DbError::from)?;
+            Ok(interactions)
+        })
+    }
+
     pub fn insert_proposal(
         &self,
         proposal: &ChangeIntakeProposal,

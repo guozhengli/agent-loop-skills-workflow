@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -14,7 +15,9 @@ use crate::db::repositories::ChangeIntakeRepository;
 use crate::db::{Database, DbError};
 use crate::domain::acceptance::{AcceptanceDecision, AcceptanceRecord};
 use crate::domain::change_intake::{
-    ChangeIntakeSession, ChangeIntakeStage, ChangeIntakeStatus, NewChangeIntakeSession,
+    ChangeIntakeConfirmation, ChangeIntakeInteraction, ChangeIntakeProposal, ChangeIntakeRecord,
+    ChangeIntakeSession, ChangeIntakeStage, ChangeIntakeStatus, MaterializationIntent,
+    NewChangeIntakeSession,
 };
 use crate::domain::ids::{
     AcceptanceId, ChangeIntakeInteractionId, ChangeIntakeSessionId, PolicyAcknowledgementId,
@@ -171,6 +174,31 @@ impl ChangeIntakeService {
         Ok(ChangeIntakeRepository::new(self.db.clone()).find_session(session_id)?)
     }
 
+    pub fn workbench(
+        &self,
+        session_id: &ChangeIntakeSessionId,
+    ) -> Result<ChangeIntakeWorkbenchView, ChangeIntakeServiceError> {
+        let repository = ChangeIntakeRepository::new(self.db.clone());
+        let session = repository
+            .find_session(session_id)?
+            .ok_or(ChangeIntakeServiceError::NotFound)?;
+        let interactions = repository.list_interactions(session_id)?;
+        let questions = clarification_questions(&session.clarification);
+        Ok(ChangeIntakeWorkbenchView {
+            session,
+            questions,
+            interactions,
+            current_proposal: None,
+            confirmation: None,
+            materialization_intent: None,
+            record: None,
+            integrity: ChangeIntakeIntegrityView {
+                context_current: true,
+            },
+            execution_allowed: false,
+        })
+    }
+
     pub fn record_clarification(
         &self,
         session_id: &ChangeIntakeSessionId,
@@ -294,6 +322,59 @@ impl ChangeIntakeService {
             .find_for_run(&crate::domain::ids::RunId::new(run_id))?
             .ok_or(ChangeIntakeServiceError::NotFound)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChangeIntakeWorkbenchView {
+    pub session: ChangeIntakeSession,
+    pub questions: Vec<ChangeIntakeQuestionView>,
+    pub interactions: Vec<ChangeIntakeInteraction>,
+    pub current_proposal: Option<ChangeIntakeProposal>,
+    pub confirmation: Option<ChangeIntakeConfirmation>,
+    pub materialization_intent: Option<MaterializationIntent>,
+    pub record: Option<ChangeIntakeRecord>,
+    pub integrity: ChangeIntakeIntegrityView,
+    pub execution_allowed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChangeIntakeQuestionView {
+    pub field: &'static str,
+    pub label: &'static str,
+    pub answered: bool,
+    pub answer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChangeIntakeIntegrityView {
+    pub context_current: bool,
+}
+
+fn clarification_questions(value: &serde_json::Value) -> Vec<ChangeIntakeQuestionView> {
+    let object = value.as_object();
+    [
+        ("change_reason", "为什么需要变更"),
+        ("needed_timing", "何时需要处理"),
+        ("expected_scope", "变化涉及什么范围"),
+        ("expected_outcome", "期望结果是什么"),
+        ("success_criteria", "成功标准是什么"),
+        ("preserved_items", "哪些内容不能改变"),
+    ]
+    .into_iter()
+    .map(|(field, label)| {
+        let answer = object
+            .and_then(|object| object.get(field))
+            .and_then(serde_json::Value::as_str)
+            .filter(|answer| !answer.trim().is_empty())
+            .map(str::to_string);
+        ChangeIntakeQuestionView {
+            field,
+            label,
+            answered: answer.is_some(),
+            answer,
+        }
+    })
+    .collect()
 }
 
 #[derive(Debug)]
