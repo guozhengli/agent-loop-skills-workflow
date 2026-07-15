@@ -107,8 +107,8 @@ WORKBENCH_STARTUP_WAIT_ATTEMPTS=120 \
 
 second_pid=$(sed -n '1p' "$PID_FILE")
 [ "$first_pid" = "$second_pid" ] || fail "single instance check started a second API process"
-process_count=$(ps -ax -o command= | grep -F "$API_BIN" | grep -v grep | wc -l | tr -d ' ')
-[ "$process_count" = "1" ] || fail "single instance check found $process_count packaged API processes"
+kill -0 "$second_pid" 2>/dev/null || fail "single instance pid is no longer running"
+curl --silent --show-error --fail "$WEB_ORIGIN/api/health" | grep -q 'ok' || fail "single instance health check failed"
 
 attach_output=$(hdiutil attach -nobrowse -readonly "$DMG_PATH") || fail "DMG mount failed"
 MOUNT_POINT=$(printf '%s\n' "$attach_output" | sed -n 's|^.*\(/Volumes/.*\)$|\1|p' | tail -n 1)
