@@ -1,8 +1,10 @@
-use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method};
+use axum::body::Body;
+use axum::extract::{Extension, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::Router;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -157,6 +159,13 @@ pub fn build_router() -> Router {
 }
 
 pub fn build_router_with_state(state: AppState) -> Router {
+    build_router_with_state_and_static_web(state, None)
+}
+
+pub fn build_router_with_state_and_static_web(
+    state: AppState,
+    static_web_dir: Option<PathBuf>,
+) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(state.web_origin.clone())
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
@@ -165,7 +174,7 @@ pub fn build_router_with_state(state: AppState) -> Router {
             header::HeaderName::from_static("x-workbench-token"),
         ]);
 
-    Router::new()
+    let router = Router::new()
         .merge(routes::router())
         .with_state(state.clone())
         .layer(cors)
@@ -173,7 +182,100 @@ pub fn build_router_with_state(state: AppState) -> Router {
             state,
             enforce_request_authorization,
         ))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http());
+
+    match static_web_dir {
+        Some(root) => router
+            .fallback(static_web_fallback)
+            .layer(Extension(StaticWebRoot(Arc::new(root)))),
+        None => router,
+    }
+}
+
+#[derive(Clone)]
+struct StaticWebRoot(Arc<PathBuf>);
+
+async fn static_web_fallback(
+    method: Method,
+    uri: Uri,
+    Extension(root): Extension<StaticWebRoot>,
+) -> Response {
+    if !matches!(method, Method::GET | Method::HEAD)
+        || uri.path() == "/api"
+        || uri.path().starts_with("/api/")
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let relative_path = match safe_relative_path(uri.path()) {
+        Some(path) => path,
+        None => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let response = match read_static_file(&root.0, &relative_path).await {
+        Some((path, contents)) => static_file_response(&path, contents),
+        None if !relative_path.starts_with("assets") => {
+            match read_static_file(&root.0, Path::new("index.html")).await {
+                Some((path, contents)) => static_file_response(&path, contents),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    };
+
+    if method == Method::HEAD {
+        let (parts, _) = response.into_parts();
+        Response::from_parts(parts, Body::empty())
+    } else {
+        response
+    }
+}
+
+async fn read_static_file(root: &Path, relative_path: &Path) -> Option<(PathBuf, Vec<u8>)> {
+    let canonical_root = tokio::fs::canonicalize(root).await.ok()?;
+    let canonical_path = tokio::fs::canonicalize(root.join(relative_path))
+        .await
+        .ok()?;
+    if !canonical_path.starts_with(&canonical_root) {
+        return None;
+    }
+    let contents = tokio::fs::read(&canonical_path).await.ok()?;
+    Some((canonical_path, contents))
+}
+
+fn safe_relative_path(uri_path: &str) -> Option<PathBuf> {
+    let path = uri_path.trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
+    let relative = Path::new(path);
+    if relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+    {
+        Some(relative.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn static_file_response(path: &Path, contents: Vec<u8>) -> Response {
+    let content_type = match path.extension().and_then(|extension| extension.to_str()) {
+        Some("css") => "text/css; charset=utf-8",
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    };
+    (
+        [(header::CONTENT_TYPE, HeaderValue::from_static(content_type))],
+        contents,
+    )
+        .into_response()
 }
 
 async fn enforce_request_authorization(

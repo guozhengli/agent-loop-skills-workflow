@@ -1,10 +1,12 @@
 use axum::http::HeaderValue;
 use std::error::Error;
+use std::io;
 use tokio::net::TcpListener;
 use uuid::Uuid;
-use workbench_api::app::{build_router_with_state, AppState};
+use workbench_api::app::{build_router_with_state_and_static_web, AppState};
 use workbench_api::config::WorkbenchConfig;
 use workbench_api::db::Database;
+use workbench_api::runtime::publish_startup_url;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -15,7 +17,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .init();
 
-    let config = WorkbenchConfig::default();
+    let config = WorkbenchConfig::from_environment()?;
     let listener = TcpListener::bind(config.bind_addr).await?;
     let write_token = Uuid::new_v4().simple().to_string();
     let web_origin = HeaderValue::from_str(&config.web_origin)?;
@@ -48,12 +50,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "workbench startup reconciliation completed"
     );
 
-    println!(
-        "Workbench URL: {}#workbench_token={}",
-        config.web_origin, write_token
-    );
+    let startup_url = format!("{}#workbench_token={}", config.web_origin, write_token);
+    publish_startup_url(
+        config.startup_url_file.as_deref(),
+        &startup_url,
+        &mut io::stdout().lock(),
+    )?;
 
-    axum::serve(listener, build_router_with_state(state)).await?;
+    axum::serve(
+        listener,
+        build_router_with_state_and_static_web(state, config.static_web_dir),
+    )
+    .await?;
 
     Ok(())
 }
