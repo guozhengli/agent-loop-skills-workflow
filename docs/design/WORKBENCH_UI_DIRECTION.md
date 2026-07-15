@@ -1,123 +1,127 @@
-# Workbench UI Direction
+# Workbench UI 方向
 
-Date: 2026-07-10
-Status: Accepted baseline
+日期：2026-07-14
 
-## Decision
+状态：已确认基线
 
-Use `prototypes/demand-discovery-workbench.html` as the accepted baseline for the MVP Workbench UI direction.
+## 设计决定
 
-The prototype is a product and interaction reference, not a pixel-final specification. Future implementation may refine spacing, typography, icons, and component details, but should preserve its information architecture and contract-centered interaction model unless a later explicit design decision supersedes this record.
+MVP Workbench 继续以 `prototypes/demand-discovery-workbench.html` 为唯一外层 UI 基线。
 
-## Product Character
+原型是产品信息架构和交互模型的依据，不是像素级最终稿。后续可以调整间距、字体、图标和组件细节，但除非用户再次明确确认新的设计决定，否则必须保留三栏工程工作台、合同中心交互和紧凑的信息密度。
 
-The Workbench should feel closer to the Codex app than to a traditional administration dashboard:
+## 产品气质
 
-- quiet, dense, and engineering-oriented;
-- conversation and decision making remain central;
-- workflow state is always visible without overwhelming the conversation;
-- evidence, contracts, and boundaries are first-class UI objects;
-- no marketing-style hero, decorative dashboard cards, or ornamental data visualization;
-- user attention is reserved for unresolved decisions and required confirmations.
+Workbench 应当更接近 Codex app，而不是传统后台管理系统：
 
-## Desktop Layout
+- 安静、紧凑、工程化；
+- 讨论、决策和当前任务始终处于中心位置；
+- 工作流状态持续可见，但不压过主要操作；
+- 事实源、合同、边界和证据是一级界面对象；
+- 不使用营销式大标题、装饰性仪表盘卡片或无意义数据图表；
+- 只在未解决决策、越界风险和必要确认上占用用户注意力；
+- 所有面向用户的产品文案使用中文，内部提示词、命令、代码、标识符、哈希和原始审计产物可以保留英文。
 
-The accepted desktop structure has three primary regions:
+## 桌面布局
 
-```text
-Project and demand navigation
--> Active loop workspace
--> Source / confirmations / policy inspector
-```
-
-The Discovery workspace adds a fixed domain rail between project navigation and the active conversation. It shows all required policy domains, their current state, and the selected discussion context.
-
-The main workspace contains:
-
-- loop stage and confirmation progress;
-- the current focused question;
-- AI recommendation and alternatives where useful;
-- user response composer;
-- clear indication of the current authority level.
-
-The inspector contains:
-
-- readiness gates;
-- Source of Truth drafts and previews;
-- confirmation checkpoints;
-- fixed policy identity and boundaries;
-- execution lock state.
-
-## Mobile Layout
-
-On narrow screens:
-
-- hide the persistent project sidebar;
-- make policy domains horizontally scrollable;
-- keep the conversation and response composer first;
-- place Source, Gates, and Policy inspector content after the conversation;
-- preserve the execution lock and confirmation state;
-- do not compress the three-column desktop layout into unreadable columns.
-
-## Contract-Centered Interaction Rules
-
-- The UI must show the exact System Loop Contract id and version governing Discovery.
-- Fixed required domains cannot be removed or silently skipped in the UI.
-- Domain states are `confirmed`, `not applicable with reason`, `blocked`, or unresolved.
-- Readiness percentages are navigational only; blocked hard gates remain visibly blocking.
-- Scope, design, Source freeze, delivery plan, and Task Contract confirmations are separate explicit actions.
-- The AI cannot render a user checkpoint as confirmed without a stored user confirmation record.
-- Project execution controls remain disabled while authority is planning-only.
-- Selected demand and executing demand are shown separately.
-- The decision queue contains exceptions and boundary crossings, not routine implementation choices.
-
-## Engineering Board Direction
-
-After Discovery, the Workbench switches from domain-oriented clarification to story/task execution while retaining the same shell.
-
-The Engineering Board should show:
-
-- user stories and internal tasks;
-- dependency and contract state;
-- compact progress strips for planning, execution, verification, review, and evidence;
-- current run and agent state;
-- warnings, failures, and blocking decisions;
-- Change Summary and Evidence access;
-- an explicit lock when the delivery plan or Task Loop Contract is not confirmed.
-
-The board is an execution control surface, not a project-management product. MVP should avoid unrelated scheduling, team assignment, sprint, velocity, and reporting features.
-
-## Visual State Language
+桌面端固定为三个主要区域：
 
 ```text
-green: confirmed or passed
-flashing green: actively running
-amber: in review, warning, or user attention required
-red: failed, blocked, or policy violation
-gray: not started, unavailable, or unresolved
+左侧：项目与需求导航
+中间：当前循环工作区
+右侧：事实源、合同、证据与确认检查器
 ```
 
-Color must never be the only signal. Every state also needs text, an icon, or both.
+整个应用只允许存在一套顶栏、一个项目侧栏和一个右侧检查器。需求发现、合同确认、任务执行、验收和变更受理都在同一个外壳内切换中间内容和检查器内容，不得创建第二套应用框架。
 
-## Prototype Verification
+需求发现工作区可以在中间区域内加入固定领域导航，用于展示必须讨论的需求、架构、UI、测试和决策边界。任务执行工作区改为显示任务列表、阶段进度、运行时间线和证据。
 
-The accepted prototype was verified in desktop and mobile Chrome viewports for:
+## 移动端布局
 
-- fixed domain navigation;
-- policy modal;
-- option selection and readiness update;
-- Source file selection;
-- Source/Gates/Policy inspector tabs;
-- Engineering Board transition;
-- no horizontal overflow at 1440px or 390px;
-- no page or console errors during the tested interactions.
+窄屏下采用单列阅读顺序：
 
-## Deferred Design Decisions
+- 隐藏常驻项目侧栏；
+- 领域导航和变更受理阶段横向滚动；
+- 中间工作区排在右侧检查器之前；
+- 表格、问题和重复条目变为单列；
+- 保留执行锁、合同状态和确认状态；
+- 不把桌面三栏强行压缩成不可读的窄列；
+- 页面不得产生整体横向溢出。
 
-- final icon set and typography;
-- final Markdown editing experience;
-- Source of Truth diff visualization;
-- detailed run log filtering;
-- final screenshot/evidence viewer;
-- accessibility audit and keyboard-navigation completion;
-- design of Change Intake and Acceptance loop screens.
+## 合同中心交互规则
+
+- UI 必须显示当前 System Loop Contract 的准确 id 和版本。
+- 固定讨论领域不能被删除或静默跳过。
+- 领域状态只能是已确认、有理由的不适用、已阻塞或未解决。
+- 就绪百分比只用于导航；硬门禁仍必须明确阻止后续动作。
+- 范围、设计、事实源冻结、交付计划和 Task Loop Contract 分别由用户显式确认。
+- 没有持久化的用户确认记录，AI 不得把任何确认点显示为已确认。
+- 规划权限期间项目执行按钮保持禁用。
+- 当前选中的需求与正在执行的需求必须分开显示。
+- 决策队列只接收例外、越界和高不确定性，不接收日常实现选择。
+
+## 工程看板方向
+
+需求发现完成后，Workbench 在同一外壳内从领域澄清切换到 story/task 执行视图。工程看板应展示：
+
+- 用户故事与内部任务；
+- 依赖、合同和执行权限状态；
+- 规划、执行、验证、审查和证据的紧凑阶段条；
+- 当前运行和 Agent 状态；
+- 警告、失败和阻塞决策；
+- Change Summary 与 Evidence；
+- 交付计划或 Task Loop Contract 未确认时的明确执行锁。
+
+它是执行控制面，不是通用项目管理产品。MVP 不加入排期、人员分配、Sprint、Velocity 或报表功能。
+
+## 验收与变更受理
+
+验收和 Change Intake 继续使用原三栏外壳：
+
+- 右侧证据检查器呈现完整性、验证、审查矩阵、产物和不可变验收记录；
+- 用户请求变更后，必须先确认固定 Change Intake 策略；
+- 中间工作区按“加载上下文、澄清意图、评估影响、推荐路线、用户确认、生成结果、固化记录”推进；
+- AI 可以只读分析并推荐路线，但不能替用户确认路线、确认新合同或启动任务；
+- 只有用户确认的路线能够生成后续控制面对象；
+- 实现修正路线生成替代任务和合同草稿，合同再次由用户确认后才解锁执行；
+- 原验收、旧运行和旧证据保持不可变。旧合同被标记为“已替代”时，历史内容哈希和证据完整性不能因此失效；
+- Change Intake 期间，同一需求的任务执行保持锁定。
+
+## 状态语言
+
+```text
+绿色：已确认或已通过
+闪动绿色：正在运行
+琥珀色：审查中、警告或需要用户处理
+红色：失败、阻塞或策略违规
+灰色：未开始、不可用或未解决
+```
+
+颜色不能是唯一信号，每个状态必须同时包含文字、图标或两者。
+
+## 验证结论
+
+原始基线和当前实现已经在桌面与移动视口验证：
+
+- 固定领域导航、策略确认、选项选择与就绪度更新；
+- 事实源、门禁、合同、证据与 Change Intake 检查器；
+- 工程看板和真实任务运行时间线；
+- 请求变更、六个固定问题、AI 路线建议、用户确认、替代任务生成和新合同确认；
+- 新合同未确认前执行按钮禁用，确认后解锁；
+- 旧合同被替代后，历史运行和证据仍完整有效；
+- 桌面不出现第二套顶栏、侧栏或检查器；
+- 1440px 与 390px 无页面级横向溢出；
+- 测试交互没有产品页面控制台错误。
+
+详细证据见 `docs/reviews/CHANGE_INTAKE_WORKBENCH_VERIFICATION_2026-07-14.md`。
+
+## 暂缓设计项
+
+- 最终字体与完整图标规范；
+- 最终 Markdown 编辑体验；
+- 事实源可视化 diff；
+- 运行日志高级筛选；
+- 更完整的截图与证据查看器；
+- 全量无障碍和键盘导航审计；
+- UI 变更任务的通用自动浏览器验证执行器；
+- 行级 diff 评论、多用户协作和移动端原生应用。

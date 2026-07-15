@@ -1205,7 +1205,7 @@ git commit -m "feat: integrate chinese change intake workbench"
 - Modify: `docs/design/WORKBENCH_UI_DIRECTION.md`
 - Modify: `README.md` only if the local start flow changed
 
-- [ ] **Step 1: Run all automated verification**
+- [x] **Step 1: Run all automated verification**
 
 ```bash
 cd apps/workbench-api
@@ -1220,11 +1220,11 @@ npm run build
 
 Expected: all PASS.
 
-- [ ] **Step 2: Start the real local API and Vite app**
+- [x] **Step 2: Start the real local API and Vite app**
 
 Use existing startup commands and token flow. Do not print or persist the Workbench token in docs or fixtures.
 
-- [ ] **Step 3: Verify desktop UI in the browser**
+- [x] **Step 3: Verify desktop UI in the browser**
 
 At 1440px confirm:
 
@@ -1235,11 +1235,11 @@ At 1440px confirm:
 - route selection, override reason, disposition, confirmation and retry states work;
 - console has no errors.
 
-- [ ] **Step 4: Verify narrow viewport behavior**
+- [x] **Step 4: Verify narrow viewport behavior**
 
 At 390px confirm the main workspace appears before Inspector, stages scroll horizontally, cards become one column and buttons/text do not overflow.
 
-- [ ] **Step 5: Verify the real implementation-correction UI smoke**
+- [x] **Step 5: Verify the real implementation-correction UI smoke**
 
 Use seeded local fixture/fake advisor:
 
@@ -1254,7 +1254,7 @@ Acceptance 请求变更
 -> 执行按钮解锁
 ```
 
-- [ ] **Step 6: Record evidence and commit**
+- [x] **Step 6: Record evidence and commit**
 
 Document exact commands, viewport checks, screenshots/paths if created, console result, remaining out-of-scope browser automation, and the fact that the original prototype remains the UI baseline.
 
@@ -1267,7 +1267,7 @@ git commit -m "docs: verify change intake workbench"
 
 ## Final Verification
 
-- [ ] Backend:
+- [x] Backend:
 
 ```bash
 cd apps/workbench-api
@@ -1275,7 +1275,7 @@ cargo test --tests -- --nocapture
 cargo fmt --check
 ```
 
-- [ ] Frontend:
+- [x] Frontend:
 
 ```bash
 cd apps/workbench-web
@@ -1284,13 +1284,15 @@ npm run typecheck
 npm run build
 ```
 
-- [ ] Repository:
+- [x] Repository:
 
 ```bash
 git diff --check
 git status --short
 ```
 
-- [ ] Confirm no secrets, `.env` contents, Workbench token or Codex credentials were added to tracked files.
-- [ ] Confirm Change Intake never executes project commands and never confirms a route/contract on behalf of the user.
-- [ ] Confirm the outer UI still uses the original three-column Workbench shell.
+- [x] Confirm no secrets, `.env` contents, Workbench token or Codex credentials were added to tracked files.
+- [x] Confirm Change Intake never executes project commands and never confirms a route/contract on behalf of the user.
+- [x] Confirm the outer UI still uses the original three-column Workbench shell.
+
+Task 15 verification result: backend formatting, check, clippy, and all-target tests passed; frontend 15 test files / 120 tests, typecheck, and production build passed. Real desktop and 390px browser flows passed, including replacement-contract confirmation and historical evidence integrity after supersession. Detailed evidence is recorded in `docs/reviews/CHANGE_INTAKE_WORKBENCH_VERIFICATION_2026-07-14.md`.
