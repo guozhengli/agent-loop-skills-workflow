@@ -85,5 +85,5 @@ docs/guides/TEST_MACOS_APP.md                    # 用户测试说明
 - [x] 运行 `npm test && npm run typecheck && npm run build`。
 - [x] 重新生成 `.app/.dmg` 并执行 `scripts/test-macos-app.sh`。
 - [x] 运行 `git diff --check` 和敏感信息扫描。
-- [ ] 提交 `feat: package local macos workbench`。
-- [ ] 不执行 git push。
+- [x] 提交 `feat: package local macos workbench`。
+- [x] 不执行 git push。
