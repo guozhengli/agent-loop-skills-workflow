@@ -66,6 +66,21 @@ async fn replacement_route_closes_a_new_fake_backed_task_loop_without_rewriting_
         ("superseded".into(), "confirmed".into(), "ready".into())
     );
 
+    let historical_evidence = fixture
+        .get_uri(&format!("/api/tasks/{}/evidence", fixture.task_id()))
+        .await;
+    assert_eq!(
+        historical_evidence.body["completion_integrity"]["status"], "valid",
+        "{}",
+        historical_evidence.body
+    );
+    assert_eq!(
+        historical_evidence.body["acceptance_integrity"]["status"], "valid",
+        "{}",
+        historical_evidence.body
+    );
+    assert_eq!(historical_evidence.body["bindings"]["current"], false);
+
     let mut maker = ScriptedFakeAdapter::new(vec![FakeIteration::new(
         AgentProposal::new(
             "完成已确认的实现修正",

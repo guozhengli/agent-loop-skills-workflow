@@ -2,6 +2,7 @@ import { AlertTriangle, Check, CircleDot, FileText, ShieldCheck, TerminalSquare 
 
 import type { TaskEvidence } from "../../api/client";
 import { integrityStatusLabel, statusLabel } from "../../localization/statusLabels";
+import { evidenceTextLabel } from "../../localization/evidenceLabels";
 
 export function ChangeSummaryThread({ evidence }: { evidence: TaskEvidence }) {
   return (
@@ -22,8 +23,8 @@ export function ChangeSummaryThread({ evidence }: { evidence: TaskEvidence }) {
             <div key={item.id} className={`evidence-item ${item.status}`}>
               <EvidenceStatusIcon status={item.status} />
               <span>
-                <strong>{item.title}</strong>
-                <small>{item.summary}</small>
+                <strong>{evidenceTextLabel(item.title)}</strong>
+                <small>{evidenceTextLabel(item.summary)}</small>
               </span>
               <span className="evidence-item-status">{statusLabel(item.status)}</span>
             </div>
@@ -63,7 +64,7 @@ function IterationSummary({ iteration }: { iteration: TaskEvidence["iterations"]
             <div>
               <TerminalSquare size={14} aria-hidden="true" />
               <span>验证</span>
-              <strong>{verificationSummary}</strong>
+              <strong>{evidenceTextLabel(verificationSummary)}</strong>
             </div>
           )}
           {reviewerSummary && (

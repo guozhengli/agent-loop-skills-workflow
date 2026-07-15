@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import type { TaskEvidence, TaskEvidenceArtifact } from "../../api/client";
 import { EvidenceArtifactViewer, isSafeArtifactPath } from "./EvidenceArtifactViewer";
 import { integrityStatusLabel, statusLabel } from "../../localization/statusLabels";
+import { evidenceArtifactLabel, evidenceTextLabel } from "../../localization/evidenceLabels";
 
 export function EvidenceInspector({ evidence }: { evidence: TaskEvidence }) {
   const [selectedPath, setSelectedPath] = useState(evidence.artifacts[0]?.path ?? null);
@@ -37,7 +38,10 @@ export function EvidenceInspector({ evidence }: { evidence: TaskEvidence }) {
           {evidence.evidence_items.map((item) => (
             <div key={item.id} className={statusClass(item.status)}>
               <StatusIcon status={item.status} />
-              <span><strong>{item.title}</strong><small>{item.command ?? item.summary}</small></span>
+              <span>
+                <strong>{evidenceTextLabel(item.title)}</strong>
+                <small>{item.command ?? evidenceTextLabel(item.summary)}</small>
+              </span>
               <em>{statusLabel(item.status)}</em>
             </div>
           ))}
@@ -94,14 +98,14 @@ function Matrix({ title, values }: { title: string; values: Record<string, boole
     <div className="evidence-matrix">
       <strong>{title}</strong>
       {Object.entries(values).map(([label, passed]) => (
-        <div key={label}><StatusIcon status={passed ? "passed" : "failed"} /><span>{label}</span><em>{passed ? "通过" : "失败"}</em></div>
+        <div key={label}><StatusIcon status={passed ? "passed" : "failed"} /><span>{evidenceTextLabel(label)}</span><em>{passed ? "通过" : "失败"}</em></div>
       ))}
     </div>
   );
 }
 
 function ArtifactButton({ artifact, selected, onClick }: { artifact: TaskEvidenceArtifact; selected: boolean; onClick: () => void }) {
-  const label = artifactLabel(artifact.kind);
+  const label = evidenceArtifactLabel(artifact.kind);
   const status = `产物${integrityStatusLabel(artifact.integrity)}`;
   return (
     <button className={selected ? "selected" : ""} type="button" aria-label={`${label} ${status}`} onClick={onClick}>
@@ -124,18 +128,6 @@ function StatusIcon({ status }: { status: string }) {
 
 function statusClass(status: string) {
   return ["passed", "approved", "valid"].includes(status) ? "passed" : ["failed", "invalid"].includes(status) ? "failed" : "neutral";
-}
-
-function artifactLabel(kind: string) {
-  const labels: Record<string, string> = {
-    change_summary: "变更摘要",
-    evidence_manifest: "证据清单",
-    verification_output: "验证输出",
-    reviewer_result: "审查结果",
-    acceptance_record: "验收记录",
-    knowledge_candidate: "知识候选"
-  };
-  return labels[kind] ?? `产物（${kind}）`;
 }
 
 function recordValue(value: unknown) {

@@ -280,14 +280,14 @@ describe("RunWorkspace", () => {
       <RunWorkspace {...workspaceProps({ run: run("blocked"), evidence: evidence("blocked") })} />
     );
     expect(screen.getByText("证据已保留")).toBeInTheDocument();
-    expect(screen.getByText("Verification command: cargo test")).toBeInTheDocument();
+    expect(screen.getByText("验证命令：cargo test")).toBeInTheDocument();
 
     for (const status of ["failed", "cancelled"] as const) {
       rerender(
         <RunWorkspace {...workspaceProps({ run: run(status), evidence: evidence(status) })} />
       );
       expect(screen.getByText("证据已保留")).toBeInTheDocument();
-      expect(screen.getByText("Verification command: cargo test")).toBeInTheDocument();
+      expect(screen.getByText("验证命令：cargo test")).toBeInTheDocument();
     }
   });
 

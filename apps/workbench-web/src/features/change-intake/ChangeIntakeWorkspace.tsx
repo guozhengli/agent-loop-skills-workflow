@@ -26,6 +26,7 @@ export interface ChangeIntakeWorkspaceActions {
   onResume: () => void;
   onCancel: () => void;
   onBack: () => void;
+  onContinue: (view: ChangeIntakeWorkbenchView) => void;
 }
 
 interface Props {
@@ -37,6 +38,7 @@ interface Props {
 
 export function ChangeIntakeWorkspace({ view, actions, pendingAction, error }: Props) {
   const proposal = view.current_proposal;
+  const materializationPending = pendingAction === "materialize" || pendingAction === "retry";
   const [selectedRoute, setSelectedRoute] = useState<ChangeRoute | null>(null);
   useEffect(() => {
     setSelectedRoute(view.session.selected_route ?? proposal?.recommended_route ?? null);
@@ -136,10 +138,10 @@ export function ChangeIntakeWorkspace({ view, actions, pendingAction, error }: P
               <button
                 className="primary-action"
                 type="button"
-                disabled={view.session.status === "materializing" || pendingAction !== null}
+                disabled={pendingAction !== null}
                 onClick={actions.onMaterialize}
               >
-                {view.session.status === "materializing"
+                {materializationPending
                   ? <><LoaderCircle className="spin" size={14} /> 正在生成</>
                   : "生成变更结果"}
               </button>
@@ -151,9 +153,22 @@ export function ChangeIntakeWorkspace({ view, actions, pendingAction, error }: P
         )}
 
         {view.record && (
-          <ChangeIntakeRecordView record={view.record} current={view.integrity.record_current} />
+          <>
+            <ChangeIntakeRecordView record={view.record} current={view.integrity.record_current} />
+            <div className="change-record-next-action">
+              <button type="button" className="primary-action" onClick={() => actions.onContinue(view)}>
+                {continuationLabel(view.record.selected_route)}
+              </button>
+            </div>
+          </>
         )}
       </div>
     </div>
   );
+}
+
+function continuationLabel(route: ChangeRoute) {
+  if (route === "implementation_correction") return "查看新任务合同";
+  if (route === "current_demand_change") return "继续需求发现";
+  return "返回需求工作区";
 }

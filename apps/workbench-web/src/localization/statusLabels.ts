@@ -135,7 +135,7 @@ const changeIntakeStatuses: Record<string, string> = {
   clarifying: "变更澄清中",
   assessing: "影响评估中",
   awaiting_route_confirmation: "等待路线确认",
-  materializing: "正在生成变更结果",
+  materializing: "等待生成变更结果",
   materialization_failed: "变更结果生成失败",
   completed: "已完成",
   blocked: "已阻塞",

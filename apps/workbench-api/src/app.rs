@@ -86,7 +86,7 @@ impl AppState {
         )
     }
 
-    fn with_runtime_factory_and_change_intake_advisor(
+    pub fn with_runtime_factory_and_change_intake_advisor(
         db: Database,
         write_token: String,
         web_origin: HeaderValue,

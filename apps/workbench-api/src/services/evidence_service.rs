@@ -1874,7 +1874,8 @@ fn contract_hash(connection: &rusqlite::Connection, contract_id: &str) -> Result
         "SELECT json_object(
            'id', id, 'project_id', project_id, 'demand_id', demand_id, 'task_id', task_id,
            'source_snapshot_id', source_snapshot_id, 'source_snapshot_hash', source_snapshot_hash,
-           'task_context_hash', task_context_hash, 'version', version, 'status', status,
+           'task_context_hash', task_context_hash, 'version', version, 'status',
+           CASE WHEN status = 'superseded' THEN 'confirmed' ELSE status END,
            'loop_type', loop_type, 'goal', goal, 'inputs', json(inputs_json),
            'allowed_actions', json(allowed_actions_json),
            'forbidden_actions', json(forbidden_actions_json),

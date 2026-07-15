@@ -755,6 +755,49 @@ describe("AppShell", () => {
     expect(inspector.queryByRole("button", { name: "前后差异" })).not.toBeInTheDocument();
   });
 
+  it("refreshes the demand and opens the replacement contract after materialization", async () => {
+    const restored = changeRequestedEvidence();
+    const completedIntake = completedChangeIntakeView();
+    const oldContract = {
+      ...confirmedContract(),
+      status: "superseded" as const,
+      execution_authorized: false
+    };
+    const replacement = {
+      ...createContract(),
+      id: "contract_replacement_1",
+      task_id: "task_replacement_1",
+      task_title: "修正实现偏差",
+      task_body: "仅修正实现并恢复已确认行为",
+      status: "draft" as const,
+      execution_authorized: false
+    };
+    const listLoopContracts = vi.fn()
+      .mockResolvedValueOnce([confirmedContract()])
+      .mockResolvedValueOnce([oldContract, replacement]);
+    const api = executionShellApi({
+      getTaskEvidence: vi.fn().mockImplementation((taskId: string) =>
+        Promise.resolve(taskId === "task_replacement_1"
+          ? pendingEvidence("task_replacement_1")
+          : restored)
+      ),
+      listLoopContracts,
+      getChangeIntakeForAcceptance: vi.fn().mockResolvedValue(completedIntake),
+      getChangeIntake: vi.fn().mockResolvedValue(completedIntake)
+    });
+    render(<AppShell api={api} />);
+
+    await screen.findByText("已通过");
+    fireEvent.click(screen.getByRole("button", { name: "证据" }));
+    fireEvent.click(await screen.findByRole("button", { name: "继续变更受理" }));
+    fireEvent.click(await screen.findByRole("button", { name: "查看新任务合同" }));
+
+    expect(await screen.findByRole("heading", { name: "修正实现偏差" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "确认任务循环合同" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "运行任务" })).toBeDisabled();
+    expect(listLoopContracts).toHaveBeenCalledTimes(2);
+  });
+
   it("unbinds the active run stream when another demand is selected", async () => {
     const secondDemand = { ...demand, id: "demand_2", title: "Second demand", status: "planned" };
     const secondSnapshot = {
@@ -995,6 +1038,35 @@ function changeIntakeView(): ChangeIntakeWorkbenchView {
     integrity: { context_current: true, record_current: false },
     execution_allowed: false
   };
+}
+
+function completedChangeIntakeView(): ChangeIntakeWorkbenchView {
+  const value = changeIntakeView();
+  value.session.status = "completed";
+  value.session.stage = "finalize_record";
+  value.record = {
+    id: "record_1",
+    session_id: value.session.id,
+    project_id: value.session.project_id,
+    demand_id: value.session.demand_id,
+    acceptance_id: value.session.acceptance_id,
+    confirmation_id: "confirmation_1",
+    selected_route: "implementation_correction",
+    current_delivery_disposition: null,
+    proposal_hash: "proposal-hash",
+    context_hash: value.session.context_hash,
+    output_refs: {
+      replacement_task_id: "task_replacement_1",
+      replacement_contract_id: "contract_replacement_1"
+    },
+    presentation: value.session.presentation,
+    presentation_acknowledgement_id: value.session.presentation_acknowledgement_id,
+    record_path: ".ai-dev/change-intake/demand_1/intake_1/record.md",
+    record_hash: "record-hash",
+    created_at: "2026-07-14 10:00:00"
+  };
+  value.integrity.record_current = true;
+  return value;
 }
 
 function changeIntakePolicy(): SystemLoopPolicy {

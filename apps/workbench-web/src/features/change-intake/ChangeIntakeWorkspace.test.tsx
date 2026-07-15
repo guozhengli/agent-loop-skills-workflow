@@ -108,6 +108,31 @@ describe("嵌入式变更受理工作区", () => {
     }));
   });
 
+  it("路线确认后仍允许用户显式启动变更结果生成", () => {
+    const onMaterialize = vi.fn();
+    const confirmed = proposalView();
+    confirmed.session.status = "materializing";
+    confirmed.session.stage = "materialize";
+    confirmed.confirmation = confirmation(confirmed);
+
+    const { rerender } = renderWorkspace(confirmed, { onMaterialize });
+
+    const generate = screen.getByRole("button", { name: "生成变更结果" });
+    expect(generate).toBeEnabled();
+    fireEvent.click(generate);
+    expect(onMaterialize).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <ChangeIntakeWorkspace
+        view={confirmed}
+        actions={actions({ onMaterialize })}
+        pendingAction="materialize"
+        error={null}
+      />
+    );
+    expect(screen.getByRole("button", { name: "正在生成" })).toBeDisabled();
+  });
+
   it("覆盖生成中、失败重试和不可变完成记录，且不创建第二套应用外壳", () => {
     const onRetryMaterialization = vi.fn();
     const failed = proposalView();
@@ -174,6 +199,7 @@ describe("嵌入式变更受理工作区", () => {
     const record = screen.getByRole("region", { name: "不可变变更受理记录" });
     expect(record).toHaveTextContent("record_1");
     expect(record).toHaveTextContent("task_replacement_1");
+    expect(screen.getByRole("button", { name: "查看新任务合同" })).toBeInTheDocument();
     expect(within(record).queryByRole("textbox")).not.toBeInTheDocument();
     expect(container.querySelector(".topbar")).toBeNull();
     expect(container.querySelector(".project-sidebar")).toBeNull();
@@ -205,6 +231,7 @@ function actions(overrides: Partial<ChangeIntakeWorkspaceActions> = {}): ChangeI
     onResume: vi.fn(),
     onCancel: vi.fn(),
     onBack: vi.fn(),
+    onContinue: vi.fn(),
     ...overrides
   };
 }

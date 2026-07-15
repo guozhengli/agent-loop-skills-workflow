@@ -163,6 +163,9 @@ describe("AcceptanceBar", () => {
     const evidence = evidenceFixture();
     evidence.acceptance = acceptanceRecord("change_requested", "需要恢复已确认行为");
     const changePolicy = changeIntakeSystemPolicy();
+    Reflect.deleteProperty(changePolicy.presentation.sections, "authority");
+    changePolicy.presentation.sections.routes = ["实现修正", "当前需求变更", "转入待办", "拆分为新需求"];
+    changePolicy.presentation.sections.stages = ["加载上下文", "澄清意图", "评估影响", "推荐路线", "用户确认", "生成后续对象", "固化记录"];
     const actions = acceptanceActions({
       getChangeIntakePolicy: vi.fn().mockResolvedValue(changePolicy),
       getPolicyAcknowledgementStatus: vi.fn().mockResolvedValue({
@@ -179,7 +182,8 @@ describe("AcceptanceBar", () => {
     render(<AcceptanceBar projectId="project_1" evidence={evidence} actions={actions} onEvidenceChange={vi.fn()} />);
 
     expect(await screen.findByText(changePolicy.presentation.sections.goal)).toBeInTheDocument();
-    expect(screen.getByText("只允许写入受控规划对象")).toBeInTheDocument();
+    expect(screen.getByText("实现修正、当前需求变更、转入待办、拆分为新需求")).toBeInTheDocument();
+    expect(screen.getByText("加载上下文、澄清意图、评估影响、推荐路线、用户确认、生成后续对象、固化记录")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "启动变更受理" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "确认变更受理策略" }));
     await waitFor(() => expect(actions.acknowledgePolicy).toHaveBeenCalledWith(

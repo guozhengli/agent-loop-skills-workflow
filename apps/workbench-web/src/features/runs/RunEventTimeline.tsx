@@ -2,6 +2,7 @@ import { Bot, CheckCircle2, ChevronDown, ChevronRight, CircleDot, ShieldCheck } 
 import { useState } from "react";
 
 import type { RunStreamEvent } from "./runEventStream";
+import { evidenceTextLabel, machineStatusLabel } from "../../localization/evidenceLabels";
 
 const EVENT_LABELS: Record<string, string> = {
   run_prepared: "运行已准备",
@@ -16,6 +17,7 @@ const EVENT_LABELS: Record<string, string> = {
   review_started: "开始独立审查",
   review_completed: "独立审查完成",
   iteration_disposition: "已记录迭代处置",
+  iteration_prepared: "本次迭代已准备",
   iteration_persisted: "迭代证据已持久化",
   run_passed: "运行已通过",
   run_failed: "运行失败",
@@ -102,8 +104,11 @@ function humanize(value: string) {
 function eventSummary(data: unknown) {
   if (!data || typeof data !== "object") return "已持久化的运行事件";
   const payload = data as Record<string, unknown>;
-  for (const key of ["reason", "summary", "status", "disposition"]) {
-    if (typeof payload[key] === "string" && payload[key]) return payload[key] as string;
+  for (const key of ["reason", "summary"]) {
+    if (typeof payload[key] === "string" && payload[key]) return evidenceTextLabel(payload[key] as string);
+  }
+  for (const key of ["status", "disposition"]) {
+    if (typeof payload[key] === "string" && payload[key]) return machineStatusLabel(payload[key] as string);
   }
   if (typeof payload.sequence === "number") return `第 ${payload.sequence} 次迭代`;
   return "已持久化的运行事件";

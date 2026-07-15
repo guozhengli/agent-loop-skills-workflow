@@ -25,6 +25,11 @@ export function AcceptancePolicyGate({
   unavailableCopy?: string;
   actionLabel?: string;
 }) {
+  const authority = presentation?.sections.authority ?? [];
+  const confirmations = presentation?.sections.confirmations ?? [];
+  const forbiddenOperations = presentation?.sections.forbidden_operations ?? [];
+  const routes = stringSection(presentation?.sections.routes);
+  const stages = stringSection(presentation?.sections.stages);
   return (
     <section className="acceptance-policy-gate">
       <header><ShieldCheck size={15} aria-hidden="true" /><strong>{title}</strong></header>
@@ -37,14 +42,20 @@ export function AcceptancePolicyGate({
       </div>
       {presentation && (
         <div className="acceptance-policy-boundaries">
-          {presentation.sections.authority.map((item) => (
+          {authority.map((item) => (
             <p key={item}><Check size={12} aria-hidden="true" /><span><strong>授权边界</strong>{item}</span></p>
           ))}
-          {presentation.sections.forbidden_operations.map((item) => (
+          {routes.length > 0 && (
+            <p><Check size={12} aria-hidden="true" /><span><strong>可选路线</strong>{routes.join("、")}</span></p>
+          )}
+          {stages.length > 0 && (
+            <p><FileKey2 size={12} aria-hidden="true" /><span><strong>固定阶段</strong>{stages.join("、")}</span></p>
+          )}
+          {forbiddenOperations.map((item) => (
             <p key={item}><X size={12} aria-hidden="true" /><span><strong>禁止事项</strong>{item}</span></p>
           ))}
-          {presentation.sections.confirmations.length > 0 && (
-            <p><FileKey2 size={12} aria-hidden="true" /><span><strong>必须由用户确认</strong>{presentation.sections.confirmations.join("、")}</span></p>
+          {confirmations.length > 0 && (
+            <p><FileKey2 size={12} aria-hidden="true" /><span><strong>必须由用户确认</strong>{confirmations.join("、")}</span></p>
           )}
         </div>
       )}
@@ -55,4 +66,10 @@ export function AcceptancePolicyGate({
       </button>
     </section>
   );
+}
+
+function stringSection(value: unknown) {
+  return Array.isArray(value) && value.every((item) => typeof item === "string")
+    ? value
+    : [];
 }

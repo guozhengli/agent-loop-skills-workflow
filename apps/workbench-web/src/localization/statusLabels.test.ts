@@ -65,6 +65,7 @@ describe("中文状态映射", () => {
     for (const value of statuses) {
       expect(changeIntakeStatusLabel(value)).not.toContain("未知状态");
     }
+    expect(changeIntakeStatusLabel("materializing")).toBe("等待生成变更结果");
     for (const value of stages) {
       expect(changeIntakeStageLabel(value)).not.toContain("未知状态");
     }

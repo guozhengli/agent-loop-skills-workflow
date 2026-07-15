@@ -469,6 +469,31 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
     execution.updateEvidence(nextEvidence);
   }
 
+  async function handleContinueAfterChangeIntake(
+    view: import("../api/client").ChangeIntakeWorkbenchView
+  ) {
+    if (!selectedDemandId || !view.record) return;
+    setLoadingContext(true);
+    setError(null);
+    try {
+      await refreshDemandContext(selectedDemandId);
+      if (view.record.selected_route === "implementation_correction") {
+        const replacementTaskId = view.record.output_refs.replacement_task_id;
+        if (typeof replacementTaskId !== "string" || !replacementTaskId) {
+          throw new Error("变更记录缺少新任务引用，无法继续合同确认。");
+        }
+        setSelectedTaskId(replacementTaskId);
+      } else {
+        setSelectedTaskId(null);
+      }
+      setWorkspaceMode({ kind: "demand" });
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setLoadingContext(false);
+    }
+  }
+
   const workspaceContent = (() => {
     if (booting || loadingContext) return <LoadingWorkspace />;
     if (showProjectRegistration || !selectedProject) {
@@ -492,7 +517,8 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
               ...changeIntake.actions,
               onBack: () => setWorkspaceMode(activeTaskId
                 ? { kind: "run", taskId: activeTaskId }
-                : { kind: "demand" })
+                : { kind: "demand" }),
+              onContinue: (view) => void handleContinueAfterChangeIntake(view)
             }}
             pendingAction={changeIntake.pendingAction}
             error={changeIntake.error}
@@ -532,7 +558,9 @@ export function AppShell({ api = defaultApi }: { api?: WorkbenchApi }) {
       return (
         <LoopContractReviewPage
           contracts={contracts}
+          preferredTaskId={activeTaskId}
           submitting={submitting}
+          onSelectTask={setSelectedTaskId}
           onConfirm={handleConfirmContract}
           onRun={handleRunTask}
         />

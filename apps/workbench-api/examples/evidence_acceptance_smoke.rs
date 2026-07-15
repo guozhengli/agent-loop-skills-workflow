@@ -16,12 +16,17 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 
 use workbench_api::agent::adapter::{AdapterAvailabilityStatus, AgentAdapter};
+use workbench_api::agent::change_intake_advisor::{
+    ChangeIntakeAdvisor, ChangeIntakeAdvisorError, ChangeIntakeAdvisorInput,
+    ChangeIntakeAdvisorOutput,
+};
 use workbench_api::agent::codex_cli::{CodexCliAdapter, CodexCliConfig};
 use workbench_api::agent::codex_reviewer::{CodexCliReviewer, CodexCliReviewerConfig};
 use workbench_api::app::{build_router_with_state, AppState};
 use workbench_api::db::repositories::{
     DeliveryPlanRepository, DemandRepository, LoopContractRepository,
-    PolicyAcknowledgementRepository, ProjectRepository, SystemLoopPolicyRepository,
+    PolicyAcknowledgementRepository, PolicyPresentationAcknowledgementRepository,
+    ProjectRepository, SystemLoopPolicyRepository, SystemPolicyPresentationRepository,
 };
 use workbench_api::db::Database;
 use workbench_api::domain::discovery::{
@@ -35,6 +40,7 @@ use workbench_api::orchestration::runtime::{
     RunCancellation, RuntimeCapabilities, RuntimeError, TaskRuntimeBundle, TaskRuntimeFactory,
 };
 use workbench_api::policies::demand_discovery;
+use workbench_api::policies::presentation::bundled_presentation;
 use workbench_api::services::contract_service::ContractService;
 use workbench_api::services::discovery_service::DiscoveryService;
 use workbench_api::services::project_service::ProjectService;
@@ -63,8 +69,8 @@ impl Scenario {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Accept => "Accept",
-            Self::ChangeRequested => "Change requested",
+            Self::Accept => "接受",
+            Self::ChangeRequested => "请求变更",
         }
     }
 }
@@ -81,11 +87,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let SeededWorkbench { _temp, state } = seed_workbench(scenario)?;
     let listener = TcpListener::bind(BIND_ADDR).await?;
     let write_token = Uuid::new_v4().simple().to_string();
-    let state = AppState::with_runtime_factory(
+    let state = AppState::with_runtime_factory_and_change_intake_advisor(
         state.db,
         write_token.clone(),
         HeaderValue::from_static(WEB_ORIGIN),
         state.factory,
+        state.change_intake_advisor,
     )?;
 
     println!("Workbench URL: {WEB_ORIGIN}#workbench_token={write_token}");
@@ -102,6 +109,7 @@ struct SeededWorkbench {
 struct SeededState {
     db: Database,
     factory: Arc<dyn TaskRuntimeFactory>,
+    change_intake_advisor: Arc<dyn ChangeIntakeAdvisor>,
 }
 
 fn seed_workbench(scenario: Scenario) -> Result<SeededWorkbench, Box<dyn Error>> {
@@ -114,15 +122,24 @@ fn seed_workbench(scenario: Scenario) -> Result<SeededWorkbench, Box<dyn Error>>
     SystemLoopPolicyRepository::new(db.clone()).upsert(&discovery_policy)?;
 
     let project = ProjectService::new(ProjectRepository::new(db.clone())).register_project(
-        &format!("Evidence acceptance smoke: {}", scenario.label()),
+        &format!("证据与验收演示：{}", scenario.label()),
         &project_root,
     )?;
     PolicyAcknowledgementRepository::new(db.clone())
         .acknowledge(&project.id, &discovery_policy.reference())?;
+    let discovery_presentation = bundled_presentation(
+        &discovery_policy.policy_id,
+        &discovery_policy.version,
+        "zh-CN",
+    )?
+    .ok_or_else(|| invalid_data("需求发现中文策略展示缺失"))?;
+    SystemPolicyPresentationRepository::new(db.clone()).upsert(&discovery_presentation)?;
+    PolicyPresentationAcknowledgementRepository::new(db.clone())
+        .acknowledge(&project.id, &discovery_presentation.reference)?;
     let demand = DemandRepository::new(db.clone()).create(
         &project.id,
-        &format!("{} evidence acceptance path", scenario.label()),
-        "Run one bounded backend-only task and review its deterministic evidence",
+        &format!("{}证据验收闭环", scenario.label()),
+        "运行一个边界明确的后端任务，并检查其确定性证据与变更受理路径。",
     )?;
 
     let discovery = DiscoveryService::new(db.clone());
@@ -160,11 +177,91 @@ fn seed_workbench(scenario: Scenario) -> Result<SeededWorkbench, Box<dyn Error>>
         checker_response_template,
         contract.task_id,
     ));
+    let change_intake_advisor: Arc<dyn ChangeIntakeAdvisor> = match scenario {
+        Scenario::ChangeRequested => Arc::new(SmokeChangeIntakeAdvisor),
+        Scenario::Accept => Arc::new(SmokeChangeIntakeAdvisor),
+    };
 
     Ok(SeededWorkbench {
         _temp: temp,
-        state: SeededState { db, factory },
+        state: SeededState {
+            db,
+            factory,
+            change_intake_advisor,
+        },
     })
+}
+
+struct SmokeChangeIntakeAdvisor;
+
+impl ChangeIntakeAdvisor for SmokeChangeIntakeAdvisor {
+    fn analyze(
+        &self,
+        input: ChangeIntakeAdvisorInput,
+    ) -> Result<ChangeIntakeAdvisorOutput, ChangeIntakeAdvisorError> {
+        let mut output: ChangeIntakeAdvisorOutput = serde_json::from_value(json!({
+            "context_hash": input.context_hash,
+            "summary": "建议修正已确认范围内的实现偏差。",
+            "recommended_route": "implementation_correction",
+            "rationale": "需求、架构、权限和决策边界均未变化，只需生成受控替代任务。",
+            "impact": {
+                "requirements": {"classification": "preserved", "reason": "需求保持不变。"},
+                "architecture": {"classification": "preserved", "reason": "架构保持不变。"},
+                "ui": {"classification": "implementation_gap", "reason": "实现需要恢复已确认界面行为。"},
+                "testing": {"classification": "implementation_gap", "reason": "需要重新执行确定性验证。"},
+                "permissions": {"classification": "preserved", "reason": "权限边界保持不变。"},
+                "decision_boundary": {"classification": "preserved", "reason": "AI 自决策边界保持不变。"}
+            },
+            "preserved_items": ["需求", "架构", "权限边界", "决策边界"],
+            "changed_items": ["实现", "测试证据"],
+            "route_blueprints": {
+                "implementation_correction": {
+                    "available": true,
+                    "unavailable_reason": null,
+                    "blueprint": {
+                        "replacement_story": {
+                            "title": "修正当前实现",
+                            "body": "恢复已确认行为并保留原始验收历史。",
+                            "acceptance_criteria": ["原验收标准全部通过", "旧运行与证据保持不可变"]
+                        },
+                        "replacement_task": {
+                            "title": "修正实现偏差",
+                            "body": "仅修改已确认范围内的实现并补齐验证。",
+                            "goal": "恢复已确认行为",
+                            "verification_commands": ["cargo test"]
+                        },
+                        "contract_scope": {
+                            "allowed_actions": ["修改实现和测试"],
+                            "forbidden_actions": ["改变需求、架构、权限或历史记录"],
+                            "human_decision_points": ["需要改变产品决定时停止并询问用户"]
+                        }
+                    }
+                },
+                "current_demand_change": {
+                    "available": false,
+                    "unavailable_reason": "当前需求没有发生实质变化。",
+                    "domain_plan": null
+                },
+                "backlog": {
+                    "available": false,
+                    "unavailable_reason": "该变化不是后续增强。",
+                    "draft_demand": null,
+                    "requires_correction_blueprint": null
+                },
+                "new_demand": {
+                    "available": false,
+                    "unavailable_reason": "该变化不构成独立新需求。",
+                    "draft_demand": null,
+                    "requires_correction_blueprint": null
+                }
+            },
+            "missing_questions": []
+        }))
+        .map_err(|error| ChangeIntakeAdvisorError::InvalidOutput(error.to_string()))?;
+        output.context_hash = input.context_hash.clone();
+        output.validate_for(&input)?;
+        Ok(output)
+    }
 }
 
 #[derive(Clone)]
@@ -294,13 +391,13 @@ fn complete_discovery(
     service.create_delivery_plan(
         session_id,
         NewDeliveryPlan::new(vec![NewDiscoveryStory::new(
-            "Codex-backed evidence slice",
-            "Deliver one bounded and independently checked task",
-            vec!["README contains the accepted completion marker"],
+            "Codex 驱动的证据闭环",
+            "交付一个边界明确且经过独立检查的任务",
+            vec!["README 包含已确认的完成标记"],
             vec![NewDiscoveryTask::new(
-                "Implement the vertical slice marker",
-                "Update only the confirmed README marker and prove it with cargo test",
-                "Close the bounded Codex-backed task loop",
+                "实现垂直切片完成标记",
+                "只更新已确认的 README 标记，并使用 cargo test 证明结果",
+                "闭合边界明确的 Codex 驱动任务循环",
             )],
         )]),
     )?;
@@ -316,7 +413,7 @@ fn complete_discovery(
     service.record_discovery_evidence(
         session_id,
         "final_discovery_report",
-        "All fixed discovery outputs and decision boundaries are confirmed",
+        "所有固定需求发现输出与决策边界均已确认",
         json!({}),
     )?;
     service.complete_discovery(session_id)?;
@@ -326,7 +423,7 @@ fn complete_discovery(
 fn checker_response_for(terms: &TaskLoopContractTerms) -> Value {
     json!({
         "status": "approved",
-        "summary": "The isolated implementation and deterministic verification satisfy the confirmed contract",
+        "summary": "隔离实现与确定性验证满足已确认合同",
         "findings": [],
         "criterion_results": terms.success_criteria.iter().map(|criterion| json!({
             "criterion": criterion,
@@ -382,7 +479,7 @@ fi
 
 if [ "$sandbox" = 'read-only' ]; then
   cat > "$out" <<'JSON'
-{"goal":"Close the bounded Codex-backed task loop","current_understanding":{"scope":"README.md only"},"planned_steps":["Write the confirmed completion marker","Run the confirmed backend verification"],"expected_files":["README.md"],"requested_actions":[{"class":"modify_project_files","target":"README.md"},{"class":"run_verification","target":"cargo test"}],"verification_intent":{"command":"cargo test"},"known_uncertainty":{},"contract_clauses":["Modify product and test files required by this task"],"material_decisions":[{"decision_class":"autonomous","category":"implementation_order","decision":"Update README.md before verification","rationale":"Routine implementation order is delegated by the confirmed contract","authority_source":"contract.decision_boundary.autonomous_decisions"}]}
+{"goal":"闭合边界明确的 Codex 驱动任务循环","current_understanding":{"scope":"仅修改 README.md"},"planned_steps":["写入已确认的完成标记","运行已确认的后端验证"],"expected_files":["README.md"],"requested_actions":[{"class":"modify_project_files","target":"README.md"},{"class":"run_verification","target":"cargo test"}],"verification_intent":{"command":"cargo test"},"known_uncertainty":{},"contract_clauses":["修改任务所需的产品与测试文件"],"material_decisions":[{"decision_class":"autonomous","category":"implementation_order","decision":"先更新 README.md 再执行验证","rationale":"已确认合同授权 AI 自行决定常规实现顺序","authority_source":"contract.decision_boundary.autonomous_decisions"}]}
 JSON
   printf '%s\n' '{"type":"thread.started","thread_id":"smoke-plan"}'
   printf '%s\n' '{"type":"turn.started"}'
@@ -392,7 +489,7 @@ fi
 
 printf 'accepted vertical slice\n' > README.md
 cat > "$out" <<'JSON'
-{"summary":"Updated the authorized README file","change_summary":"README.md now contains the accepted vertical slice marker","completion_recommended":true}
+{"summary":"已更新授权范围内的 README 文件","change_summary":"README.md 现在包含已确认的垂直切片完成标记","completion_recommended":true}
 JSON
 printf '%s\n' '{"type":"thread.started","thread_id":"smoke-exec"}'
 printf '%s\n' '{"type":"turn.started"}'

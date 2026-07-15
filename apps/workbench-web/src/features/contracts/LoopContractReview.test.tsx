@@ -52,6 +52,7 @@ describe("LoopContractReview", () => {
       <LoopContractReview
         contracts={[contract("draft")]}
         submitting={false}
+        onSelectTask={vi.fn()}
         onConfirm={onConfirm}
         onRun={vi.fn()}
       />
@@ -64,7 +65,7 @@ describe("LoopContractReview", () => {
     expect(screen.getByText("Boundary is exceeded")).toBeInTheDocument();
     expect(screen.getByText("Scope must change")).toBeInTheDocument();
     expect(screen.getByText("Ready for acceptance")).toBeInTheDocument();
-    expect(screen.getByText((_, node) => node?.tagName === "CODE" && Boolean(node.textContent?.includes("bounded_automatic_repair")))).toBeInTheDocument();
+    expect(screen.getByText("边界内自动修复")).toBeInTheDocument();
     expect(screen.getByText("3600s")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "确认任务循环合同" }));
     expect(onConfirm).toHaveBeenCalledWith("contract_1");
@@ -73,11 +74,37 @@ describe("LoopContractReview", () => {
       <LoopContractReview
         contracts={[contract("confirmed")]}
         submitting={false}
+        onSelectTask={vi.fn()}
         onConfirm={onConfirm}
         onRun={vi.fn()}
       />
     );
     expect(screen.getByRole("button", { name: "运行任务" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: "确认任务循环合同" })).not.toBeInTheDocument();
+  });
+
+  it("将任务选择同步给 Workbench 以便回看旧运行和验收", () => {
+    const oldContract = contract("confirmed");
+    const replacement = {
+      ...contract("draft"),
+      id: "contract_2",
+      task_id: "task_2",
+      task_title: "修正实现偏差"
+    };
+    const onSelectTask = vi.fn();
+    render(
+      <LoopContractReview
+        contracts={[oldContract, replacement]}
+        preferredTaskId="task_2"
+        submitting={false}
+        onSelectTask={onSelectTask}
+        onConfirm={vi.fn()}
+        onRun={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /01 Implement vertical slice/ }));
+
+    expect(onSelectTask).toHaveBeenCalledWith("task_1");
   });
 });

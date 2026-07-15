@@ -17,6 +17,64 @@ describe("EvidenceInspector", () => {
     expect(screen.getByText("src/actual.rs")).toBeInTheDocument();
   });
 
+  it("将固定机器证据术语转换为中文展示", () => {
+    const evidence = evidenceFixture();
+    evidence.evidence_items = [
+      {
+        id: "summary_1",
+        kind: "verification_summary",
+        title: "Verification iteration 1",
+        status: "passed",
+        command: null,
+        artifact_path: ".ai-dev/evidence/task_1/run_1/evidence.md",
+        summary: "1 authorized verification command(s) passed; browser verification was not applicable",
+        metadata: {}
+      },
+      {
+        id: "browser_1",
+        kind: "browser_verification",
+        title: "Browser verification iteration 1",
+        status: "passed",
+        command: null,
+        artifact_path: ".ai-dev/evidence/task_1/run_1/browser-check.md",
+        summary: "Browser verification is not applicable to this backend-only change",
+        metadata: {}
+      }
+    ];
+    evidence.iterations[0].reviewer = {
+      status: "approved",
+      criterion_results: {
+        "Required deterministic verification passes": true,
+        "Required evidence and change summary are recorded": true
+      },
+      evidence_results: {
+        "Browser and console evidence when UI is in scope": true,
+        "Verification command results": true
+      }
+    };
+
+    const { container } = render(<EvidenceInspector evidence={evidence} />);
+
+    expect(screen.getByText("第 1 次验证")).toBeInTheDocument();
+    expect(screen.getByText("本次变更仅涉及后端，不需要浏览器验证")).toBeInTheDocument();
+    expect(screen.getByText("规定的确定性验证全部通过")).toBeInTheDocument();
+    expect(screen.getByText("验证命令结果")).toBeInTheDocument();
+    expect(container.textContent).not.toContain("authorized verification command");
+    expect(container.textContent).not.toContain("Browser verification iteration");
+  });
+
+  it("为固定产物类型显示中文名称", () => {
+    const evidence = evidenceFixture();
+    evidence.artifacts[0] = {
+      ...evidence.artifacts[0],
+      kind: "browser_check"
+    };
+
+    render(<EvidenceInspector evidence={evidence} />);
+
+    expect(screen.getByRole("button", { name: /浏览器验证.*产物完整有效/ })).toBeInTheDocument();
+  });
+
   it.each([
     ["valid", "产物完整有效"],
     ["missing", "产物缺失"],
